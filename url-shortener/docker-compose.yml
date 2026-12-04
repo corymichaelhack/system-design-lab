@@ -30,5 +30,25 @@ services:
       timeout: 3s
       retries: 10
 
+  # --- Implementations: one service per language, all matching CONTRACT.md ---
+
+  ruby:
+    build: ./apps/ruby
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-shortener}
+      REDIS_URL: redis://cache:6379
+      BASE_URL: http://localhost:8080
+      PORT: "8000"
+    ports:
+      - "8001:8000"   # direct access for debugging; nginx on 8080 comes next
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "ruby", "-rnet/http", "-e", "exit Net::HTTP.get_response(URI('http://localhost:8000/healthz')).code == '200'"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
 volumes:
   pgdata:

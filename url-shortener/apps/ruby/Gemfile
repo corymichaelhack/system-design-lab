@@ -1,0 +1,11 @@
+source "https://rubygems.org"
+
+gem "sinatra", "~> 4.1"
+gem "puma", "~> 7.0"           # multi-threaded web server
+gem "rackup"                   # Sinatra 4 no longer bundles it
+gem "pg", "~> 1.6"             # Postgres driver
+gem "connection_pool", "~> 2.5" # shares a fixed number of DB connections across Puma threads
+
+group :test do
+  gem "minitest"
+end
