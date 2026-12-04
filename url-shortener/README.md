@@ -10,12 +10,12 @@ load tested side by side.
 Solid boxes run today. Dashed boxes arrive in later weekends; the label says when.
 
 ```mermaid
-flowchart LR
+flowchart TB
   client([Client<br/>browser or k6])
   cdn["Cloudflare<br/>DNS, TLS, edge cache<br/>(Weekend 3)"]:::later
   lb["nginx load balancer<br/>:8080<br/>(next step)"]:::later
 
-  subgraph apps ["App instances: same contract, any language"]
+  subgraph apps ["App instances (any language)"]
     ruby["Ruby / Sinatra<br/>:8001"]
     more["more Ruby replicas,<br/>TypeScript, Go, Rust<br/>(Weekend 2+)"]:::later
   end
@@ -36,7 +36,7 @@ flowchart LR
   apps -. "click event, async" .-> stream --> worker --> db
   metrics -. scrapes .-> apps
 
-  classDef later stroke-dasharray: 5 5,color:#777
+  classDef later stroke-dasharray: 5 5
 ```
 
 ### Request flows
