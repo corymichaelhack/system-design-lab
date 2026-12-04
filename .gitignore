@@ -1,0 +1,22 @@
+# Secrets: never commit real credentials
+.env
+.env.*
+!.env.example
+
+# macOS / editors
+.DS_Store
+.idea/
+
+# Language build output
+node_modules/
+dist/
+target/
+.bundle/
+vendor/bundle/
+
+# Terraform / OpenTofu state can contain secrets
+.terraform/
+*.tfstate*
+
+# Load-test output
+*.k6.json
