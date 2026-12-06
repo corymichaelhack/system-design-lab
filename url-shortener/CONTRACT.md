@@ -30,6 +30,24 @@ reach us and click analytics would undercount.
 
 `200 OK`, body `ok`. Used by Docker and nginx health checks.
 
+### `GET /metrics`
+
+Prometheus text format, scraped by Prometheus over the Docker network. nginx blocks
+it from the outside (404 on :8080). Every implementation exposes these names, so one
+Grafana dashboard covers all of them:
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `http_requests_total` | counter | `route`, `status` | Requests handled |
+| `http_request_duration_seconds` | histogram | `route` | Time inside the app, request to response |
+| `process_cpu_seconds_total` | counter | – | CPU time used; `rate()` of it = cores busy |
+| `db_pool_size` | gauge | – | Database connections in the pool |
+| `db_pool_in_use` | gauge | – | Connections checked out right now |
+
+`route` is the route pattern (`GET /:code`), never the real path: one label value
+per code would create a time series per link. Histogram buckets start at 0.25 ms:
+`0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5`.
+
 ## Code generation
 
 1. Reserve an id: `SELECT nextval('urls_id_seq')`.

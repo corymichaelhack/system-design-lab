@@ -11,6 +11,11 @@ class UrlStore
     end
   end
 
+  # For the db_pool_* metrics.
+  def pool_stats
+    { size: @pool.size, available: @pool.available }
+  end
+
   # Steps 1-3 of "Code generation" in CONTRACT.md.
   def create(long_url)
     @pool.with do |conn|

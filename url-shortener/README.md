@@ -25,7 +25,7 @@ flowchart TB
   replica[("Postgres read replica<br/>(Weekend 2)")]:::later
   stream[["Redis Stream<br/>click events<br/>(Weekend 3)"]]:::later
   worker["Click worker<br/>batched counts<br/>(Weekend 3)"]:::later
-  metrics["Prometheus + Grafana<br/>(Weekend 2)"]:::later
+  metrics["Prometheus + Grafana<br/>:9090, :3000"]
 
   client -.-> cdn -.-> lb
   client -- "today" --> lb
@@ -35,7 +35,8 @@ flowchart TB
   apps -- "~40 writes/s<br/>POST /shorten" --> db
   db -. replication .-> replica
   apps -. "click event, async" .-> stream --> worker --> db
-  metrics -. scrapes .-> apps
+  metrics -- "scrapes /metrics" --> apps
+  metrics -- "scrapes, via exporter" --> db
 
   classDef later stroke-dasharray: 5 5
 ```
@@ -92,6 +93,7 @@ url-shortener/
   apps/                one folder per language, added step by step
     ruby/              Sinatra + Puma, on host port 8001
   nginx/nginx.conf     load balancer config: upstream pool, keepalive, timing log
+  monitoring/          Prometheus scrape config, Grafana datasource and dashboard
   scripts/smoke.sh     checks any running app against CONTRACT.md
   scripts/seed.sh      bulk-loads links and writes load/codes.json (git-ignored)
   scripts/ceiling.sh   runs the load test at rising rates, one table row per step
@@ -112,6 +114,8 @@ docker compose exec db psql -U app -d shortener -c '\d urls'
 | 8001 | Ruby app, bypassing nginx | Debugging one implementation directly |
 | 15432 | Postgres | `psql`, or a GUI client |
 | 16379 | Redis | `redis-cli` |
+| 3000 | Grafana | The "URL shortener" dashboard opens as the home page, no login |
+| 9090 | Prometheus | Raw metrics queries; Status → Targets shows what's being scraped |
 
 The odd host ports for Postgres and Redis avoid clashing with anything already
 running on your Mac.
@@ -145,6 +149,9 @@ All runs: Apple M3 Pro (12 cores), Docker Desktop with 12 CPUs and 8 GB, k6 on t
 same Mac through nginx on :8080. Mix: 100 reads per write. Pass = read p99 under
 100 ms, write p99 under 200 ms, errors under 1%. Numbers compare one setup with
 another; they aren't absolute capacity.
+
+Current load tests also require every response-status check to pass. Run
+`./scripts/smoke.sh http://localhost:8080` first for the API contract checks.
 
 Run it yourself: `k6 run -e RATE=1000 load/load.js`, or `./scripts/ceiling.sh` for the stepped table.
 

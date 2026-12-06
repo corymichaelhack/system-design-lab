@@ -35,7 +35,8 @@ Record req/s, p99 latency and error rate after every change, in the README's Res
 - [x] Install k6 (`brew install k6`) and write `load/load.js` (100 reads per write)
 - [x] Baseline: 1 app instance, no cache. Ceiling about 3,300 reads/s, limited by the app's CPU (README Results)
   - Changed from the plan: measured with k6 alone, before Prometheus + Grafana
-- [ ] Add Prometheus + Grafana: request rate, p95/p99 latency, error rate, cache hit rate, DB connections
+- [x] Add Prometheus + Grafana: request rate, p95/p99 latency, error rate, DB connections (dashboard on :3000)
+  - Cache hit rate gets added with the cache
 - [ ] Cache-aside on `GET`: Redis first, Postgres on a miss, write back with a TTL; cache unknown codes briefly too
 - [ ] Scale out: drop the app's direct host port, then `docker compose up --scale ruby=3` (nginx picks up new instances by itself)
 - [ ] Postgres read replica; send cache-miss reads to it

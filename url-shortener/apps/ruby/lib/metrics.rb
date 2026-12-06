@@ -1,0 +1,76 @@
+require "prometheus/client"
+
+# Metrics every implementation exposes on GET /metrics (see CONTRACT.md), so one
+# Grafana dashboard can compare languages side by side.
+module Metrics
+  REGISTRY = Prometheus::Client.registry
+
+  # Our redirects take about 0.5 ms, so the default buckets (starting at 5 ms)
+  # would put every request in the first bucket. These start at 0.25 ms.
+  LATENCY_BUCKETS = [0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5].freeze
+
+  REQUESTS = REGISTRY.counter(
+    :http_requests_total,
+    docstring: "HTTP requests handled, by route pattern and status code",
+    labels: [:route, :status]
+  )
+  DURATION = REGISTRY.histogram(
+    :http_request_duration_seconds,
+    docstring: "Time from the app receiving a request to it returning a response",
+    labels: [:route],
+    buckets: LATENCY_BUCKETS
+  )
+  CPU = REGISTRY.counter(
+    :process_cpu_seconds_total,
+    docstring: "CPU time this process has used; rate() of it = cores busy"
+  )
+  POOL_SIZE = REGISTRY.gauge(:db_pool_size, docstring: "Database connections in the pool")
+  POOL_IN_USE = REGISTRY.gauge(:db_pool_in_use, docstring: "Database connections checked out right now")
+
+  # Records every request under its route PATTERN ("GET /:code"), never its real
+  # path: 100k codes as labels would create 100k time series and swamp Prometheus.
+  class RequestTracker
+    def initialize(app)
+      @app = app
+    end
+
+    def call(env)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      status, headers, body = @app.call(env)
+      route = env["sinatra.route"] || "unmatched"
+      DURATION.observe(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, labels: { route: route })
+      REQUESTS.increment(labels: { route: route, status: status.to_s })
+      [status, headers, body]
+    end
+  end
+
+  # Some values only need reading when Prometheus asks, not on every request.
+  # This runs just before the exporter answers GET /metrics.
+  class RefreshOnScrape
+    def initialize(app, pool_stats:)
+      @app = app
+      @pool_stats = pool_stats
+      @last_cpu = 0.0
+      @lock = Mutex.new # two scrapes at once must not count the same CPU time twice
+    end
+
+    def call(env)
+      refresh if env["PATH_INFO"] == "/metrics"
+      @app.call(env)
+    end
+
+    private
+
+    def refresh
+      @lock.synchronize do
+        cpu = Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID)
+        CPU.increment(by: cpu - @last_cpu)
+        @last_cpu = cpu
+      end
+
+      stats = @pool_stats.call
+      POOL_SIZE.set(stats[:size])
+      POOL_IN_USE.set(stats[:size] - stats[:available])
+    end
+  end
+end

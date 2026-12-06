@@ -5,6 +5,7 @@ gem "puma", "~> 7.0"           # multi-threaded web server
 gem "rackup"                   # Sinatra 4 no longer bundles it
 gem "pg", "~> 1.6"             # Postgres driver
 gem "connection_pool", "~> 2.5" # shares a fixed number of DB connections across Puma threads
+gem "prometheus-client", "~> 5.0" # exposes /metrics for Prometheus to scrape
 
 group :test do
   gem "minitest"

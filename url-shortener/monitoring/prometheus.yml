@@ -1,0 +1,23 @@
+# Prometheus pulls ("scrapes") metrics from each target every 5 seconds and
+# stores them as time series. Grafana then queries Prometheus to draw graphs.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # Every Ruby instance. Docker's DNS returns one address per running container,
+  # so after `--scale ruby=3` Prometheus finds all three by itself.
+  - job_name: app
+    dns_sd_configs:
+      - names: [ruby]
+        type: A
+        port: 8000
+        refresh_interval: 5s
+    relabel_configs:
+      - target_label: implementation
+        replacement: ruby
+
+  # Postgres internals (connections, transactions) via postgres-exporter.
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
