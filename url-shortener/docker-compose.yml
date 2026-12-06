@@ -39,6 +39,10 @@ services:
       REDIS_URL: redis://cache:6379
       BASE_URL: http://localhost:8080
       PORT: "8000"
+      # Threads per instance and DB connections per instance. Override for the
+      # pool experiment, e.g. DB_POOL=2 docker compose up -d ruby
+      PUMA_THREADS: ${PUMA_THREADS:-5}
+      DB_POOL: ${DB_POOL:-5}
     # No host port: several instances can't all bind the same port on your Mac,
     # so every request goes through nginx, as real traffic would. To reach one
     # instance directly: docker compose exec ruby ruby -rnet/http -e 'puts Net::HTTP.get(URI("http://localhost:8000/healthz"))'

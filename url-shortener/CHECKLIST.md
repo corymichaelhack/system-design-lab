@@ -52,7 +52,7 @@ Break-it experiments: run each under load and write one line on what happened.
   Record database-backed read/write failures, time from Postgres readiness to sustained
   successful requests, and whether `/healthz` reflects the outage.
 - [ ] Kill one app instance mid-test. How many requests fail, and for how long?
-- [ ] Shrink the DB connection pool to 5 (`DB_POOL`). Where does latency climb?
+- [ ] Shrink the DB connection pool to 2, below Puma's 5 threads (`DB_POOL=2 docker compose up -d ruby`). Where does latency climb?
 - [ ] Send 90% of reads to 1% of codes (hot keys). What happens to hit rate?
 - [ ] Flush Redis under load (cold cache). How long until p99 recovers?
 

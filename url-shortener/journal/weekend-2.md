@@ -71,6 +71,9 @@ Full tables: the Results section of the [README](../README.md#results).
 | 3 instances collapsed above 6,000 req/s | nginx `worker_connections 1024`; slow responses made clients open more connections | Overload can make a system worse than a smaller one; check every hop's limits |
 | App crashed on startup after hardening | Read-only filesystem; Bundler tried to update `Gemfile.lock` at boot | Freeze the bundle at build time so runtime never writes |
 | `connection refused` above ~8,000 req/s | macOS's 128-connection listen queue in Docker Desktop's port forwarder | Know when the test rig, not the system, is the bottleneck |
+| A crashed k6 step could show as PASS (found in review) | `ceiling.sh` reused each rate's result file and ignored k6's exit status | Delete old results before a run; no fresh file, no verdict |
+| A run could PASS without delivering its rate (found in review) | No threshold on k6's dropped iterations | Assert throughput too: under 1% dropped |
+| "Shrink the pool to 5" would have changed nothing (found in review) | 5 was already the default, and Compose didn't pass `DB_POOL` through | Pass settings through Compose; shrink below the thread count (2) |
 | 3 instances gave 1.8x, not 3x | Each request cost ~2x the CPU. Probably shared host cores; not proven | Scaling isn't linear on shared hardware |
 
 ## Interview questions this weekend answers

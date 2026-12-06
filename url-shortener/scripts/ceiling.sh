@@ -13,6 +13,7 @@
 # Run from the url-shortener folder with the stack up and load/codes.json seeded.
 set -uo pipefail
 
+mkdir -p load/results
 steps=("$@")
 [[ ${#steps[@]} -eq 0 ]] && steps=(250 500 1000 1500 2000 3000 4000)
 duration="${DURATION:-30s}"
@@ -26,11 +27,22 @@ cpu_of() { # cpu_of <service> → CPU % of each of its instances, e.g. 98%/97%/9
 printf '\n%-7s %-9s %-9s %-9s %-9s %-7s %-8s %-14s %-6s %-6s %s\n' \
   target achieved p50_ms p95_ms p99_ms err% dropped ruby db lb verdict
 for rate in "${steps[@]}"; do
+  result="load/results/rate-$rate.k6.json"
+  rm -f "$result"   # so a k6 run that dies early can't leave an old result to be read as new
   k6 run -q -e RATE="$rate" -e DURATION="$duration" load/load.js > /tmp/ceiling-$$.txt 2>&1 &
   k6_pid=$!
   sleep $(( seconds * 2 / 3 ))   # sample CPU once the step has settled
   stats="$(docker stats --no-stream --format '{{.Name}} {{.CPUPerc}}')"
   wait "$k6_pid"
+  k6_status=$?
+
+  # k6 exits 99 when thresholds fail (a normal FAIL row) and with other codes when
+  # the run itself broke. No fresh result file means there is nothing to report.
+  if [[ ! -s "$result" ]]; then
+    printf '%-7s k6 did not finish (exit %s). Last lines of its output:\n' "$rate" "$k6_status"
+    tail -5 /tmp/ceiling-$$.txt | sed 's/^/        /'
+    continue
+  fi
 
   python3 - "$rate" "$(cpu_of ruby)" "$(cpu_of db)" "$(cpu_of lb)" <<'EOF'
 import json, sys

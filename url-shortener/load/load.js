@@ -44,6 +44,9 @@ export const options = {
     http_req_failed: ['rate<0.01'],                          // under 1% errors
     'http_req_duration{scenario:reads}': ['p(99)<100'],      // p99 redirect under 100 ms
     'http_req_duration{scenario:writes}': ['p(99)<200'],
+    // A run must actually deliver the rate it asked for. Dropped iterations are
+    // requests k6 couldn't start on time; allow at most 1% of the requested reads.
+    dropped_iterations: [`rate<${RATE * 0.01}`],
   },
   summaryTrendStats: ['avg', 'p(50)', 'p(95)', 'p(99)', 'max'],
 };
@@ -84,7 +87,7 @@ export function handleSummary(data) {
     `errors    ${(m.http_req_failed.values.rate * 100).toFixed(2)}%`,
     `checks    ${(m.checks.values.rate * 100).toFixed(2)}% of response-status checks passed`,
     `dropped   ${m.dropped_iterations ? m.dropped_iterations.values.count : 0} iterations (k6 ran out of VUs: the server fell behind)`,
-    `verdict   ${passed ? 'PASS' : 'FAIL'} (p99 reads < 100 ms, writes < 200 ms, errors < 1%, all status checks pass)`,
+    `verdict   ${passed ? 'PASS' : 'FAIL'} (p99 reads < 100 ms, writes < 200 ms, errors < 1%, all status checks pass, < 1% dropped)`,
     '',
   ];
   return {
