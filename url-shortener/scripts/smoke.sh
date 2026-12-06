@@ -106,6 +106,10 @@ SQL
 fi
 check "expiry update affects one row" 1 "$updated"
 [[ "$updated" == 1 ]] || exit 1
+# The redirect above cached this link. Changing the database behind the cache's
+# back leaves that copy stale, so invalidate it, as an "expire link" action would
+# (cache key format: CONTRACT.md, Caching).
+docker compose exec -T cache redis-cli DEL "url:$expiring" >/dev/null
 check "expired code returns 404" 404 "$(status_of "$BASE/$expiring")"
 
 echo

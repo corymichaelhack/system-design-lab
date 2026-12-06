@@ -1,15 +1,15 @@
 # Weekend 2: Scale it, measure it, break it
 
 In progress, started December 6, 2026. Done so far: a load test, a baseline,
-Prometheus + Grafana, 3 app instances behind nginx, and container hardening.
-Still to come: the Redis cache, a read replica, rate limiting and the break-it
+Prometheus + Grafana, 3 app instances behind nginx, container hardening and a
+Redis cache. Still to come: a read replica, rate limiting and the break-it
 experiments ([CHECKLIST.md](../CHECKLIST.md)).
 
 ## What runs now
 
 ```
-k6 → nginx :8080 (127.0.0.1 only) → Ruby × 3 (1 vCPU, 512 MB each) → Postgres 17
-                                                                     Redis 8 (not used yet)
+k6 → nginx :8080 (127.0.0.1 only) → Ruby × 3 (1 vCPU, 512 MB each) → Redis 8 (cache-aside)
+                                                                     → Postgres 17 (misses, writes)
 Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :3000
 ```
 
@@ -18,7 +18,9 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | Load test | [load/load.js](../load/load.js) | 100 reads per write at a fixed arrival rate, with p99 and error thresholds |
 | Ceiling sweep | [scripts/ceiling.sh](../scripts/ceiling.sh) | Runs the load test at rising rates; samples CPU per container |
 | App metrics | [apps/ruby/lib/metrics.rb](../apps/ruby/lib/metrics.rb) | `/metrics`: requests, latency, CPU, DB pool, labeled by route pattern |
-| Monitoring | [monitoring/](../monitoring/) | Prometheus scrape config, Grafana datasource and 8-panel dashboard |
+| Monitoring | [monitoring/](../monitoring/) | Prometheus scrape config, Grafana datasource and 10-panel dashboard |
+| Cache-aside | [apps/ruby/lib/cached_url_store.rb](../apps/ruby/lib/cached_url_store.rb) | Wraps the Postgres store: TTL with jitter, capped at expiry; negative caching; `DEL` on create |
+| Cache rules | [CONTRACT.md](../CONTRACT.md#caching) | Key format and TTLs, shared by every language so they share one cache |
 | nginx main config | [nginx/nginx.conf](../nginx/nginx.conf) | `worker_connections 8192` (the default 1024 collapsed throughput) |
 | Instance count | [docker-compose.yml](../docker-compose.yml) | `RUBY_REPLICAS`, default 3 |
 
@@ -28,6 +30,7 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | --- | --- | --- |
 | 1 Ruby instance, no cache | ~3,300 | The app's one core; Postgres at ~20% |
 | 3 Ruby instances, no cache | ~6,000 (1.8x) | All three app cores; Postgres at ~60–77% |
+| 3 Ruby instances, cache off vs. on (same busier session) | ~4,000–4,500 both | App cores. Postgres at 5,000 req/s: 77% off, 6% on |
 
 | Other measurements | Value |
 | --- | --- |
@@ -35,6 +38,7 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | One instance at 4,000 req/s (overloaded) | 0% errors, median 353 ms (vs. 0.6 ms) |
 | 3 instances at 10,000 req/s, before the nginx fix | 1,500 req/s achieved, 31% errors |
 | CPU per request, 3 instances vs. 1 (2,000 req/s each) | ~95% vs. 45% of a core |
+| Cache hit rate after warm-up | 99.4%; 99,484 keys in 16.6 MB |
 
 Full tables: the Results section of the [README](../README.md#results).
 
@@ -60,7 +64,21 @@ Full tables: the Results section of the [README](../README.md#results).
   capabilities, ports bound to 127.0.0.1. Costs nothing at runtime; the only price
   was making Bundler never write at startup.
 - **Cache comes after scale-out, not before.** With one instance Postgres was at 20%,
-  so a cache would barely have helped. With three it's at 60–77%: now it will.
+  so a cache would barely have helped. With three it was at 60–77%, the next limit.
+- **Cache-aside, not write-through.** The app reads Redis, falls back to Postgres and
+  fills the cache on a miss. Only links someone reads take memory, and Redis can be
+  flushed at any time without losing data. Price: the first read of each link is slower.
+- **TTL with ±10% jitter, capped at the link's expiry.** Jitter spreads expiries so
+  links cached together don't all miss together. The cap means the cache can't serve
+  an expired link.
+- **Unknown codes are cached too, for 30 s.** A flood of made-up codes would otherwise
+  all reach Postgres. Creating a link deletes its key, so a cached "not found" can't
+  hide a new link.
+- **No fallback when Redis is down, on purpose for now.** Reads fail fast (0.5 s
+  timeouts). The break-it experiment "stop Redis" will show the failure before a
+  fallback is added.
+- **`CACHE_ENABLED` switch.** The same build runs with and without the cache, so the
+  before/after comparison changes exactly one thing.
 
 ## What broke, and what it taught
 
@@ -75,13 +93,20 @@ Full tables: the Results section of the [README](../README.md#results).
 | A run could PASS without delivering its rate (found in review) | No threshold on k6's dropped iterations | Assert throughput too: under 1% dropped |
 | "Shrink the pool to 5" would have changed nothing (found in review) | 5 was already the default, and Compose didn't pass `DB_POOL` through | Pass settings through Compose; shrink below the thread count (2) |
 | 3 instances gave 1.8x, not 3x | Each request cost ~2x the CPU. Probably shared host cores; not proven | Scaling isn't linear on shared hardware |
+| Smoke test's expiry check got a 302, not a 404 | Test aged the link in Postgres, but the redirect had cached it for an hour | Any change behind the cache's back must delete the key |
+| First cache sweep looked like the cache halved the ceiling | 55% hit rate at the start (a miss is 3 round trips) on a busy host; cache-off rerun failed too | A/B back to back under the same conditions; one noisy run proves nothing |
+| Guessed the pure-Ruby Redis driver made hits expensive | Refuted: the fair A/B showed the same app CPU with or without the cache | Test a hypothesis before acting on it |
 
 ## Interview questions this weekend answers
 
 - *What's your system's capacity?* About 3,300 reads/s per 1-vCPU Ruby instance,
   measured; 6,000 with three. And how I found the ceiling: step the rate, watch p99.
 - *Would you add a cache?* Not first. The baseline showed the app, not the database,
-  was the bottleneck. Measure before optimizing.
+  was the bottleneck. Measure before optimizing. When I did add it, Postgres went from
+  77% to 6% CPU and the ceiling didn't move, because the app was still the limit.
+- *How do you keep the cache correct?* TTLs capped at expiry, delete on write, and
+  every out-of-band database change deletes the key. Negative caching stops floods
+  of unknown codes from reaching the database.
 - *What happens when the system is overloaded?* Requests queue: latency explodes
   long before errors appear. Past a point, without connection limits, throughput
   collapses.
@@ -94,7 +119,6 @@ Full tables: the Results section of the [README](../README.md#results).
 
 ## Next
 
-1. Cache-aside with Redis, now that Postgres is at 60–77% CPU.
-2. Find why 3 instances give 1.8x: raise nginx's upstream `keepalive`, compare CPU per request.
-3. Run k6 inside the Docker network to get past the macOS connection limit.
-4. Read replica, rate limiting, then the break-it experiments.
+1. Find why 3 instances give 1.8x: raise nginx's upstream `keepalive`, compare CPU per request.
+2. Run k6 inside the Docker network to get past the macOS connection limit.
+3. Read replica, rate limiting, then the break-it experiments (stop Redis first).

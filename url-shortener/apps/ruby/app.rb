@@ -1,17 +1,38 @@
 require "sinatra/base"
 require "json"
 require "uri"
+require "redis-client"
 require_relative "lib/url_store"
+require_relative "lib/cached_url_store"
+require_relative "lib/metrics"
 
 class Shortener < Sinatra::Base
   MAX_URL_LENGTH = 2048
   CODE_FORMAT = /\A[0-9a-zA-Z]{1,16}\z/ # base62, and fits the VARCHAR(16) column
 
   configure do
-    set :store, UrlStore.new(
+    store = UrlStore.new(
       database_url: ENV.fetch("DATABASE_URL"),
       pool_size: Integer(ENV.fetch("DB_POOL", "5"))
     )
+
+    # CACHE_ENABLED=false runs straight against Postgres, for before/after comparisons.
+    if ENV.fetch("CACHE_ENABLED", "true") == "true"
+      redis = RedisClient.config(
+        url: ENV.fetch("REDIS_URL"),
+        connect_timeout: 0.5, read_timeout: 0.5, write_timeout: 0.5
+      ).new_pool(size: Integer(ENV.fetch("PUMA_THREADS", "5")), timeout: 1)
+
+      store = CachedUrlStore.new(
+        store,
+        redis: redis,
+        ttl: Integer(ENV.fetch("CACHE_TTL", "3600")),
+        negative_ttl: Integer(ENV.fetch("CACHE_NEGATIVE_TTL", "30")),
+        on_lookup: ->(result) { Metrics::CACHE_LOOKUPS.increment(labels: { result: result.to_s }) }
+      )
+    end
+
+    set :store, store
     set :base_url, ENV.fetch("BASE_URL", "http://localhost:8080")
   end
 

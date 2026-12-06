@@ -24,6 +24,11 @@ module Metrics
     :process_cpu_seconds_total,
     docstring: "CPU time this process has used; rate() of it = cores busy"
   )
+  CACHE_LOOKUPS = REGISTRY.counter(
+    :cache_lookups_total,
+    docstring: "Redis lookups for GET /:code: hit, negative_hit (cached 'not found') or miss",
+    labels: [:result]
+  )
   POOL_SIZE = REGISTRY.gauge(:db_pool_size, docstring: "Database connections in the pool")
   POOL_IN_USE = REGISTRY.gauge(:db_pool_in_use, docstring: "Database connections checked out right now")
 

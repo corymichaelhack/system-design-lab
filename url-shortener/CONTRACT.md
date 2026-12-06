@@ -43,6 +43,7 @@ Grafana dashboard covers all of them:
 | `process_cpu_seconds_total` | counter | – | CPU time used; `rate()` of it = cores busy |
 | `db_pool_size` | gauge | – | Database connections in the pool |
 | `db_pool_in_use` | gauge | – | Connections checked out right now |
+| `cache_lookups_total` | counter | `result` | Redis lookups for `GET /{code}`: `hit`, `negative_hit` or `miss` |
 
 `route` is the route pattern (`GET /:code`), never the real path: one label value
 per code would create a time series per link. Histogram buckets start at 0.25 ms:
@@ -62,11 +63,31 @@ the same id.
 Trade-off to remember: sequential ids make codes guessable. Random codes or a
 pre-generated key pool fix that at the cost of an extra read or more moving parts.
 
+## Caching
+
+Cache-aside in Redis for `GET /{code}`, the same in every implementation so they
+share one cache:
+
+- **Key** `url:{code}`, value the long URL. An empty string means "no such code".
+- **Read:** `GET` the key. Hit → answer from it. Miss → read Postgres, then
+  `SET key value EX ttl`.
+- **TTL** `CACHE_TTL` seconds (default 3600) ± 10% random jitter, capped at the time
+  left until the link's `expires_at`. A link with under 1 second left isn't cached.
+- **Unknown codes** are cached as `""` for `CACHE_NEGATIVE_TTL` seconds (default 30),
+  so floods of bad codes don't all reach Postgres.
+- **Write:** after inserting a link, `DEL` its key, clearing any cached "not found".
+- **Anything that changes or expires a link in Postgres must `DEL` its key**, or the
+  cache keeps serving the old answer until the TTL runs out.
+- Redis runs as a cache: `maxmemory 256mb`, `allkeys-lru` eviction, no persistence.
+
 ## Configuration
 
 | Variable | Example | Meaning |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgres://app:app@db:5432/shortener` | Postgres connection |
-| `REDIS_URL` | `redis://cache:6379` | Redis connection (used from Weekend 2) |
+| `REDIS_URL` | `redis://cache:6379` | Redis connection |
 | `BASE_URL` | `http://localhost:8080` | Prefix for `short_url` |
 | `PORT` | `8000` | Port the app listens on inside its container |
+| `CACHE_ENABLED` | `true` | `false` reads Postgres directly, for before/after load tests |
+| `CACHE_TTL` | `3600` | Seconds a cached link lives, before jitter |
+| `CACHE_NEGATIVE_TTL` | `30` | Seconds a cached "not found" lives |

@@ -20,7 +20,7 @@ flowchart TB
     more["TypeScript, Go, Rust<br/>(later)"]:::later
   end
 
-  cache[("Redis<br/>cache-aside, rate limit<br/>(Weekend 2)")]:::later
+  cache[("Redis<br/>cache-aside, 256 MB LRU")]
   db[("Postgres primary<br/>urls table")]
   replica[("Postgres read replica<br/>(Weekend 2)")]:::later
   stream[["Redis Stream<br/>click events<br/>(Weekend 3)"]]:::later
@@ -31,7 +31,8 @@ flowchart TB
   client -- "today" --> lb
   lb --> apps
   apps -- "~4,000 reads/s<br/>GET /code" --> cache
-  cache -. "cache miss" .-> replica
+  apps -- "cache misses" --> db
+  apps -. "cache misses (Weekend 2)" .-> replica
   apps -- "~40 writes/s<br/>POST /shorten" --> db
   db -. replication .-> replica
   apps -. "click event, async" .-> stream --> worker --> db
@@ -59,7 +60,7 @@ sequenceDiagram
   A-->>C: 201 {"code": "100000", "short_url": ".../100000"}
 ```
 
-Following a short link (cache-aside is the Weekend 2 change; today every read goes to Postgres):
+Following a short link (cache-aside; the exact rules are in [CONTRACT.md](CONTRACT.md#caching)):
 
 ```mermaid
 sequenceDiagram
@@ -69,13 +70,13 @@ sequenceDiagram
   participant P as Postgres
   C->>A: GET /100000
   A->>A: not base62? → 404 with no DB call
-  A->>R: GET url:100000 (Weekend 2)
+  A->>R: GET url:100000
   alt cache hit
-    R-->>A: long_url
+    R-->>A: long_url (or "" = cached not-found → 404)
   else cache miss
     A->>P: SELECT long_url WHERE code = $1 AND not expired
     P-->>A: long_url (or nothing → 404)
-    A->>R: SET url:100000 long_url EX ttl
+    A->>R: SET url:100000 long_url EX ttl (unknown code: "" for 30 s)
   end
   A-->>C: 302 Location: long_url
   A--)R: XADD clicks (async, Weekend 3)
@@ -215,3 +216,33 @@ What broke on the way:
   pending connections per listening socket (`kern.ipc.somaxconn`), and Docker
   Desktop's port forwarder overflows it. Running k6 inside the Docker network
   would avoid it.
+
+### Cache-aside: 3 Ruby instances, cache off vs. on
+
+Both runs back to back in one session, each after a restart, a Redis flush and a
+30 s warm-up at 3,000 req/s. Hit rate during the runs: 99%+ (100k seeded codes,
+~16 MB in Redis). The host was busier than for the tables above, so the
+ceiling here is lower; compare the two halves with each other, not with older tables.
+
+| Reads/s asked | Cache | Achieved req/s | p50 ms | p95 ms | p99 ms | Errors | Ruby CPU (each) | Postgres CPU | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 3,000 | off | 3,030 | 0.9 | 3.0 | 10.8 | 0% | 48% | 31% | Pass |
+| 3,000 | on | 3,030 | 0.9 | 3.7 | 15.5 | 0% | 50% | 9% | Pass |
+| 4,000 | off | 4,040 | 1.3 | 9.7 | 35.9 | 0% | 78% | 53% | Pass |
+| 4,000 | on | 4,040 | 1.8 | 26.1 | 59.8 | 0% | 81% | 8% | Pass |
+| 5,000 | off | 5,028 | 10.6 | 117.6 | 162.1 | 0% | 98% | 77% | Fail |
+| 5,000 | on | 5,013 | 6.1 | 115.4 | 175.9 | 0% | 100% | 6% | Fail |
+
+**The cache took Postgres from 77% to 6% CPU, and the ceiling didn't move.** The app's
+CPU was the bottleneck before the cache and still is: a Redis `GET` costs Ruby about
+as much CPU as the Postgres `SELECT` it replaces. What the cache bought is headroom
+for the database, which no longer grows with read traffic. More app instances would
+now scale reads without Postgres becoming the limit.
+
+What broke on the way:
+
+- **The first sweep looked like the cache halved the ceiling** (p95 94 ms at 3,000,
+  37% errors at 6,000). It started with a 55% hit rate, where a miss costs three
+  round trips (`GET`, `SELECT`, `SET`), on a busy host: a cache-off rerun right after
+  also failed at 3,000. A fair A/B (same session, same warm-up) showed no difference.
+  The errors were k6 hitting the macOS connection limit once latency exploded.

@@ -31,12 +31,22 @@ class UrlStore
 
   # Returns the long URL, or nil if the code is unknown or expired.
   def find(code)
+    lookup(code)&.fetch(:long_url)
+  end
+
+  # Returns { long_url:, expires_at: } (expires_at a Time, or nil for never),
+  # or nil if the code is unknown or expired. The cache needs expires_at so it
+  # never keeps a link longer than the link lives.
+  def lookup(code)
     @pool.with do |conn|
       result = conn.exec_params(<<~SQL, [code])
-        SELECT long_url FROM urls
+        SELECT long_url, extract(epoch FROM expires_at)::float8 FROM urls
         WHERE code = $1 AND (expires_at IS NULL OR expires_at > now())
       SQL
-      result.ntuples.zero? ? nil : result.getvalue(0, 0)
+      next nil if result.ntuples.zero?
+
+      expires = result.getvalue(0, 1)
+      { long_url: result.getvalue(0, 0), expires_at: expires && Time.at(Float(expires)) }
     end
   end
 end
