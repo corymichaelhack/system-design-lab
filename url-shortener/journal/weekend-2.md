@@ -1,53 +1,97 @@
 # Weekend 2: Scale it, measure it, break it
 
-In progress (started December 6, 2026). Progress: [CHECKLIST.md](../CHECKLIST.md).
-Full numbers: the Results section of the [README](../README.md#results).
+In progress, started December 6, 2026. Done so far: a load test, a baseline,
+Prometheus + Grafana, 3 app instances behind nginx, and container hardening.
+Still to come: the Redis cache, a read replica, rate limiting and the break-it
+experiments ([CHECKLIST.md](../CHECKLIST.md)).
 
-## Results so far
+## What runs now
+
+```
+k6 → nginx :8080 (127.0.0.1 only) → Ruby × 3 (1 vCPU, 512 MB each) → Postgres 17
+                                                                     Redis 8 (not used yet)
+Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :3000
+```
+
+| Piece | Where | What it does |
+| --- | --- | --- |
+| Load test | [load/load.js](../load/load.js) | 100 reads per write at a fixed arrival rate, with p99 and error thresholds |
+| Ceiling sweep | [scripts/ceiling.sh](../scripts/ceiling.sh) | Runs the load test at rising rates; samples CPU per container |
+| App metrics | [apps/ruby/lib/metrics.rb](../apps/ruby/lib/metrics.rb) | `/metrics`: requests, latency, CPU, DB pool, labeled by route pattern |
+| Monitoring | [monitoring/](../monitoring/) | Prometheus scrape config, Grafana datasource and 8-panel dashboard |
+| nginx main config | [nginx/nginx.conf](../nginx/nginx.conf) | `worker_connections 8192` (the default 1024 collapsed throughput) |
+| Instance count | [docker-compose.yml](../docker-compose.yml) | `RUBY_REPLICAS`, default 3 |
+
+## Numbers
 
 | Setup | Ceiling (reads/s, p99 < 100 ms) | First thing to saturate |
 | --- | --- | --- |
-| 1 Ruby instance (1 vCPU), no cache | ~3,300 | The app's one core; Postgres at ~20% |
-| 3 Ruby instances (1 vCPU each), no cache | ~6,000 | All three app cores; Postgres at ~60–77% |
+| 1 Ruby instance, no cache | ~3,300 | The app's one core; Postgres at ~20% |
+| 3 Ruby instances, no cache | ~6,000 (1.8x) | All three app cores; Postgres at ~60–77% |
 
-## What we added
+| Other measurements | Value |
+| --- | --- |
+| Latency at 2,000 req/s, inside the app vs. at k6 | p99 1.9 ms vs. 10.9 ms |
+| One instance at 4,000 req/s (overloaded) | 0% errors, median 353 ms (vs. 0.6 ms) |
+| 3 instances at 10,000 req/s, before the nginx fix | 1,500 req/s achieved, 31% errors |
+| CPU per request, 3 instances vs. 1 (2,000 req/s each) | ~95% vs. 45% of a core |
 
-- **k6 load test** ([load/load.js](../load/load.js)): 100 reads per write at a fixed
-  arrival rate, so a slow server shows up as latency and dropped requests rather
-  than a quietly lower request rate. [scripts/ceiling.sh](../scripts/ceiling.sh) steps
-  the rate and samples container CPU.
-- **Prometheus + Grafana** on :9090 and :3000: request rate, latency, status codes,
-  app CPU, DB pool use, Postgres connections and transactions.
-- **3 app instances** behind nginx. nginx and Prometheus both find new instances
-  through Docker DNS, with no restart.
-- **Container hardening**: the app runs as an unprivileged user on a read-only
-  filesystem with all Linux capabilities dropped; published ports bind to 127.0.0.1.
+Full tables: the Results section of the [README](../README.md#results).
 
-## Lessons
+## Decisions and their trade-offs
 
-- **Measure before optimizing.** The plan's next step was a cache, but the baseline
-  showed the app's CPU, not Postgres, was the limit. A cache would have barely helped.
-- **Overload looks like waiting, not errors.** At 4,000 req/s on one instance: 0%
-  errors, but the median request took 353 ms instead of 0.6 ms.
-- **The app can't see its own queue.** At 2,000 req/s the app measured p99 1.9 ms;
-  k6 measured 10.9 ms. Time spent in nginx, the network and waiting for a free Puma
-  thread is invisible from inside the app.
-- **Fixing one limit uncovers the next.** Scaling the app exposed nginx's 1,024
-  connections per worker. Past that, throughput *collapsed* (1,500 req/s at a
-  10,000 target, less than one instance): slow responses made clients open more
-  connections, which made everything slower.
-- **Know when the test rig is the bottleneck.** Above ~8,000 req/s, failures come
-  from macOS's 128-connection listen queue in front of Docker, not from the system.
-- **Scaling isn't linear on shared hardware.** 3 instances gave 1.8x, because each
-  request cost about twice the CPU. Probably the containers, k6 and Docker share the
-  same 12 cores; not yet proven.
+- **Baseline before monitoring.** k6 alone gave the first number in minutes;
+  Grafana came next to see inside the system. The plan had them the other way round.
+- **Fixed arrival rate, not fixed users.** k6 starts requests on schedule whether
+  or not earlier ones finished, so a slow server shows as latency and dropped
+  requests. With fixed users, a slow server quietly lowers the request rate and
+  hides its own slowness ("coordinated omission").
+- **Metrics labeled by route pattern, never by path.** One label value per code
+  would create 100k time series. Latency buckets start at 0.25 ms because our
+  redirects take ~0.5 ms and the defaults start at 5 ms.
+- **Pull, not push.** Prometheus scrapes each instance and finds new ones through
+  Docker DNS, so scaling needs no config change and a dead instance shows as `down`.
+- **Scale by containers, each capped at 1 vCPU.** One container acts like one small
+  server, so "add instances" means "add servers". Set in Compose (`RUBY_REPLICAS`),
+  not `--scale`, so a plain `docker compose up -d` can't silently drop back to one.
+- **The app's direct port is gone.** Three instances can't share one host port, and
+  all traffic going through nginx is how production works.
+- **Hardened by default.** Non-root user, read-only filesystem, no Linux
+  capabilities, ports bound to 127.0.0.1. Costs nothing at runtime; the only price
+  was making Bundler never write at startup.
+- **Cache comes after scale-out, not before.** With one instance Postgres was at 20%,
+  so a cache would barely have helped. With three it's at 60–77%: now it will.
 
-## What broke
+## What broke, and what it taught
 
-| Symptom | Cause | Fix |
+| Symptom | Cause | Lesson |
 | --- | --- | --- |
-| nginx config edits didn't reach the container | Single-file bind mount stays on the old file after an editor replaces it | Mount the folder |
-| 5xx panel axis showed 0–10,000% | All-zero data and no max: Grafana picked 0–100 for a 0–1 ratio | Soft max of 5% |
-| Throughput collapsed above 6,000 req/s with 3 instances | nginx `worker_connections 1024` | Raised to 8,192 |
-| App crashed on startup after hardening | Read-only filesystem; Bundler tried to update `Gemfile.lock` at boot | Lockfile with checksums, frozen bundle at build time |
-| `connection refused` above ~8,000 req/s | macOS listen queue (128) in Docker Desktop's port forwarder | Not fixed: run k6 inside Docker |
+| nginx config edits didn't reach the container | A single-file bind mount stays on the old file after an editor replaces it | Mount folders, not files |
+| Grafana's 5xx axis showed 0–10,000% | All-zero data and no max: Grafana chose 0–100 for a 0–1 ratio | Give ratio panels a soft max |
+| 3 instances collapsed above 6,000 req/s | nginx `worker_connections 1024`; slow responses made clients open more connections | Overload can make a system worse than a smaller one; check every hop's limits |
+| App crashed on startup after hardening | Read-only filesystem; Bundler tried to update `Gemfile.lock` at boot | Freeze the bundle at build time so runtime never writes |
+| `connection refused` above ~8,000 req/s | macOS's 128-connection listen queue in Docker Desktop's port forwarder | Know when the test rig, not the system, is the bottleneck |
+| 3 instances gave 1.8x, not 3x | Each request cost ~2x the CPU. Probably shared host cores; not proven | Scaling isn't linear on shared hardware |
+
+## Interview questions this weekend answers
+
+- *What's your system's capacity?* About 3,300 reads/s per 1-vCPU Ruby instance,
+  measured; 6,000 with three. And how I found the ceiling: step the rate, watch p99.
+- *Would you add a cache?* Not first. The baseline showed the app, not the database,
+  was the bottleneck. Measure before optimizing.
+- *What happens when the system is overloaded?* Requests queue: latency explodes
+  long before errors appear. Past a point, without connection limits, throughput
+  collapses.
+- *How do you know latency is good?* Measure where the user is. The app's own p99
+  was 1.9 ms while clients saw 10.9 ms.
+- *Does adding servers scale linearly?* Not here: 1.8x for 3x the instances, because
+  something shared (CPU, then the database) becomes the limit.
+- *How do you monitor it?* Pull-based metrics with service discovery, a few golden
+  signals (rate, errors, latency, saturation), labels kept low-cardinality.
+
+## Next
+
+1. Cache-aside with Redis, now that Postgres is at 60–77% CPU.
+2. Find why 3 instances give 1.8x: raise nginx's upstream `keepalive`, compare CPU per request.
+3. Run k6 inside the Docker network to get past the macOS connection limit.
+4. Read replica, rate limiting, then the break-it experiments.
