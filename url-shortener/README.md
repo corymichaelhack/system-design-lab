@@ -13,10 +13,10 @@ Solid boxes run today. Dashed boxes arrive in later weekends; the label says whe
 flowchart TB
   client([Client<br/>browser or k6])
   cdn["Cloudflare<br/>DNS, TLS, edge cache<br/>(Weekend 3)"]:::later
-  lb["nginx load balancer<br/>:8080<br/>(next step)"]:::later
+  lb["nginx load balancer<br/>:8080"]
 
   subgraph apps ["App instances (any language)"]
-    ruby["Ruby / Sinatra<br/>:8001"]
+    ruby["Ruby / Sinatra<br/>1 vCPU, 512 MB"]
     more["more Ruby replicas,<br/>TypeScript, Go, Rust<br/>(Weekend 2+)"]:::later
   end
 
@@ -27,8 +27,9 @@ flowchart TB
   worker["Click worker<br/>batched counts<br/>(Weekend 3)"]:::later
   metrics["Prometheus + Grafana<br/>(Weekend 2)"]:::later
 
-  client --> cdn --> lb --> apps
-  client -- "today: direct" --> ruby
+  client -.-> cdn -.-> lb
+  client -- "today" --> lb
+  lb --> apps
   apps -- "~4,000 reads/s<br/>GET /code" --> cache
   cache -. "cache miss" .-> replica
   apps -- "~40 writes/s<br/>POST /shorten" --> db
@@ -88,6 +89,7 @@ url-shortener/
   db/init/             schema, applied the first time the database starts
   apps/                one folder per language, added step by step
     ruby/              Sinatra + Puma, on host port 8001
+  nginx/nginx.conf     load balancer config: upstream pool, keepalive, timing log
   scripts/smoke.sh     checks any running app against CONTRACT.md
 ```
 
@@ -95,12 +97,23 @@ url-shortener/
 
 ```sh
 docker compose up -d
-docker compose ps                                        # both services should show "healthy"
+docker compose ps                                        # every service should show "healthy"
 docker compose exec db psql -U app -d shortener -c '\d urls'
 ```
 
-Postgres is on host port 15432 and Redis on 16379, so they won't clash with
-anything already running on your Mac.
+| Port | What | Use it for |
+| --- | --- | --- |
+| 8080 | nginx | Everything: this is the public entry point, and what `short_url` points at |
+| 8001 | Ruby app, bypassing nginx | Debugging one implementation directly |
+| 15432 | Postgres | `psql`, or a GUI client |
+| 16379 | Redis | `redis-cli` |
+
+The odd host ports for Postgres and Redis avoid clashing with anything already
+running on your Mac.
+
+Check an implementation against the contract with `./scripts/smoke.sh http://localhost:8080`
+(through nginx) or `./scripts/smoke.sh` (straight to the Ruby app). Watch traffic,
+including which instance served each request, with `docker compose logs -f lb`.
 
 To wipe the database and re-apply the schema: `docker compose down -v`, then `up -d` again.
 
