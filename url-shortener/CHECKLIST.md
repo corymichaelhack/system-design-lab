@@ -57,7 +57,11 @@ Break-it experiments: run each under load and write one line on what happened.
 - [ ] Kill one app instance mid-test. How many requests fail, and for how long?
 - [ ] Shrink the DB connection pool to 2, below Puma's 5 threads (`DB_POOL=2 docker compose up -d ruby`). Where does latency climb?
 - [ ] Send 90% of reads to 1% of codes (hot keys). What happens to hit rate?
-- [ ] Flush Redis under load (cold cache). How long until p99 recovers?
+- [x] Flush Redis under load (cold cache). How long until p99 recovers?
+  - Measured with the Redis restart above (it comes back empty), at 2,000 req/s: p99 never moved
+    (under 1 ms in the app). Hit rate refills slowly, ~32% after 30 s, because k6 picks codes
+    uniformly from 100k; real traffic is skewed. Not measured near the ceiling, where a miss's
+    3 round trips would cost more
 
 ## Weekend 3: Ship it and write it up
 

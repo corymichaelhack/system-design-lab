@@ -2,7 +2,7 @@
 
 In progress, started December 6, 2026. Done so far: a load test, a baseline,
 Prometheus + Grafana, 3 app instances behind nginx, container hardening, a
-Redis cache, and the first break-it experiment (stop Redis). Still to come: a read
+Redis cache, and two break-it experiments (stop Redis, cold cache). Still to come: a read
 replica, rate limiting and the other break-it experiments ([CHECKLIST.md](../CHECKLIST.md)).
 
 ## What runs now
@@ -42,6 +42,7 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | Cache hit rate after warm-up | 99.4%; 99,484 keys in 16.6 MB |
 | Redis stopped for 30 s at 2,000 req/s, no fallback | 100% read 500s, p99 2.9 s, 16% errors over the run |
 | The same, with fallback + circuit breaker | 0% errors, p99 1.8 ms |
+| Cold cache at 2,000 req/s (Redis back, empty) | App p99 under 1 ms throughout; hit rate ~32% after 30 s |
 
 Full tables: the Results section of the [README](../README.md#results).
 
@@ -118,6 +119,9 @@ Full tables: the Results section of the [README](../README.md#results).
 - *What happens when the cache goes down?* At first, a full outage, measured. Now
   reads fall back to the database behind a circuit breaker, which works because the
   database can carry the full read load. If it couldn't, I'd shed load instead.
+- *What if the cache is flushed?* Measured at 2,000 req/s: the database absorbed every
+  miss and p99 didn't move. The risk grows near capacity, and with uniform traffic the
+  cache takes minutes to refill; skewed real traffic refills it faster.
 - *How do you keep the cache correct?* TTLs capped at expiry, delete on write, and
   every out-of-band database change deletes the key. Negative caching stops floods
   of unknown codes from reaching the database.

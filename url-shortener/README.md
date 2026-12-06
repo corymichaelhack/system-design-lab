@@ -272,3 +272,21 @@ With the fallback, Postgres served all 2,000 reads/s alone. That is safe only be
 Postgres can take the whole read load (77% CPU at 5,000 req/s, measured above). When
 Redis came back it was empty (no persistence), so misses peaked at ~1,800/s and fell as
 the cache refilled.
+
+**Cold cache** (the same run, from the moment Redis came back empty; app-side numbers
+from Prometheus, 10 s windows):
+
+| Seconds after Redis started | App read p99 ms | Cache hits/s | Cache misses/s |
+| --- | --- | --- | --- |
+| 5 | 0.9 | 0 | 0 |
+| 10 | 0.8 | 17 | 625 |
+| 15 | 0.9 | 157 | 1,809 |
+| 20 | 1.0 | 323 | 1,677 |
+| 30 | 0.9 | 630 | 1,368 |
+
+At 2,000 req/s a cold cache cost nothing visible: Postgres took the misses and p99 stayed
+under 1 ms. The cache refilled slowly (~32% hits after 30 s) because k6 picks codes
+uniformly from 100,000, so each code is read about once every 50 s. Real traffic is
+skewed toward a few popular links, so a real cache would refill much faster. Near the
+ceiling a cold cache would hurt more: a miss costs three round trips (`GET`, `SELECT`,
+`SET`) against one for a hit. Not measured yet.
