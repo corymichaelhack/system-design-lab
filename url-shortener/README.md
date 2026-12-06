@@ -91,6 +91,7 @@ url-shortener/
     ruby/              Sinatra + Puma, on host port 8001
   nginx/nginx.conf     load balancer config: upstream pool, keepalive, timing log
   scripts/smoke.sh     checks any running app against CONTRACT.md
+  scripts/seed.sh      bulk-loads links and writes load/codes.json (git-ignored)
 ```
 
 ## Run the shared infrastructure
@@ -116,6 +117,17 @@ Check an implementation against the contract with `./scripts/smoke.sh http://loc
 including which instance served each request, with `docker compose logs -f lb`.
 
 To wipe the database and re-apply the schema: `docker compose down -v`, then `up -d` again.
+
+## Seed data
+
+```sh
+./scripts/seed.sh            # 100,000 links; ./scripts/seed.sh 1000000 for a million
+```
+
+This loads links straight into Postgres with `COPY` (100k rows in about 0.35s on
+an M-series Mac), not through `POST /shorten`, and writes their codes to
+`load/codes.json` for the load test to pick from. It runs inside the Ruby container
+so it uses the same base62 encoder as the app.
 
 ## Back-of-envelope numbers
 

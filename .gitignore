@@ -18,5 +18,6 @@ vendor/bundle/
 .terraform/
 *.tfstate*
 
-# Load-test output
+# Load-test input and output (regenerate with scripts/seed.sh)
 *.k6.json
+codes.json
