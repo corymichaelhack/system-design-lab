@@ -1,0 +1,85 @@
+# URL shortener checklist
+
+Progress against the build plan, weekend by weekend. Tick items here as they land,
+in the same commit as the work. Where the repo made a different choice from the
+original plan, the note says so; the repo is the source of truth.
+
+## Implementations
+
+Each one must pass `./scripts/smoke.sh` against [CONTRACT.md](CONTRACT.md).
+
+- [x] Ruby (Sinatra + Puma), `apps/ruby/`
+- [ ] TypeScript
+- [ ] Go
+- [ ] Rust
+
+## Weekend 1: Core service
+
+Goal: `POST /shorten` returns a code and `GET /{code}` redirects, all running in Docker Compose.
+
+- [x] Do the back-of-envelope math: ~40 writes/s, ~4,000 reads/s, ~50 GB/month (see [README](README.md))
+- [x] Write the API: `POST /shorten {url}` returns `{code}`; `GET /{code}` redirects
+- [x] Create the `urls` table ([db/init/001_schema.sql](db/init/001_schema.sql))
+  - Changed from the plan: `code` is `VARCHAR(16)`, not `VARCHAR(10)`
+- [x] Generate codes by base62-encoding the row id
+  - Changed from the plan: ids start at 62^5, so codes are 6+ characters (first code `100000`)
+- [x] Return 302, not 301
+- [x] Validate input URLs; return 404 for unknown or expired codes
+- [x] Docker Compose with Postgres, Redis and nginx (nginx on :8080 load-balances the apps)
+- [x] Seed script: `./scripts/seed.sh` loads 100k links and writes `load/codes.json`
+
+## Weekend 2: Scale it, measure it, break it
+
+Record req/s, p99 latency and error rate after every change, in the README's Results section.
+
+- [ ] Install k6 (`brew install k6`) and write `load/load.js` (100 reads per write)
+- [ ] Add Prometheus + Grafana: request rate, p95/p99 latency, error rate, cache hit rate, DB connections
+- [ ] Baseline: 1 app instance, no cache
+- [ ] Cache-aside on `GET`: Redis first, Postgres on a miss, write back with a TTL; cache unknown codes briefly too
+- [ ] Scale out: drop the app's direct host port, then `docker compose up --scale ruby=3` (nginx picks up new instances by itself)
+- [ ] Postgres read replica; send cache-miss reads to it
+- [ ] Rate-limit `POST /shorten` per IP with a Redis counter (read the client IP from `X-Forwarded-For`)
+
+Break-it experiments: run each under load and write one line on what happened.
+
+- [ ] Stop Redis mid-test. Does the app fall back to Postgres or fall over?
+- [ ] Kill one app instance mid-test. How many requests fail, and for how long?
+- [ ] Shrink the DB connection pool to 5 (`DB_POOL`). Where does latency climb?
+- [ ] Send 90% of reads to 1% of codes (hot keys). What happens to hit rate?
+- [ ] Flush Redis under load (cold cache). How long until p99 recovers?
+
+## Weekend 3: Ship it and write it up
+
+- [ ] Deploy the Compose stack to a small VPS or a free tier (check current limits first)
+- [ ] Cloudflare's free plan in front for DNS and TLS
+- [ ] Async click tracking: each redirect pushes to a Redis Stream; a worker writes batched counts to Postgres
+- [ ] `GET /{code}/stats` reads those counts
+- [ ] One load test against the deployed version, compared with laptop numbers
+- [ ] README: architecture diagram, back-of-envelope math, load-test table, what broke and why, what changes at 100x
+- [ ] Optional stretch: rebuild the core on Lambda + API Gateway + DynamoDB and compare
+
+## Optional Weekend 4: Terraform and Kubernetes
+
+Terraform:
+
+- [ ] Define the VPS and the Cloudflare DNS record in Terraform
+- [x] Keep state out of the repo (`*.tfstate*` and `.terraform/` are in `.gitignore`)
+- [ ] Practice the full loop: `terraform apply`, then `terraform destroy`
+
+Kubernetes with kind:
+
+- [ ] Create a local cluster with `kind create cluster`
+- [ ] Turn each Compose service into a Deployment and a Service; move passwords into a Secret
+- [ ] Run Postgres as a StatefulSet with a persistent volume
+- [ ] Install metrics-server (`--kubelet-insecure-tls` on kind), then a HorizontalPodAutoscaler for the app
+- [ ] Run k6 inside the cluster as a Job
+- [ ] Delete app pods mid-test and compare recovery with Weekend 2's killed instance
+- [ ] Write down what got simpler and what got harder than Compose + nginx
+
+## Cost guardrails
+
+- [ ] Billing alert (say, $5) on any cloud account the day you open it
+- [ ] Skip managed Kafka, NAT gateways and managed Redis
+- [ ] Stop or delete cloud resources at the end of each session
+- [ ] Re-check free-tier limits before relying on one
+- [x] Secrets in a git-ignored `.env`, never in the repo

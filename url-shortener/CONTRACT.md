@@ -7,7 +7,9 @@ any of them sit behind the load balancer and pass the same tests.
 
 ### `POST /shorten`
 
-Request: `Content-Type: application/json`, body `{"url": "https://example.com/a/long/path"}`
+Request: `Content-Type: application/json`, body `{"url": "https://example.com/a/long/path"}`.
+Parse the body as JSON even if the `Content-Type` header is missing or different
+(`curl -d` sends form encoding by default).
 
 | Response | When |
 | --- | --- |
