@@ -94,6 +94,8 @@ url-shortener/
   nginx/nginx.conf     load balancer config: upstream pool, keepalive, timing log
   scripts/smoke.sh     checks any running app against CONTRACT.md
   scripts/seed.sh      bulk-loads links and writes load/codes.json (git-ignored)
+  scripts/ceiling.sh   runs the load test at rising rates, one table row per step
+  load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
 ```
 
 ## Run the shared infrastructure
@@ -139,4 +141,25 @@ so it uses the same base62 encoder as the app.
 
 ## Results
 
-_Fill in as you go: load-test numbers per implementation, and what broke and why._
+All runs: Apple M3 Pro (12 cores), Docker Desktop with 12 CPUs and 8 GB, k6 on the
+same Mac through nginx on :8080. Mix: 100 reads per write. Pass = read p99 under
+100 ms, write p99 under 200 ms, errors under 1%. Numbers compare one setup with
+another; they aren't absolute capacity.
+
+Run it yourself: `k6 run -e RATE=1000 load/load.js`, or `./scripts/ceiling.sh` for the stepped table.
+
+### Baseline: 1 Ruby instance (1 vCPU), no cache
+
+| Reads/s asked | Achieved req/s | p50 ms | p95 ms | p99 ms | Errors | Ruby CPU | Postgres CPU | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1,000 | 1,010 | 0.6 | 0.8 | 1.5 | 0% | 31% | 7% | Pass |
+| 2,000 | 2,020 | 0.5 | 0.7 | 2.6 | 0% | 45% | 9% | Pass |
+| 3,000 | 3,030 | 0.5 | 5.7 | 26.8 | 0% | 82% | 18% | Pass |
+| 3,250 | 3,283 | 0.6 | 16.0 | 44.9 | 0% | 90% | 18% | Pass |
+| 3,500 | 3,531 | 1.2 | 53.0 | 111.2 | 0% | 99% | 21% | Fail |
+| 4,000 | 3,840 | 353.2 | 624.4 | 867.2 | 0% | 100% | 24% | Fail |
+
+**Ceiling: about 3,300 reads/s.** The Ruby app's single core is the bottleneck;
+Postgres never passes 24% CPU. Past the ceiling, nothing errors: requests queue,
+so latency explodes (p50 goes from 0.6 ms to 353 ms) and k6 drops 3,301 requests it
+couldn't start on time.

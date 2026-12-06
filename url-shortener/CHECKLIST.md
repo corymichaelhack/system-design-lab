@@ -32,9 +32,10 @@ Goal: `POST /shorten` returns a code and `GET /{code}` redirects, all running in
 
 Record req/s, p99 latency and error rate after every change, in the README's Results section.
 
-- [ ] Install k6 (`brew install k6`) and write `load/load.js` (100 reads per write)
+- [x] Install k6 (`brew install k6`) and write `load/load.js` (100 reads per write)
+- [x] Baseline: 1 app instance, no cache. Ceiling about 3,300 reads/s, limited by the app's CPU (README Results)
+  - Changed from the plan: measured with k6 alone, before Prometheus + Grafana
 - [ ] Add Prometheus + Grafana: request rate, p95/p99 latency, error rate, cache hit rate, DB connections
-- [ ] Baseline: 1 app instance, no cache
 - [ ] Cache-aside on `GET`: Redis first, Postgres on a miss, write back with a TTL; cache unknown codes briefly too
 - [ ] Scale out: drop the app's direct host port, then `docker compose up --scale ruby=3` (nginx picks up new instances by itself)
 - [ ] Postgres read replica; send cache-miss reads to it
@@ -43,6 +44,9 @@ Record req/s, p99 latency and error rate after every change, in the README's Res
 Break-it experiments: run each under load and write one line on what happened.
 
 - [ ] Stop Redis mid-test. Does the app fall back to Postgres or fall over?
+- [ ] Restart Postgres mid-test (`docker compose restart db`). Does Ruby recover without restarting?
+  Record database-backed read/write failures, time from Postgres readiness to sustained
+  successful requests, and whether `/healthz` reflects the outage.
 - [ ] Kill one app instance mid-test. How many requests fail, and for how long?
 - [ ] Shrink the DB connection pool to 5 (`DB_POOL`). Where does latency climb?
 - [ ] Send 90% of reads to 1% of codes (hot keys). What happens to hit rate?

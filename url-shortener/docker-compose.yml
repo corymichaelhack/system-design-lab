@@ -10,7 +10,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
       POSTGRES_DB: ${POSTGRES_DB:-shortener}
     ports:
-      - "15432:5432"   # host port 15432 avoids clashing with a local Postgres
+      - "127.0.0.1:15432:5432"   # localhost only; avoids clashing with a local Postgres
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./db/init:/docker-entrypoint-initdb.d:ro   # runs only on the first start
@@ -23,7 +23,7 @@ services:
   cache:
     image: redis:8
     ports:
-      - "16379:6379"
+      - "127.0.0.1:16379:6379"   # localhost only
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s

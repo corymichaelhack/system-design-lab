@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Performance sweep: runs load/load.js at rising read rates to find the throughput
+# ceiling, sampling container CPU mid-run to show what saturates. Each row's verdict
+# includes load.js's response-status checks and performance thresholds. Failed checks
+# matter because load.js attaches a threshold to them; k6 does not require these assertions.
+# Run smoke.sh first to verify the API contract (fields, redirects, invalid input, expiry).
+# This wrapper summarizes k6 results; it does not add endpoint correctness checks.
+#
+#   ./scripts/ceiling.sh                        # default steps
+#   ./scripts/ceiling.sh 500 1000 2000          # your own steps (reads/s)
+#   DURATION=1m ./scripts/ceiling.sh
+#
+# Run from the url-shortener folder with the stack up and load/codes.json seeded.
+set -uo pipefail
+
+steps=("$@")
+[[ ${#steps[@]} -eq 0 ]] && steps=(250 500 1000 1500 2000 3000 4000)
+duration="${DURATION:-30s}"
+seconds="${duration%s}"; [[ "$duration" == *m ]] && seconds=$(( ${duration%m} * 60 ))
+
+cpu_of() { # cpu_of <service> → its CPU % from a docker stats snapshot
+  awk -v s="url-shortener-$1-1" '$1 == s { print $2 }' <<<"$stats"
+}
+
+printf '\n%-7s %-9s %-9s %-9s %-9s %-7s %-8s %-6s %-6s %-6s %s\n' \
+  target achieved p50_ms p95_ms p99_ms err% dropped ruby db lb verdict
+for rate in "${steps[@]}"; do
+  k6 run -q -e RATE="$rate" -e DURATION="$duration" load/load.js > /tmp/ceiling-$$.txt 2>&1 &
+  k6_pid=$!
+  sleep $(( seconds * 2 / 3 ))   # sample CPU once the step has settled
+  stats="$(docker stats --no-stream --format '{{.Name}} {{.CPUPerc}}')"
+  wait "$k6_pid"
+
+  python3 - "$rate" "$(cpu_of ruby)" "$(cpu_of db)" "$(cpu_of lb)" <<'EOF'
+import json, sys
+rate, ruby, db, lb = sys.argv[1:]
+m = json.load(open(f"load/results/rate-{rate}.k6.json"))["metrics"]
+r = m["http_req_duration{scenario:reads}"]["values"]
+ok = all(t["ok"] for x in m.values() for t in x.get("thresholds", {}).values())
+dropped = m.get("dropped_iterations", {}).get("values", {}).get("count", 0)
+print(f"{rate:<7} {m['http_reqs']['values']['rate']:<9.0f} {r['p(50)']:<9.1f} {r['p(95)']:<9.1f} "
+      f"{r['p(99)']:<9.1f} {m['http_req_failed']['values']['rate']*100:<7.2f} {dropped:<8} "
+      f"{ruby:<6} {db:<6} {lb:<6} {'PASS' if ok else 'FAIL'}")
+EOF
+  sleep 5   # let queues drain between steps
+done
+rm -f /tmp/ceiling-$$.txt
+echo
+echo "Latencies are for reads (GET /{code}). Full k6 output per step: load/results/rate-<N>.k6.json"
+echo "CPU: 100% = one full core. ruby is capped at 1 core."

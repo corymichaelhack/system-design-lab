@@ -13,3 +13,4 @@ measured, not memorized.
 - Docker Desktop or OrbStack (every service and every language runs in a container,
   so you don't need Ruby, Node, Go or Rust installed locally)
 - k6 for load testing (`brew install k6`), from Weekend 2 on
+- Python 3 for JSON parsing in the smoke checks and throughput sweep scripts
