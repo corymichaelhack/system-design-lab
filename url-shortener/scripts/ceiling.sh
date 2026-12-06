@@ -18,11 +18,12 @@ steps=("$@")
 duration="${DURATION:-30s}"
 seconds="${duration%s}"; [[ "$duration" == *m ]] && seconds=$(( ${duration%m} * 60 ))
 
-cpu_of() { # cpu_of <service> → its CPU % from a docker stats snapshot
-  awk -v s="url-shortener-$1-1" '$1 == s { print $2 }' <<<"$stats"
+cpu_of() { # cpu_of <service> → CPU % of each of its instances, e.g. 98%/97%/99%
+  awk -v s="^url-shortener-$1-[0-9]+$" '$1 ~ s { sub(/\.[0-9]+%/, "%", $2); out = out (out ? "/" : "") $2 } END { print out }' \
+    <<<"$(sort <<<"$stats")"
 }
 
-printf '\n%-7s %-9s %-9s %-9s %-9s %-7s %-8s %-6s %-6s %-6s %s\n' \
+printf '\n%-7s %-9s %-9s %-9s %-9s %-7s %-8s %-14s %-6s %-6s %s\n' \
   target achieved p50_ms p95_ms p99_ms err% dropped ruby db lb verdict
 for rate in "${steps[@]}"; do
   k6 run -q -e RATE="$rate" -e DURATION="$duration" load/load.js > /tmp/ceiling-$$.txt 2>&1 &
@@ -40,11 +41,11 @@ ok = all(t["ok"] for x in m.values() for t in x.get("thresholds", {}).values())
 dropped = m.get("dropped_iterations", {}).get("values", {}).get("count", 0)
 print(f"{rate:<7} {m['http_reqs']['values']['rate']:<9.0f} {r['p(50)']:<9.1f} {r['p(95)']:<9.1f} "
       f"{r['p(99)']:<9.1f} {m['http_req_failed']['values']['rate']*100:<7.2f} {dropped:<8} "
-      f"{ruby:<6} {db:<6} {lb:<6} {'PASS' if ok else 'FAIL'}")
+      f"{ruby:<14} {db:<6} {lb:<6} {'PASS' if ok else 'FAIL'}")
 EOF
   sleep 5   # let queues drain between steps
 done
 rm -f /tmp/ceiling-$$.txt
 echo
 echo "Latencies are for reads (GET /{code}). Full k6 output per step: load/results/rate-<N>.k6.json"
-echo "CPU: 100% = one full core. ruby is capped at 1 core."
+echo "CPU: 100% = one full core. Each ruby instance is capped at 1 core; one value per instance."

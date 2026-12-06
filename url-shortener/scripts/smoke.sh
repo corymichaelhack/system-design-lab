@@ -3,15 +3,15 @@
 # including response fields, redirects, invalid input and expiry. Run before load tests.
 # This script is independent of k6; load.js measures performance and ceiling.sh sweeps rates.
 #
-#   ./scripts/smoke.sh                        # the Ruby app, directly on :8001
-#   ./scripts/smoke.sh http://localhost:8080  # whatever sits behind nginx
+#   ./scripts/smoke.sh                        # through nginx on :8080
+#   ./scripts/smoke.sh http://localhost:8002  # another implementation's direct port
 #
 # Requires curl, Python 3 (JSON parsing), and Docker Compose. Run from url-shortener
 # with the stack up (docker compose up -d). The expiry check edits that stack's DB,
 # so BASE must point at an app using it. DB credentials come from the db container.
 set -uo pipefail
 
-BASE="${1:-http://localhost:8001}"
+BASE="${1:-http://localhost:8080}"
 pass=0
 fail=0
 

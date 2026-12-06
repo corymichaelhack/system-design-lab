@@ -16,8 +16,8 @@ flowchart TB
   lb["nginx load balancer<br/>:8080"]
 
   subgraph apps ["App instances (any language)"]
-    ruby["Ruby / Sinatra<br/>1 vCPU, 512 MB"]
-    more["more Ruby replicas,<br/>TypeScript, Go, Rust<br/>(Weekend 2+)"]:::later
+    ruby["Ruby / Sinatra × 3<br/>1 vCPU, 512 MB each"]
+    more["TypeScript, Go, Rust<br/>(later)"]:::later
   end
 
   cache[("Redis<br/>cache-aside, rate limit<br/>(Weekend 2)")]:::later
@@ -91,7 +91,7 @@ url-shortener/
   docker-compose.yml   shared Postgres + Redis, plus one service per app
   db/init/             schema, applied the first time the database starts
   apps/                one folder per language, added step by step
-    ruby/              Sinatra + Puma, on host port 8001
+    ruby/              Sinatra + Puma, 3 instances behind nginx (RUBY_REPLICAS)
   nginx/nginx.conf     load balancer config: upstream pool, keepalive, timing log
   monitoring/          Prometheus scrape config, Grafana datasource and dashboard
   scripts/smoke.sh     checks any running app against CONTRACT.md
@@ -111,7 +111,6 @@ docker compose exec db psql -U app -d shortener -c '\d urls'
 | Port | What | Use it for |
 | --- | --- | --- |
 | 8080 | nginx | Everything: this is the public entry point, and what `short_url` points at |
-| 8001 | Ruby app, bypassing nginx | Debugging one implementation directly |
 | 15432 | Postgres | `psql`, or a GUI client |
 | 16379 | Redis | `redis-cli` |
 | 3000 | Grafana | The "URL shortener" dashboard opens as the home page, no login |
@@ -120,8 +119,22 @@ docker compose exec db psql -U app -d shortener -c '\d urls'
 The odd host ports for Postgres and Redis avoid clashing with anything already
 running on your Mac.
 
-Check an implementation against the contract with `./scripts/smoke.sh http://localhost:8080`
-(through nginx) or `./scripts/smoke.sh` (straight to the Ruby app). Watch traffic,
+### Local security defaults
+
+All published ports bind to `127.0.0.1`, so you can use the lab from your own machine.
+Containers communicate with each other through Docker's internal network. The Ruby
+app runs as an unprivileged user (UID/GID 10001), with a read-only container filesystem,
+64 MB of writable temporary storage at `/tmp`, all Linux capabilities dropped, and
+privilege escalation through setuid executables disabled. Code and gems remain owned
+by root. Health checks and the seed script run as the same unprivileged user.
+
+This is a local learning setup with disposable data: `app:app` is an example database
+credential, and Grafana allows anonymous admin access on localhost. Before exposing
+the lab remotely, configure authentication, secrets, TLS and abuse controls for that
+deployment.
+
+Check an implementation against the contract with `./scripts/smoke.sh`
+(through nginx on localhost:8080). Watch traffic,
 including which instance served each request, with `docker compose logs -f lb`.
 
 To wipe the database and re-apply the schema: `docker compose down -v`, then `up -d` again.
@@ -170,3 +183,35 @@ Run it yourself: `k6 run -e RATE=1000 load/load.js`, or `./scripts/ceiling.sh` f
 Postgres never passes 24% CPU. Past the ceiling, nothing errors: requests queue,
 so latency explodes (p50 goes from 0.6 ms to 353 ms) and k6 drops 3,301 requests it
 couldn't start on time.
+
+### Scale out: 3 Ruby instances (1 vCPU each), no cache
+
+| Reads/s asked | Achieved req/s | p50 ms | p95 ms | p99 ms | Errors | Ruby CPU (each) | Postgres CPU | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 3,000 | 3,030 | 0.7 | 1.7 | 9.7 | 0% | 42% | 21% | Pass |
+| 4,000 | 4,040 | 0.7 | 1.8 | 6.4 | 0% | 53% | 27% | Pass |
+| 5,000 | 5,050 | 0.9 | 5.6 | 30.0 | 0% | 83% | 56% | Pass |
+| 6,000 | 6,058 | 1.9 | 49.2 | 92.8 | 0% | 95% | 59% | Pass |
+| 8,000 | 6,399 | 1,108.1 | 1,539.6 | 1,655.6 | 0% | 104% | 77% | Fail |
+
+**Ceiling: about 6,000 reads/s, 1.8x the single instance, not 3x.** All three
+instances reach 100% CPU, and each request costs about twice the CPU it did with
+one instance (2,000 req/s per instance: 45% alone, ~95% here). Likely cause: k6,
+Docker's networking and 12 nginx workers compete with the apps for the same 12 host
+cores, half of them efficiency cores. Not yet proven; nginx's upstream `keepalive 32`
+(connection churn into Ruby) is the other suspect. Postgres is now at 59–77% CPU,
+so it's next in line.
+
+What broke on the way:
+
+- **nginx ran out of connections.** With the default `worker_connections 1024`, the
+  first run collapsed above 6,000 req/s: 46.9% errors at 8,000, and only 1,500 req/s
+  achieved at 10,000, less than one instance. nginx logged ~48,000
+  `worker_connections are not enough` alerts and returned 1,228 500s without reaching
+  the app. Slow responses made k6 open more connections, which made things slower.
+  Raised to 8,192 in [nginx/nginx.conf](nginx/nginx.conf); the table above is after the fix.
+- **Above ~8,000 req/s the test rig fails, not the system.** k6 gets
+  `connect: connection refused` before requests reach Docker: macOS queues at most 128
+  pending connections per listening socket (`kern.ipc.somaxconn`), and Docker
+  Desktop's port forwarder overflows it. Running k6 inside the Docker network
+  would avoid it.

@@ -39,12 +39,27 @@ services:
       REDIS_URL: redis://cache:6379
       BASE_URL: http://localhost:8080
       PORT: "8000"
-    ports:
-      - "8001:8000"   # direct access, bypassing nginx, for debugging
+    # No host port: several instances can't all bind the same port on your Mac,
+    # so every request goes through nginx, as real traffic would. To reach one
+    # instance directly: docker compose exec ruby ruby -rnet/http -e 'puts Net::HTTP.get(URI("http://localhost:8000/healthz"))'
+    #
+    # How many instances run. Set here (not with --scale) so a plain
+    # `docker compose up -d` never silently drops back to one.
+    # One instance, for comparisons: RUBY_REPLICAS=1 docker compose up -d
+    deploy:
+      replicas: ${RUBY_REPLICAS:-3}
     # Each instance gets the resources of a small cloud server (about one
     # 1-vCPU task), so running more instances behaves like adding servers.
     cpus: 1
     mem_limit: 512m
+    # The app needs writable temporary files, but no changes to its code or gems.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       db:
         condition: service_healthy
@@ -59,12 +74,14 @@ services:
   lb:
     image: nginx:1.30-alpine
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     volumes:
       # Mount the folder, not the file: editors save by replacing the file, and a
-      # single-file mount stays attached to the old, deleted copy. nginx loads
-      # every *.conf in conf.d. After editing, run: docker compose exec lb nginx -s reload
-      - ./nginx:/etc/nginx/conf.d:ro
+      # single-file mount stays attached to the old, deleted copy.
+      # After editing, run: docker compose exec lb nginx -s reload
+      - ./nginx:/etc/nginx/lab:ro
+    # Use our main config (connection limits) instead of the image's.
+    command: ["nginx", "-c", "/etc/nginx/lab/nginx.conf", "-g", "daemon off;"]
     depends_on:
       ruby:
         condition: service_healthy
@@ -85,7 +102,7 @@ services:
       - --storage.tsdb.retention.time=7d   # local lab: a week of history is plenty
       - --web.enable-lifecycle             # reload config with: curl -X POST localhost:9090/-/reload
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./monitoring:/etc/prometheus:ro   # folder mount, for the same reason as nginx
       - promdata:/prometheus
@@ -101,7 +118,7 @@ services:
   grafana:
     image: grafana/grafana:13.2.7
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       # Local lab only: open Grafana without a login. Never do this on a public server.
       GF_AUTH_ANONYMOUS_ENABLED: "true"

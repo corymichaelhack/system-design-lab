@@ -38,7 +38,10 @@ Record req/s, p99 latency and error rate after every change, in the README's Res
 - [x] Add Prometheus + Grafana: request rate, p95/p99 latency, error rate, DB connections (dashboard on :3000)
   - Cache hit rate gets added with the cache
 - [ ] Cache-aside on `GET`: Redis first, Postgres on a miss, write back with a TTL; cache unknown codes briefly too
-- [ ] Scale out: drop the app's direct host port, then `docker compose up --scale ruby=3` (nginx picks up new instances by itself)
+- [x] Scale out to 3 instances (`RUBY_REPLICAS`, default 3). Ceiling about 6,000 reads/s, 1.8x one instance (README Results)
+  - Needed nginx `worker_connections` raised from 1024 to 8192 first
+- [ ] Find why 3 instances give 1.8x, not 3x: raise nginx upstream `keepalive` and compare CPU per request
+- [ ] Run k6 inside the Docker network, past the macOS listen-queue limit (~8,000 req/s)
 - [ ] Postgres read replica; send cache-miss reads to it
 - [ ] Rate-limit `POST /shorten` per IP with a Redis counter (read the client IP from `X-Forwarded-For`)
 

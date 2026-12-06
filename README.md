@@ -6,7 +6,7 @@ measured, not memorized.
 
 | Problem | Status | Implementations | Headline result |
 | --- | --- | --- | --- |
-| [URL shortener](url-shortener/) | Weekend 1 done ([checklist](url-shortener/CHECKLIST.md)) | Ruby; TypeScript, Go, Rust planned | – |
+| [URL shortener](url-shortener/) | Weekend 1 done ([checklist](url-shortener/CHECKLIST.md)) | Ruby; TypeScript, Go, Rust planned | 1 → 3 Ruby instances: 3,300 → 6,000 reads/s |
 
 ## Prerequisites
 
