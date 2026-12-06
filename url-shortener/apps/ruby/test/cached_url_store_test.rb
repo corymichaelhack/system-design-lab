@@ -1,16 +1,23 @@
 require "minitest/autorun"
 require_relative "../lib/cached_url_store"
 
-# A stand-in for Redis that records each key's TTL.
+# A stand-in for Redis that records each key's TTL. Set `down = true` to make every
+# call fail the way redis-client does when it can't connect.
 class FakeRedis
-  attr_reader :data, :ttls
+  attr_reader :data, :ttls, :calls
+  attr_accessor :down
 
   def initialize
     @data = {}
     @ttls = {}
+    @calls = 0
+    @down = false
   end
 
   def call(command, key, *args)
+    @calls += 1
+    raise RedisClient::CannotConnectError, "getaddrinfo: Name or service not known" if down
+
     case command
     when "GET" then @data[key]
     when "DEL" then @ttls.delete(key); @data.delete(key) ? 1 : 0
@@ -53,12 +60,20 @@ class CachedUrlStoreTest < Minitest::Test
   def setup
     @redis = FakeRedis.new
     @results = []
+    @logs = []
+    @now = 0.0 # the circuit breaker's monotonic clock, in seconds
   end
 
   def cached(store, ttl: 3600, negative_ttl: 30)
+    breaker = CircuitBreaker.new(threshold: 3, cooldown: 5, clock: -> { @now })
     CachedUrlStore.new(store, redis: @redis, ttl: ttl, negative_ttl: negative_ttl,
+                       breaker: breaker, log: ->(message) { @logs << message },
                        clock: -> { NOW }, random: Random.new(1),
                        on_lookup: ->(result) { @results << result })
+  end
+
+  def known_link_store
+    FakeStore.new("abc123" => { long_url: "https://a.example", expires_at: nil })
   end
 
   def test_miss_reads_the_database_then_hits_the_cache
@@ -116,5 +131,60 @@ class CachedUrlStoreTest < Minitest::Test
 
   def test_pool_stats_come_from_the_database_store
     assert_equal({ size: 5, available: 5 }, cached(FakeStore.new).pool_stats)
+  end
+
+  # --- Redis down: fall back to Postgres -------------------------------------
+
+  def test_reads_fall_back_to_the_database_when_redis_is_down
+    @redis.down = true
+    cache = cached(known_link_store)
+
+    assert_equal "https://a.example", cache.find("abc123")
+    assert_nil cache.find("nope00")
+    assert_equal %i[unavailable unavailable], @results
+  end
+
+  def test_create_succeeds_when_redis_is_down
+    @redis.down = true
+    store = FakeStore.new
+
+    assert_equal "100000", cached(store).create("https://new.example"),
+                 "the link is saved in Postgres; a failed DEL must not turn that into a 500"
+  end
+
+  def test_after_three_failures_redis_is_skipped_for_the_cooldown
+    @redis.down = true
+    cache = cached(known_link_store)
+
+    5.times { cache.find("abc123") }
+
+    assert_equal 3, @redis.calls, "calls 4 and 5 should skip Redis entirely"
+    assert_equal 1, @logs.size, "log once when the circuit opens, not once per request"
+  end
+
+  def test_after_the_cooldown_one_success_closes_the_circuit
+    @redis.down = true
+    cache = cached(known_link_store)
+    3.times { cache.find("abc123") } # opens the circuit
+
+    @redis.down = false
+    @now += 5
+    cache.find("abc123") # trial call: Redis answers (a miss), so the circuit closes
+    cache.find("abc123")
+
+    assert_equal %i[unavailable unavailable unavailable miss hit], @results
+    assert_equal 2, @logs.size, "one line when it opens, one when it closes"
+  end
+
+  def test_a_failed_trial_call_reopens_the_circuit_at_once
+    @redis.down = true
+    cache = cached(known_link_store)
+    3.times { cache.find("abc123") }
+
+    @now += 5
+    cache.find("abc123") # trial call fails
+    cache.find("abc123") # skipped: the circuit opened again
+
+    assert_equal 4, @redis.calls
   end
 end

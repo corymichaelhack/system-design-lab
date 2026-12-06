@@ -6,22 +6,38 @@
 #   create: write to Postgres, then delete the code's key, so an earlier cached
 #           "not found" for that code can't hide the new link.
 #
-# Deliberately no fallback if Redis is down: the Weekend 2 "stop Redis" experiment
-# shows what happens without one, before we add it.
+# Redis is optional: if it's down, reads and writes go straight to Postgres. The
+# Weekend 2 "stop Redis" experiment showed the alternative: every read a 500, and
+# writes that were saved but reported as failed. A circuit breaker stops trying
+# Redis for a few seconds after repeated failures, so a hung Redis can't add its
+# timeout to every request.
+#
+# Falling back is only safe while Postgres can take the full read load on its own.
+# Measured: 3 instances at 5,000 req/s put Postgres at 77% CPU without the cache.
+require "redis-client"
+require_relative "circuit_breaker"
+
 class CachedUrlStore
   KEY_PREFIX = "url:"
   NOT_FOUND = "" # stored for unknown codes; no real long URL is empty
+  UNAVAILABLE = Object.new.freeze # returned by redis_call when Redis wasn't usable
 
   # redis:     anything with `call(command, *args)`, e.g. a RedisClient pool
   # ttl:       seconds to keep a found link (with ±10% jitter)
-  # on_lookup: called with :hit, :negative_hit or :miss, for metrics
-  def initialize(store, redis:, ttl:, negative_ttl:, on_lookup: ->(_) {},
+  # breaker:   decides when to skip Redis (see CircuitBreaker)
+  # on_lookup: called with :hit, :negative_hit, :miss or :unavailable, for metrics
+  # log:       called with a line when the circuit opens or closes
+  def initialize(store, redis:, ttl:, negative_ttl:,
+                 breaker: CircuitBreaker.new(threshold: 3, cooldown: 5),
+                 on_lookup: ->(_) {}, log: ->(message) { warn(message) },
                  clock: -> { Time.now }, random: Random.new)
     @store = store
     @redis = redis
     @ttl = ttl
     @negative_ttl = negative_ttl
+    @breaker = breaker
     @on_lookup = on_lookup
+    @log = log
     @clock = clock
     @random = random
   end
@@ -30,13 +46,20 @@ class CachedUrlStore
 
   def create(long_url)
     code = @store.create(long_url)
-    @redis.call("DEL", key(code))
+    # If this fails, a cached "not found" for the code can hide the new link for
+    # up to negative_ttl seconds. Better than a 500 for a link that was saved.
+    redis_call("DEL", key(code))
     code
   end
 
   # Returns the long URL, or nil if the code is unknown or expired.
   def find(code)
-    cached = @redis.call("GET", key(code))
+    cached = redis_call("GET", key(code))
+    if cached.equal?(UNAVAILABLE)
+      @on_lookup.call(:unavailable)
+      return @store.lookup(code)&.fetch(:long_url)
+    end
+
     if cached
       @on_lookup.call(cached == NOT_FOUND ? :negative_hit : :hit)
       return cached == NOT_FOUND ? nil : cached
@@ -46,10 +69,10 @@ class CachedUrlStore
     link = @store.lookup(code)
     if link
       ttl = ttl_for(link[:expires_at])
-      @redis.call("SET", key(code), link[:long_url], "EX", ttl) if ttl.positive?
+      redis_call("SET", key(code), link[:long_url], "EX", ttl) if ttl.positive?
       link[:long_url]
     else
-      @redis.call("SET", key(code), NOT_FOUND, "EX", @negative_ttl)
+      redis_call("SET", key(code), NOT_FOUND, "EX", @negative_ttl)
       nil
     end
   end
@@ -57,6 +80,21 @@ class CachedUrlStore
   private
 
   def key(code) = "#{KEY_PREFIX}#{code}"
+
+  # Runs one Redis command. Returns its result, or UNAVAILABLE if the circuit is
+  # open or the command failed. Never raises for Redis errors.
+  def redis_call(*command)
+    return UNAVAILABLE unless @breaker.allow?
+
+    result = @redis.call(*command)
+    @log.call("cache: Redis is back, circuit closed") if @breaker.success!
+    result
+  rescue RedisClient::Error => e
+    if @breaker.failure!
+      @log.call("cache: Redis unavailable (#{e.class}: #{e.message}); using Postgres only, retrying in a few seconds")
+    end
+    UNAVAILABLE
+  end
 
   # Jitter spreads expiries out: links cached in the same second (say, right after
   # a restart) won't all expire, and all hit Postgres, in the same second later.

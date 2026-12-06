@@ -246,3 +246,29 @@ What broke on the way:
   round trips (`GET`, `SELECT`, `SET`), on a busy host: a cache-off rerun right after
   also failed at 3,000. A fair A/B (same session, same warm-up) showed no difference.
   The errors were k6 hitting the macOS connection limit once latency exploded.
+
+### Break it: stop Redis mid-test
+
+2,000 reads/s for 90 s; `docker compose stop cache` at 30 s, `docker compose start cache`
+at 60 s. Run twice: first with no fallback, then with a fallback to Postgres behind a
+circuit breaker ([circuit_breaker.rb](apps/ruby/lib/circuit_breaker.rb)).
+
+| | No fallback | Fallback + circuit breaker |
+| --- | --- | --- |
+| Reads while Redis was down | 100% 500s | 100% 302s, from Postgres |
+| Throughput while down | ~770 req/s of the 2,000 asked | 2,000 req/s |
+| Read p99 over the run | 2,929 ms | 1.8 ms |
+| Errors over the run | 16.1%; k6 dropped 35,920 requests | 0% |
+| Writes while down | 479 answered 500, **and all 479 were saved** | All 201 |
+| Log lines | ~23,000 stack traces | 2 per instance: circuit open, circuit closed |
+| Recovery after `start` | ~10 s, no app restart | ~10 s, no app restart |
+
+Without a fallback, a cache outage was a full outage. It was also slow: each failed
+request paid for a failed DNS lookup and a logged stack trace, so the instances fell
+behind and latency rose for everyone. The worst part was the writes: clients were told
+their link failed when it was saved, so a retry would create a duplicate.
+
+With the fallback, Postgres served all 2,000 reads/s alone. That is safe only because
+Postgres can take the whole read load (77% CPU at 5,000 req/s, measured above). When
+Redis came back it was empty (no persistence), so misses peaked at ~1,800/s and fell as
+the cache refilled.

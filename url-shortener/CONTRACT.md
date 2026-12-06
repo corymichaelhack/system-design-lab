@@ -43,7 +43,7 @@ Grafana dashboard covers all of them:
 | `process_cpu_seconds_total` | counter | – | CPU time used; `rate()` of it = cores busy |
 | `db_pool_size` | gauge | – | Database connections in the pool |
 | `db_pool_in_use` | gauge | – | Connections checked out right now |
-| `cache_lookups_total` | counter | `result` | Redis lookups for `GET /{code}`: `hit`, `negative_hit` or `miss` |
+| `cache_lookups_total` | counter | `result` | Redis lookups for `GET /{code}`: `hit`, `negative_hit`, `miss`, or `unavailable` (Redis down, read from Postgres) |
 
 `route` is the route pattern (`GET /:code`), never the real path: one label value
 per code would create a time series per link. Histogram buckets start at 0.25 ms:
@@ -79,6 +79,10 @@ share one cache:
 - **Anything that changes or expires a link in Postgres must `DEL` its key**, or the
   cache keeps serving the old answer until the TTL runs out.
 - Redis runs as a cache: `maxmemory 256mb`, `allkeys-lru` eviction, no persistence.
+- **Redis is optional.** If a Redis call fails, read from or write to Postgres alone and
+  answer normally; never return a 500 because of the cache. After 3 failures in a row,
+  skip Redis for 5 seconds (circuit breaker), then try again. Log when that starts and
+  stops, not on every request.
 
 ## Configuration
 

@@ -48,7 +48,9 @@ Record req/s, p99 latency and error rate after every change, in the README's Res
 
 Break-it experiments: run each under load and write one line on what happened.
 
-- [ ] Stop Redis mid-test. Does the app fall back to Postgres or fall over?
+- [x] Stop Redis mid-test. Does the app fall back to Postgres or fall over?
+  - Fell over: 100% read 500s, p99 2.9 s, and 479 writes reported as failed but saved.
+    Added a fallback to Postgres with a circuit breaker: 0% errors, p99 1.8 ms (README Results)
 - [ ] Restart Postgres mid-test (`docker compose restart db`). Does Ruby recover without restarting?
   Record database-backed read/write failures, time from Postgres readiness to sustained
   successful requests, and whether `/healthz` reflects the outage.

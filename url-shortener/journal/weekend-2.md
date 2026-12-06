@@ -1,9 +1,9 @@
 # Weekend 2: Scale it, measure it, break it
 
 In progress, started December 6, 2026. Done so far: a load test, a baseline,
-Prometheus + Grafana, 3 app instances behind nginx, container hardening and a
-Redis cache. Still to come: a read replica, rate limiting and the break-it
-experiments ([CHECKLIST.md](../CHECKLIST.md)).
+Prometheus + Grafana, 3 app instances behind nginx, container hardening, a
+Redis cache, and the first break-it experiment (stop Redis). Still to come: a read
+replica, rate limiting and the other break-it experiments ([CHECKLIST.md](../CHECKLIST.md)).
 
 ## What runs now
 
@@ -20,6 +20,7 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | App metrics | [apps/ruby/lib/metrics.rb](../apps/ruby/lib/metrics.rb) | `/metrics`: requests, latency, CPU, DB pool, labeled by route pattern |
 | Monitoring | [monitoring/](../monitoring/) | Prometheus scrape config, Grafana datasource and 10-panel dashboard |
 | Cache-aside | [apps/ruby/lib/cached_url_store.rb](../apps/ruby/lib/cached_url_store.rb) | Wraps the Postgres store: TTL with jitter, capped at expiry; negative caching; `DEL` on create |
+| Circuit breaker | [apps/ruby/lib/circuit_breaker.rb](../apps/ruby/lib/circuit_breaker.rb) | Skips Redis for 5 s after 3 failures in a row, so an outage costs no timeouts |
 | Cache rules | [CONTRACT.md](../CONTRACT.md#caching) | Key format and TTLs, shared by every language so they share one cache |
 | nginx main config | [nginx/nginx.conf](../nginx/nginx.conf) | `worker_connections 8192` (the default 1024 collapsed throughput) |
 | Instance count | [docker-compose.yml](../docker-compose.yml) | `RUBY_REPLICAS`, default 3 |
@@ -39,6 +40,8 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | 3 instances at 10,000 req/s, before the nginx fix | 1,500 req/s achieved, 31% errors |
 | CPU per request, 3 instances vs. 1 (2,000 req/s each) | ~95% vs. 45% of a core |
 | Cache hit rate after warm-up | 99.4%; 99,484 keys in 16.6 MB |
+| Redis stopped for 30 s at 2,000 req/s, no fallback | 100% read 500s, p99 2.9 s, 16% errors over the run |
+| The same, with fallback + circuit breaker | 0% errors, p99 1.8 ms |
 
 Full tables: the Results section of the [README](../README.md#results).
 
@@ -74,9 +77,15 @@ Full tables: the Results section of the [README](../README.md#results).
 - **Unknown codes are cached too, for 30 s.** A flood of made-up codes would otherwise
   all reach Postgres. Creating a link deletes its key, so a cached "not found" can't
   hide a new link.
-- **No fallback when Redis is down, on purpose for now.** Reads fail fast (0.5 s
-  timeouts). The break-it experiment "stop Redis" will show the failure before a
-  fallback is added.
+- **No fallback at first, on purpose.** The "stop Redis" experiment ran without one
+  to see the real failure, then again with the fix.
+- **Redis is optional: fall back to Postgres, behind a circuit breaker.** A fallback
+  alone isn't enough: if Redis hangs instead of refusing, every request would wait the
+  0.5 s connect timeout first. After 3 failures in a row the breaker skips Redis for
+  5 s. It's per process, so each instance decides for itself; no shared state needed.
+- **A failed cache delete doesn't fail the write.** The link is saved; the risk is a
+  cached "not found" hiding it for up to 30 s. A 500 for a saved link is worse: the
+  client retries and creates a duplicate.
 - **`CACHE_ENABLED` switch.** The same build runs with and without the cache, so the
   before/after comparison changes exactly one thing.
 
@@ -95,6 +104,8 @@ Full tables: the Results section of the [README](../README.md#results).
 | 3 instances gave 1.8x, not 3x | Each request cost ~2x the CPU. Probably shared host cores; not proven | Scaling isn't linear on shared hardware |
 | Smoke test's expiry check got a 302, not a 404 | Test aged the link in Postgres, but the redirect had cached it for an hour | Any change behind the cache's back must delete the key |
 | First cache sweep looked like the cache halved the ceiling | 55% hit rate at the start (a miss is 3 round trips) on a busy host; cache-off rerun failed too | A/B back to back under the same conditions; one noisy run proves nothing |
+| Stopping Redis took the whole site down, slowly | No fallback; each failure paid a DNS lookup and a logged stack trace, so instances fell behind | A cache outage must not be a site outage; fail fast and log once |
+| 479 writes returned 500 but were saved | `create` deleted the cache key after the insert, and the delete raised | Report success once the source of truth has the data; side effects mustn't undo that |
 | Guessed the pure-Ruby Redis driver made hits expensive | Refuted: the fair A/B showed the same app CPU with or without the cache | Test a hypothesis before acting on it |
 
 ## Interview questions this weekend answers
@@ -104,6 +115,9 @@ Full tables: the Results section of the [README](../README.md#results).
 - *Would you add a cache?* Not first. The baseline showed the app, not the database,
   was the bottleneck. Measure before optimizing. When I did add it, Postgres went from
   77% to 6% CPU and the ceiling didn't move, because the app was still the limit.
+- *What happens when the cache goes down?* At first, a full outage, measured. Now
+  reads fall back to the database behind a circuit breaker, which works because the
+  database can carry the full read load. If it couldn't, I'd shed load instead.
 - *How do you keep the cache correct?* TTLs capped at expiry, delete on write, and
   every out-of-band database change deletes the key. Negative caching stops floods
   of unknown codes from reaching the database.
@@ -121,4 +135,4 @@ Full tables: the Results section of the [README](../README.md#results).
 
 1. Find why 3 instances give 1.8x: raise nginx's upstream `keepalive`, compare CPU per request.
 2. Run k6 inside the Docker network to get past the macOS connection limit.
-3. Read replica, rate limiting, then the break-it experiments (stop Redis first).
+3. Read replica, rate limiting, then the other break-it experiments.
