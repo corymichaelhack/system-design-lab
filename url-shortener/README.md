@@ -85,6 +85,7 @@ sequenceDiagram
 ```
 url-shortener/
   CHECKLIST.md         progress, weekend by weekend
+  journal/             one write-up per weekend: what was built, decided and broken
   CONTRACT.md          the API every implementation must match
   docker-compose.yml   shared Postgres + Redis, plus one service per app
   db/init/             schema, applied the first time the database starts
