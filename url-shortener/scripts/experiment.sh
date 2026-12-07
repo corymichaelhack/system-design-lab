@@ -13,6 +13,9 @@
 # Settings (environment):
 #   RATE       reads/s (default 2000; writes are 1 per 100 reads)
 #   DURATION   seconds of load (default 90)
+#   BASE       where k6 sends the load (default http://localhost:8080, the origin's
+#              load balancer); http://localhost:8081 goes through the edge
+#   ABUSE_RATE write-flood only: the flood's writes/s (default 1000)
 #   FAULT_AT   seconds into the load when the fault starts (default 30)
 #   FAULT_FOR  seconds until it's undone, if it can be (default 30)
 #   STEP       seconds per timeline row (default 5)
@@ -36,7 +39,8 @@ cd "$(dirname "$0")/.." || exit 1
 
 name="${1:-}"
 RATE="${RATE:-2000}" DURATION="${DURATION:-90}" FAULT_AT="${FAULT_AT:-30}"
-FAULT_FOR="${FAULT_FOR:-30}" STEP="${STEP:-5}"
+FAULT_FOR="${FAULT_FOR:-30}" STEP="${STEP:-5}" BASE="${BASE:-http://localhost:8080}"
+ABUSE_RATE="${ABUSE_RATE:-1000}"
 
 # The Redis that holds the click stream: the queue, or the cache in the one-Redis setup.
 clicks_service() { [[ "${CLICKS_REDIS_URL:-}" == *//cache:* ]] && echo cache || echo queue; }
@@ -134,6 +138,30 @@ by = {r["metric"]["result"]: float(r["value"][1]) for r in result}
 print(" ".join(f"{by.get(k, 0):.0f}" for k in ("queued", "refused", "unavailable")))
 PY_
 }
+# POST /shorten answers the apps gave so far, summed over the instances: 201s 429s.
+writes_answered() {
+  python3 - <<'PY_'
+import json, urllib.parse, urllib.request
+url = "http://localhost:9090/api/v1/query?" + urllib.parse.urlencode(
+    {"query": 'sum by (status) (http_requests_total{route="POST /shorten"})'})
+result = json.load(urllib.request.urlopen(url))["data"]["result"]
+by = {r["metric"]["status"]: float(r["value"][1]) for r in result}
+print(" ".join(f"{by.get(k, 0):.0f}" for k in ("201", "429")))
+PY_
+}
+# CPU time used so far by each service in cpu_services, in µs: its containers' cgroups.
+cpu_services=(ruby lb edge)
+cpu_used() {
+  local service id n total
+  for service in "${cpu_services[@]}"; do
+    total=0
+    for id in $(docker compose ps -q "$service"); do
+      n=$(docker exec "$id" cat /sys/fs/cgroup/cpu.stat 2>/dev/null | awk '/^usage_usec/ {print $2}')
+      total=$((total + ${n:-0}))
+    done
+    printf '%s ' "$total"
+  done
+}
 # Delete the hottest code's key every 100 ms, as if its TTL ran out, and count
 # how many deletes found it there (each is one expiry the app had to refill).
 expire_hot() {
@@ -172,6 +200,7 @@ echo "Experiment: $name. $(about "$name")"
 {
   echo "experiment $name"
   echo "RATE=$RATE DURATION=$DURATION FAULT_AT=$FAULT_AT FAULT_FOR=$FAULT_FOR"
+  echo "load sent to $BASE$([[ $name == write-flood ]] && echo ", flood of $ABUSE_RATE writes/s")"
   echo "CACHE_ENABLED=${CACHE_ENABLED:-default} READ_REPLICA_ENABLED=${READ_REPLICA_ENABLED:-default}" \
        "RATE_LIMIT_ENABLED=$RATE_LIMIT_ENABLED DB_POOL=${DB_POOL:-default} RUBY_REPLICAS=${RUBY_REPLICAS:-default}"
   if [[ -n "${HOT_KEYS:-}" ]]; then echo "reads: ${HOT_SHARE:-0}% to the $HOT_KEYS hottest codes"
@@ -179,7 +208,7 @@ echo "Experiment: $name. $(about "$name")"
   else echo "reads: every code equally likely"; fi
   echo "cache memory: ${CACHE_MAXMEMORY:-256mb (default)}"
   echo "app code: ${RUBY_SRC:-apps/ruby (this checkout)}"
-} | tee "$dir/settings.txt" | tail -5 | sed 's/^/  /'
+} | tee "$dir/settings.txt" | tail -6 | sed 's/^/  /'
 
 # Apply the settings. Compose recreates the apps only if a setting changed, and
 # starts anything a previous run left stopped.
@@ -200,12 +229,15 @@ clicks_drain 60 || echo "  the click worker hasn't emptied the stream ($(clicks_
 sleep 5 # a scrape after the last of them
 read -r queued_before refused_before unavailable_before <<<"$(clicks_recorded)"
 counted_before=$(clicks_counted)
+read -r stored_before limited_before <<<"$(writes_answered)"
 
 script=load/load.js
 [[ $name == write-flood ]] && script=load/abuse.js
+cpu_before=$(cpu_used)
 start=$(date +%s)
 event "load starts: $RATE reads/s for ${DURATION}s"
-k6 run -e RATE="$RATE" -e DURATION="${DURATION}s" ${hot[@]+"${hot[@]}"} "$script" > "$dir/k6.txt" 2>&1 &
+k6 run -e BASE="$BASE" -e RATE="$RATE" -e ABUSE_RATE="$ABUSE_RATE" -e DURATION="${DURATION}s" \
+  ${hot[@]+"${hot[@]}"} "$script" > "$dir/k6.txt" 2>&1 &
 k6pid=$!
 
 if [[ $name != none && $name != write-flood ]]; then
@@ -225,7 +257,14 @@ wait "$k6pid"
 k6_status=$?
 k6pid=""
 end=$(date +%s)
+cpu_after=$(cpu_used)
 event "load ends (k6 exit $k6_status)"
+# k6 stops within 30 s of DURATION. Much longer means the machine slept (a Mac on
+# battery does, lid closed): the load paused while the clock ran on.
+if ((end - start > DURATION + 30)); then
+  echo "WARNING: the load took $((end - start)) s, not $DURATION. Did the machine sleep? Then the numbers below are off." |
+    tee -a "$dir/settings.txt" >&2
+fi
 sleep 5 # one more Prometheus scrape
 drain_start=$(date +%s)
 clicks_drain 120 && drained=yes || drained=no
@@ -233,6 +272,37 @@ drain_secs=$(($(date +%s) - drain_start))
 sleep 5 # a scrape after the worker's last batch
 read -r queued_after refused_after unavailable_after <<<"$(clicks_recorded)"
 counted_after=$(clicks_counted)
+read -r stored_after limited_after <<<"$(writes_answered)"
+
+python3 - "$((end - start))" "$cpu_before" "$cpu_after" "${cpu_services[*]}" > "$dir/cpu.txt" <<'PY_'
+import sys
+secs = int(sys.argv[1])
+before, after, names = (a.split() for a in sys.argv[2:5])
+label = {"ruby": "apps", "lb": "load balancer", "edge": "edge"}
+cells = []
+for name, b, a in zip(names, before, after):
+    used = (int(a) - int(b)) / 1e6
+    # A container restarted during the run starts its count again: then this is off.
+    cells.append(f"{label.get(name, name)} {used:.1f} s ({used / secs:.2f} cores)" if used >= 0
+                 else f"{label.get(name, name)} - (restarted)")
+print(f"CPU during the load ({secs} s): " + ", ".join(cells))
+PY_
+if [[ $name == write-flood ]]; then
+  python3 - "$dir/k6.txt" "$stored_before" "$stored_after" "$limited_before" "$limited_after" \
+    > "$dir/flood.txt" <<'PY_'
+import re, sys
+k6 = open(sys.argv[1]).read()
+def k6_count(label):
+    m = re.search(rf"^{label}\s+(\d+)", k6, re.M)
+    return int(m.group(1)) if m else 0
+stored, limited = (int(float(a)) - int(float(b)) for b, a in (sys.argv[2:4], sys.argv[4:6]))
+refused = k6_count("refused")
+# abuse.js's readers never write, so every POST /shorten the apps saw was the flood's.
+print("Who answered the flood (the apps' counters; k6's 429s beyond the apps' came from the edge):")
+print(f"  reached the apps:    {stored + limited:,} ({stored:,} stored, {limited:,} refused by the apps' limiter)")
+print(f"  refused at the edge: {refused - limited:,}")
+PY_
+fi
 
 case $name in kill-worker | crash-mid-batch | crash-queue) export TIMELINE_CLICKS=1 ;; esac
 docker compose logs -t --no-log-prefix --since "$start" --until "$((end + 1))" lb 2>/dev/null |
@@ -265,6 +335,9 @@ echo
 sed -n '/^target/,/^verdict/p' "$dir/k6.txt"
 echo
 cat "$dir/timeline.txt"
+echo
+cat "$dir/cpu.txt"
+[[ -s "$dir/flood.txt" ]] && cat "$dir/flood.txt"
 echo
 cat "$dir/clicks.txt"
 if [[ -n "${TIMELINE_CLICKS:-}" ]]; then

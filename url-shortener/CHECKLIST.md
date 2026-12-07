@@ -141,7 +141,15 @@ The edge (stands in for Cloudflare):
 - [x] Cache redirects at the edge: how much load does it take off the apps, and how many clicks go uncounted?
   Hot traffic: 89.5% answered at the edge, apps' CPU −85%, and every one of those clicks uncounted
 - [x] Takedowns: a link expired at the origin kept redirecting at the edge until purged (`edge-purge.sh`)
-- [ ] Rate-limit at the edge and rerun `write-flood`: what does it save the apps compared with their own limiter?
+- [x] Rate-limit at the edge and rerun `write-flood`: what does it save the apps compared with their own limiter?
+  3,000 writes/s: 650 of 180,000 reached the apps, apps' CPU 2.64 → 1.15 cores, readers' p99
+  94 → 8 ms. 6,000 writes/s: the apps' limiter alone held the links to 60 but readers' p99 was
+  1.8 s; through the edge, 12 ms
+- [x] Request coalescing (`proxy_cache_lock`) made a request wait 500 ms whenever another for the
+  same code was in flight, even with the edge cache off. `proxy_cache_lock_timeout 20ms`: max 502 → 65 ms
+- [ ] Baseline for the edge's cost per refusal: the same reads through the edge with no flood
+  (`BASE=http://localhost:8081 ABUSE_RATE=1 ./scripts/experiment.sh write-flood`). Twice the Mac
+  slept mid-run; run it plugged in
 - [x] Client IPs through two proxies: the apps trust only the edge's header. Before the fix every
   client was the edge, and one client's flood got another client 429
 - [ ] TLS at the edge with a self-signed certificate: what does a handshake cost, with and without keep-alive?

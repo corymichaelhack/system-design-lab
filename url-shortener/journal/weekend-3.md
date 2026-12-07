@@ -15,13 +15,15 @@ The crash between commit and ack counted a batch twice, so counting is now exact
 Then the edge: a second nginx on :8081 in place of a CDN. Adding it gave every client
 the edge's address, until the origin learned to trust the edge's `X-Forwarded-For`.
 Caching redirects there took 85% of the CPU off the apps with skewed traffic, and every
-redirect it answered was a click nobody counted. A takedown needs a purge.
+redirect it answered was a click nobody counted. A takedown needs a purge. A rate
+limit there kept a 6,000 writes/s flood off the apps, which their own limiter couldn't:
+it stopped the links, but refusing took every app to 100% CPU.
 
 ## What runs now
 
 ```
-k6 ─→ edge :8081 (nginx: caches redirects by path) ─┐ misses, client in X-Forwarded-For
-k6 ─────────────────────────────────────────────────┴→ nginx :8080 (origin) → Ruby × 3
+k6 ─→ edge :8081 (nginx: caches redirects, limits writes) ─┐ misses, client in X-Forwarded-For
+k6 ────────────────────────────────────────────────────────┴→ nginx :8080 (origin) → Ruby × 3
 
 Ruby × 3 ─GET/SET─→ Redis "cache" (LRU, nothing on disk)
          ─XADD────→ Redis "queue" :16380 (noeviction, AOF every 1 s)
@@ -44,7 +46,7 @@ queue-exporter watches the stream from outside the worker
 | Stats endpoint | [apps/ruby/app.rb](../apps/ruby/app.rb) | `GET /{code}/stats`: clicks and the last click's time, from the replica; never cached |
 | Batching measurement | [scripts/click-batching.sh](../scripts/click-batching.sh) | Exact counts before and after a load run: clicks, batches, rows, worker CPU, Postgres commits |
 | Dashboard | [monitoring/](../monitoring/) | Two new panels: clicks queued vs. counted (with batches and rows), and how far the counts trail |
-| Edge | [edge/default.conf](../edge/default.conf) | nginx in front of the origin on :8081: appends the client to `X-Forwarded-For`, caches what `s-maxage` allows, keyed by path |
+| Edge | [edge/default.conf](../edge/default.conf) | nginx in front of the origin on :8081: appends the client to `X-Forwarded-For`, caches what `s-maxage` allows, keyed by path; refuses `POST /shorten` past 10/s per IP |
 | Client IP rule | [nginx/conf.d/default.conf](../nginx/conf.d/default.conf) | `set_real_ip_from 172.30.250.10`: believe `X-Forwarded-For` from the edge only |
 | Edge scripts | [scripts/](../scripts/) | `edge-cache.sh` (savings and lost clicks), `edge-purge.sh` (a takedown), `client-ip.sh` (who the apps think sent each write) |
 
@@ -78,6 +80,16 @@ The edge, 3,000 reads/s for 30 s through it ([README](../README.md#the-edge-a-se
 | Edge CPU per redirect | 76 µs | 113 µs | 56 µs |
 | p99 | 7.8 ms | 9.9 ms | 1.5 ms |
 | Clicks never counted | 0 | 22,412 | 80,528 |
+
+One client floods `POST /shorten` while 2,000 reads/s go on, 60 s
+([README](../README.md#rate-limiting-at-the-edge)):
+
+| Flood | Where it's refused | Reached the apps | Stored | Apps' CPU | Readers' p99 |
+| --- | --- | --- | --- | --- | --- |
+| 3,000 writes/s | The apps' limiter | 179,926 | 60 | 2.64 cores | 94 ms |
+| 3,000 writes/s | The edge, then the apps | 650 | 59 | 1.15 cores | 7.6 ms |
+| 6,000 writes/s | The apps' limiter | 248,848 | 60 | 2.78 cores (all at 100%) | 1,797 ms |
+| 6,000 writes/s | The edge, then the apps | 650 | 59 | 1.46 cores | 11.8 ms |
 
 ## Decisions and their trade-offs
 
@@ -118,6 +130,15 @@ The edge, 3,000 reads/s for 30 s through it ([README](../README.md#the-edge-a-se
   trip as the `GET`. Off by default (`EDGE_CACHE_SECONDS=0`): it hides clicks.
 - **Cache key: the path alone.** So query strings can't skip the cache, and a purge
   knows which file to delete.
+- **Two rate limits, different jobs.** The edge's (10 writes/s per IP, a burst of 50) is
+  looser than the apps' (a burst of 30, then 30 a minute). It caps how much one address
+  can cost the origin, and it's cheap: no Redis, no Ruby. The apps' limit stays the
+  rule, because it's exact and shared: each edge node counts only what it sees. One
+  number, two places, is the price: change the apps' limit and the edge's must stay
+  above it.
+- **Coalesce misses, but wait 20 ms at most** (`proxy_cache_lock_timeout`). Right for an
+  origin 1 ms away; one 100 ms away would need longer, or the waiters give up and go to
+  the origin anyway.
 
 ## What broke, and what it taught
 
@@ -133,6 +154,9 @@ The edge, 3,000 reads/s for 30 s through it ([README](../README.md#the-edge-a-se
 | Through the edge, one client's flood got another client 429 | The load balancer wrote the edge's address as the client for everyone | Trust forwarded client IPs from your proxy's exact address only |
 | A taken-down link kept redirecting at the edge | The edge kept its copy until `s-maxage` ran out | Every change to a link needs a purge at the edge, or a short TTL |
 | The edge used 50% more CPU per redirect with uniform traffic | It writes every miss to a cache file, and most are never read again | A cache with a low hit rate costs more than no cache |
+| The apps' limiter stored 60 links from a 6,000/s flood, and readers waited 1.8 s | Each 429 still cost the origin ~620 µs of CPU; 6,000 a second filled every app | A limiter in the app protects the data, not the capacity. Refuse floods before they reach it |
+| Reads through the edge took exactly 501 ms, now and then | A request arriving while another for the same code was at the origin waited on `proxy_cache_lock`, and nginx's waiters check only every 500 ms | A round number in a latency is a timer. Find it in the log (`total=0.502s origin=0.001s`) |
+| Two runs measured a sleeping laptop: one read "took" 6 minutes | The Mac, on battery, slept mid-run, and the VM with it | Check the run's length; `experiment.sh` now warns when the load ran long |
 
 ## Interview questions this weekend answers
 
@@ -166,6 +190,15 @@ The edge, 3,000 reads/s for 30 s through it ([README](../README.md#the-edge-a-se
   work (89.5% here), but only with counting moved to the edge, a short TTL capped at
   expiry, and a purge path for takedowns. `s-maxage`, not `max-age`, so browsers still
   ask every time.
+- *Where do you rate-limit?* Both places, for different reasons. The app's limit is
+  exact and shared (Redis), so it decides what's stored. But each refusal there still
+  costs a request through the whole stack: at 6,000 refusals a second the apps hit 100%
+  and readers waited 1.8 s, with only 60 links stored. The edge's limit is cheap and
+  per node, so it's looser, and it sheds the flood before the origin sees it: 650 of
+  360,000 got through, readers' p99 11.8 ms.
+- *What does request coalescing cost?* Waiters wait. In nginx they check every 500 ms
+  unless `proxy_cache_lock_timeout` is shorter, so a request that collided with a miss
+  took half a second. Set the timeout near the origin's normal response time.
 - *What's the cost of batching?* Freshness. The stats trail the clicks by up to the
   wait (0.5 s here), plus a growing backlog if the worker falls behind, which the
   oldest event's age on the queue panel shows (from queue-exporter).

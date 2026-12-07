@@ -185,6 +185,9 @@ every implementation so they share one limit:
 - **Time comes from Redis** (`TIME` inside the script), so app clocks don't matter.
 - **The key expires** after `ceil(burst / rate)` seconds, when the bucket would be full
   again anyway, so Redis only holds recent clients.
+- **Through the edge, a flood is cut down first:** the edge passes at most 10 writes a
+  second per client IP ([The edge](#the-edge)), and this limit decides which of those
+  are stored.
 - **Redis down: allow the request (fail open)**, behind the same circuit breaker as the
   cache, and count it as `unavailable`. A Redis outage must not become a write outage.
 
@@ -243,7 +246,15 @@ directly.
 - **Caching:** the edge keeps what the origin allows (`s-maxage`, see
   [`GET /{code}`](#get-code)), keyed by the path alone: `/abc?x=1` is `/abc`, so query
   strings can't skip the cache. Concurrent misses for one entry send one request to the
-  origin (`proxy_cache_lock`). `X-Cache` says `HIT`, `MISS` or `EXPIRED`.
+  origin (`proxy_cache_lock`); the others wait for its answer up to 20 ms
+  (`proxy_cache_lock_timeout`), then ask the origin themselves. `X-Cache` says `HIT`,
+  `MISS` or `EXPIRED`.
+- **Rate limit:** `POST /shorten` past 10 per second per client IP, after a burst of 50,
+  gets a 429 from the edge itself: `Retry-After: 1`, body
+  `{"error": "too many requests (edge), try again in 1 s"}`. Looser than
+  [the apps' limit](#rate-limiting) on purpose: it caps the load one address can put
+  on the origin, and the apps' limit stays the rule. Each edge node counts on its own.
+  Other requests aren't limited here.
 - **Purge:** `./scripts/edge-purge.sh CODE` deletes the entry's file, which nginx then
   treats as a miss.
 

@@ -519,8 +519,8 @@ readers waited 1.4 s. With the limiter, the flood stored 59 links both times (30
 
 **A 429 isn't free.** Each refused request still costs the app a request and a Redis
 call: 77% CPU at 3,000 refusals/s. A bigger flood would saturate the apps even with
-every request refused, which is why real systems also limit at the edge (nginx, a CDN;
-Weekend 3 adds a local edge proxy to measure it), before the app.
+every request refused, which is why real systems also limit at the edge (nginx, a CDN),
+before the app. Weekend 3 measured it: [rate limiting at the edge](#rate-limiting-at-the-edge).
 
 Checked on the way:
 
@@ -844,3 +844,53 @@ varied too much between runs (5 to 36 ms direct) to say more.
 - **The cache key is the path alone**, so `/abc?utm=x` hits the `/abc` entry. With the
   query string in the key, random query strings would skip the cache and send every
   request to the origin.
+- **Request coalescing cost half a second.** With `proxy_cache_lock`, a request that
+  arrives while another for the same code is at the origin waits for its answer. But
+  nginx doesn't wake it when the answer comes: it checks again every 500 ms. 50 requests
+  at once for one code: half took ~500 ms, though the origin answered in 1 ms and, with
+  the edge cache off, there was nothing to wait for. `proxy_cache_lock_timeout 20ms`
+  caps the wait: none over 100 ms, and with the cache on still 1 MISS and 49 HITs. Under
+  load, the slowest read went from 502 to 65 ms. 20 ms fits an origin 1 ms away. Behind
+  a real CDN, with the origin 100 ms away, waiters would give up before the answer came
+  and all go to the origin: the stampede the lock is for.
+
+#### Rate limiting at the edge
+
+The edge refuses `POST /shorten` past 10 per second per client IP (a burst of 50), with
+a 429 shaped like the app's ([edge/default.conf](edge/default.conf)). That's looser
+than the apps' limit (a burst of 30, then 30 a minute) on purpose. The edge only caps
+how hard one address can push the origin; the apps keep the exact rule. Each nginx
+counts on its own, so with several edge nodes a client could get the edge's limit once
+per node. The apps' count is in Redis, shared by every instance.
+
+`write-flood`: 2,000 reads/s from normal users plus one client's flood of writes for
+60 s, straight to the origin (the apps' limiter only) and through the edge (both):
+
+| Flood | | Origin only | Through the edge |
+| --- | --- | --- | --- |
+| 3,000 writes/s | Flood requests that reached the apps | 179,926 | **650** |
+| | Links stored | 60 | 59 |
+| | Apps' CPU (busiest instance) | 2.64 cores (86–93%) | **1.15 cores** (35–44%) |
+| | Load balancer / edge CPU | 0.53 / – cores | 0.22 / 0.31 cores |
+| | Readers' p99 | 94 ms | **7.6 ms** |
+| 6,000 writes/s | Flood requests that reached the apps | 248,848 (k6 couldn't start 147,637 more) | 650 |
+| | Links stored | 60 | 59 |
+| | Apps' CPU | 2.78 cores (~100% each) | 1.46 cores |
+| | Readers' p99 | **1,797 ms**, ~1,400 reads/s of 2,000 | **11.8 ms** |
+
+- **650 is the edge's limit to the request:** a burst of 50, then 10/s for 60 s. The
+  apps stored 59 of them and refused 591, the same 59 links as without the edge.
+- **The apps' limiter alone stops the links, not the load.** At 6,000 writes/s it still
+  stored only 60, but refusing took every app to 100% CPU and readers waited 1.8 s: the
+  flood took the site down while being refused. Through the edge, readers didn't notice.
+- **A 429 at the origin cost ~620 µs of CPU** (~510 in the app, ~110 in the load
+  balancer: the 3,000 writes/s runs differ by 179,276 refusals, and by 92 s and 20 s of
+  CPU). Each one goes through Ruby, Rack, a Redis round trip and the metrics. The edge
+  spent 62 µs per request on average, the reads it passed on and the writes it refused
+  together. What a refusal alone costs there needs a run with no flood (CHECKLIST.md).
+- **The same requests cost more CPU at 6,000 writes/s:** the apps served the same 650
+  flood requests and 120,000 reads, yet used 1.46 cores, not 1.15; the load balancer
+  rose by a similar share. k6, the edge and the stack share one laptop, and k6 sending
+  8,000 requests a second competes with them.
+- Weekend 2 measured 26 ms and 77% CPU for the 3,000 writes/s flood at the origin.
+  Since then every redirect also queues a click.
