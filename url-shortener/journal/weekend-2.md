@@ -2,10 +2,12 @@
 
 In progress, started December 6, 2026. Done so far: a load test, a baseline,
 Prometheus + Grafana, 3 app instances behind nginx, container hardening, a
-Redis cache, a Postgres read replica, a per-IP rate limit, four break-it
-experiments (stop Redis, cold cache, restart Postgres, kill an instance), and a
-one-command runner that reruns any of them, on today's code or an old commit.
-Still to come: the other break-it experiments ([CHECKLIST.md](../CHECKLIST.md)).
+Redis cache, a Postgres read replica, a per-IP rate limit, every break-it
+experiment on the checklist (stop Redis, cold cache, restart Postgres, kill an
+instance, a pool smaller than the thread count, hot keys), a one-command runner that
+reruns any of them on today's code or an old commit, and a control panel: the
+architecture as a diagram you can click to break things. Still to come: the two
+optional investigations and the merge ([CHECKLIST.md](../CHECKLIST.md)).
 
 ## What runs now
 
@@ -22,7 +24,7 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | Load test | [load/load.js](../load/load.js) | 100 reads per write at a fixed arrival rate, with p99 and error thresholds |
 | Ceiling sweep | [scripts/ceiling.sh](../scripts/ceiling.sh) | Runs the load test at rising rates; samples CPU per container |
 | App metrics | [apps/ruby/lib/metrics.rb](../apps/ruby/lib/metrics.rb) | `/metrics`: requests, latency, CPU, DB pool, labeled by route pattern |
-| Monitoring | [monitoring/](../monitoring/) | Prometheus scrape config, Grafana datasource and 11-panel dashboard (one exporter per Postgres server, a replication-lag panel) |
+| Monitoring | [monitoring/](../monitoring/) | Prometheus scrape config, Grafana datasource and 13-panel dashboard (one exporter per Postgres server, replication lag, DB pool waits); faults marked as annotations |
 | Cache-aside | [apps/ruby/lib/cached_url_store.rb](../apps/ruby/lib/cached_url_store.rb) | Wraps the Postgres store: TTL with jitter, capped at expiry; negative caching; `DEL` on create |
 | Circuit breaker | [apps/ruby/lib/circuit_breaker.rb](../apps/ruby/lib/circuit_breaker.rb) | Skips Redis for 5 s after 3 failures in a row, so an outage costs no timeouts |
 | Read replica | [db/replica/start.sh](../db/replica/start.sh), [db/init/002_replication.sh](../db/init/002_replication.sh) | Copies the primary on first start, then streams; a `replicator` role that can't read tables |
@@ -35,6 +37,9 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | Timeline | [scripts/timeline.py](../scripts/timeline.py) | 5 s rows: what users saw (nginx log, including 502s and retries) and what happened inside (Prometheus) |
 | Full warm-up | [load/warm.js](../load/warm.js) | Reads every code once, so every run starts from the same warm cache |
 | Experiment index | [EXPERIMENTS.md](../EXPERIMENTS.md) | Each experiment's question, rerun command, result, and the old commits to rerun "before the fix" |
+| Pool wait metric | [apps/ruby/lib/pg_pool.rb](../apps/ruby/lib/pg_pool.rb) | `db_pool_wait_seconds`: how long each request waited for a free database connection |
+| Hot-key traffic | [load/load.js](../load/load.js) | `HOT_SHARE` percent of reads to the `HOT_KEYS` hottest codes |
+| Control panel | [panel/](../panel/) | The architecture as a diagram: click a box to stop, start, empty or kill it; live charts from nginx's log and Prometheus |
 | Cache rules | [CONTRACT.md](../CONTRACT.md#caching) | Key format and TTLs, shared by every language so they share one cache |
 | nginx main config | [nginx/nginx.conf](../nginx/nginx.conf) | `worker_connections 8192` (the default 1024 collapsed throughput) |
 | Instance count | [docker-compose.yml](../docker-compose.yml) | `RUBY_REPLICAS`, default 3 |
@@ -71,6 +76,11 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | The same at 6,000 reads/s (87% CPU each before) | 0 failed, but p99 1.3 s and 21,752 requests k6 couldn't start, until the instance came back |
 | `stop-redis` rerun on the pre-fallback code (483718d) | 14.5% errors, p99 3.1 s (originally 16.1%, 2.9 s): the old failure reproduces |
 | 200 concurrent writes from one IP, across 3 instances | Exactly 30 accepted; a naive GET-then-INCR limiter let 22–50 of 50 through a limit of 10 |
+| DB pool 5 / 2 / 1 per instance, cache off, 5,000 reads/s | p99 24 / 54 / 1,823 ms; pool wait p99 0.08 / ~8 / ~47 ms; 1 connection: 23,277 requests k6 couldn't start |
+| DB pool 1 at 4,000 reads/s | p99 26 ms: one connection busy ~88% of the time, still fine |
+| One connection's ceiling | ~1,520 queries/s per instance, so ~0.66 ms held per query (Little's law) |
+| 3 MB cache (~8,500 of 100k codes), uniform vs. 90% to 1% of codes | Hit rate 8% vs. 91%; replica ~1,800 vs. ~190 tx/s |
+| One key at 1,000 reads/s, expired every 100 ms | 317 misses for 300 expiries: ~1 query each, p99 1.4 ms |
 
 Full tables: the Results section of the [README](../README.md#results).
 
@@ -195,6 +205,17 @@ Full tables: the Results section of the [README](../README.md#results).
   orchestrator's job (Weekend 4), and that's the comparison the checklist asks for.
 - **`CACHE_ENABLED` switch.** The same build runs with and without the cache, so the
   before/after comparison changes exactly one thing.
+- **A small cache from the start, not a cache shrunk mid-run.** Shrinking a live Redis
+  refused every write (see What broke). `CACHE_MAXMEMORY=3mb` starts small, and the
+  runner counts the keys it really holds instead of assuming.
+- **No request coalescing for hot keys.** Measured: an expiring key read 1,000 times/s
+  cost one extra query. Coalescing would add code for a problem this system doesn't have.
+- **A control panel next to the runner, not instead of it.** The panel is for poking at
+  the system and seeing cause and effect; the runner gives numbers that can be compared,
+  from the same warm start every time. Both run the same Docker commands.
+- **The panel can run only a fixed list of commands.** It's a local server that runs
+  Docker, so it listens on 127.0.0.1, takes no command text from requests, and refuses
+  other web pages (a custom header on every action, and its own `Host` only).
 
 ## What broke, and what it taught
 
@@ -226,6 +247,10 @@ Full tables: the Results section of the [README](../README.md#results).
 | ~5 s of 502s on every deploy | `docker compose up --build` replaces all app instances at once | Deploy one instance at a time (rolling), so some always serve |
 | Replica run failed at 4,000 but passed at 5,000 right after | Host noise at only 57% app CPU; the rerun passed | Rerun a result that contradicts its neighbors before believing it |
 | Guessed the pure-Ruby Redis driver made hits expensive | Refuted: the fair A/B showed the same app CPU with or without the cache | Test a hypothesis before acting on it |
+| Shrinking Redis to "10% of the keys" gave a 0% hit rate, hot keys too | Redis counts its own bookkeeping against `maxmemory`, and it doesn't shrink as keys go: Redis evicted everything and refused 77,713 writes (OOM) | Check what a limit really counts. And our metrics hid it: failed cache writes are ignored, so it looked like misses |
+| I predicted a pool of 1 would "start to queue" at 5,000 reads/s | It collapsed: one connection can serve ~1,520 queries/s per instance, and each needed 1,667 | Past 100% utilization a queue never drains; do the Little's-law arithmetic with a measured hold time |
+| Users waited 1.8 s, but the pool's wait metric said ~47 ms | Threads stuck on the pool stopped Puma accepting; requests queued in the socket, outside the app | Measure latency at the edge too; a queue moves to wherever nobody is looking |
+| Stopping the panel didn't put settings back | I signalled the wrapper shell, not Python; and a background process starts with Ctrl-C ignored | Install the signal handler explicitly; check which process you're signalling |
 
 ## Interview questions this weekend answers
 
@@ -284,10 +309,21 @@ Full tables: the Results section of the [README](../README.md#results).
   something shared (CPU, then the database) becomes the limit.
 - *How do you monitor it?* Pull-based metrics with service discovery, a few golden
   signals (rate, errors, latency, saturation), labels kept low-cardinality.
+- *How big should a connection pool be?* Little's law: connections busy = queries/s ×
+  time each holds a connection. Measured: one connection held for ~0.66 ms serves
+  ~1,520 queries/s; at 88% busy p99 was fine, just past 100% it went from 26 ms to
+  1.8 s. Add headroom, and keep the total across instances under `max_connections`
+  (or put PgBouncer in front).
+- *What are hot keys, and what do they do to a cache?* A few keys getting most of the
+  traffic. They make a small cache work: with room for 8.5% of the codes, the hit rate
+  was 8% for uniform reads and 91% with 90% of reads on 1% of the codes. The risks are
+  a stampede when a hot key expires (measured: ~1 extra query here, because a refill
+  takes 1 ms; it matters when the refill is slow) and a hot shard in a cluster. Fixes:
+  request coalescing, refreshing early, a copy in each app's memory.
 
 ## Next
 
-1. The last break-it experiments: shrink the pool to 2, hot keys (including what a hot key
-   expiring does: a stampede?). Both as `scripts/experiment.sh` experiments.
+1. Count refused cache writes (`cache_writes_total`), so a full Redis shows in the metrics.
 2. Find why 3 instances give 1.8x: raise nginx's upstream `keepalive`, compare CPU per request.
 3. Run k6 inside the Docker network to get past the macOS connection limit.
+4. Wrap up: finish this journal, merge `weekend-2` into `main`.

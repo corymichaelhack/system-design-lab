@@ -1,0 +1,609 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lab Control Panel</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666;
+    --grid: #e7e7e7; --axis: #c2c2c2; --ring: rgba(11,11,11,0.10);
+    --series-1: #257de0; --series-2: #f47230;
+    --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
+    --accent: #257de0; --muted: #efefef;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+      --grid: #303030; --axis: #474747; --ring: rgba(255,255,255,0.10);
+      --series-1: #338ced; --series-2: #e76624; --accent: #338ced; --muted: #262626;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --ring: rgba(255,255,255,0.10);
+    --series-1: #338ced; --series-2: #e76624; --accent: #338ced; --muted: #262626;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1280px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; }
+  h1 { font-size: 20px; margin: 0; }
+  .sub { color: var(--ink-2); }
+  .spacer { flex: 1; }
+  a { color: var(--accent); }
+  .card { background: var(--surface); border: 1px solid var(--ring); border-radius: 10px; padding: 14px; min-width: 0; }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-2); margin: 0 0 10px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+  .controls { display: grid; grid-template-columns: 1fr 2fr; gap: 16px; }
+  label.field { display: grid; gap: 2px; font-size: 12px; color: var(--ink-2); }
+  select, button { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--axis);
+                   border-radius: 6px; padding: 5px 10px; }
+  button { cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button:focus-visible, select:focus-visible, .node:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .busy { color: var(--ink-2); font-size: 13px; }
+  .busy::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+                  background: var(--warning); margin-right: 6px; animation: pulse 1s infinite; }
+  @keyframes pulse { 50% { opacity: .3; } }
+  .layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr); gap: 16px; }
+  svg.diagram { width: 100%; height: auto; display: block; }
+  .node rect.box { fill: var(--surface); stroke: var(--axis); stroke-width: 1.5; }
+  .node { cursor: pointer; }
+  .node:hover rect.box { stroke: var(--ink-2); }
+  .node.selected rect.box { stroke: var(--accent); stroke-width: 3; }
+  .node.down rect.box { stroke: var(--critical); stroke-dasharray: 6 4; }
+  .node.off rect.box { fill: var(--muted); stroke-dasharray: 2 4; }
+  .node text { fill: var(--ink); font-size: 14px; }
+  .node text.title { font-weight: 600; }
+  .node text.detail, .node text.status { fill: var(--ink-2); font-size: 12.5px; }
+  .edge { fill: none; stroke: var(--axis); }
+  .edge.flowing { stroke: var(--ink-2); stroke-dasharray: 6 6; animation: flow 0.8s linear infinite; }
+  @keyframes flow { to { stroke-dashoffset: -12; } }
+  @media (prefers-reduced-motion: reduce) { .edge.flowing { animation: none; } .busy::before { animation: none; } }
+  .edge-label { fill: var(--ink-2); font-size: 12px; }
+  .inspector h3 { margin: 0 0 4px; font-size: 17px; }
+  .inspector p { margin: 6px 0; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-2); }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+  .action { border-top: 1px solid var(--grid); padding: 10px 0 4px; }
+  .action .watch { color: var(--ink-2); font-size: 12.5px; margin-top: 4px; }
+  .numbers { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 8px 0; }
+  .numbers dt { color: var(--ink-2); }
+  .numbers dd { margin: 0; font-variant-numeric: tabular-nums; }
+  .tiles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+  .tile .value { font-size: 26px; font-weight: 600; }
+  .tile .label { color: var(--ink-2); font-size: 12.5px; }
+  .charts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .chart { position: relative; }
+  .chart h3 { margin: 0 0 4px; font-size: 13.5px; font-weight: 600; }
+  .chart .legend { display: flex; gap: 12px; font-size: 12px; color: var(--ink-2); margin-bottom: 2px; min-height: 18px; }
+  .chart .legend i { display: inline-block; width: 12px; height: 2px; vertical-align: middle; margin-right: 4px; }
+  .chart svg { width: 100%; height: 150px; display: block; overflow: visible; }
+  .chart .gridline { stroke: var(--grid); stroke-width: 1; }
+  .chart .baseline { stroke: var(--axis); stroke-width: 1; }
+  .chart .tick { fill: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .chart .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .chart .event { stroke: var(--ink-2); stroke-dasharray: 3 3; stroke-width: 1; }
+  .chart .crosshair { stroke: var(--ink-2); stroke-width: 1; }
+  .tooltip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--ring);
+             box-shadow: 0 4px 14px rgba(0,0,0,.12); border-radius: 6px; padding: 6px 8px; font-size: 12px;
+             white-space: nowrap; z-index: 2; }
+  .tooltip .t { color: var(--ink-2); }
+  table.events { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.events td { padding: 6px 8px 6px 0; border-top: 1px solid var(--grid); vertical-align: top; }
+  table.events td.when { color: var(--ink-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .ok { color: var(--good); } .fail { color: var(--critical); }
+  .hint { color: var(--ink-2); font-size: 12.5px; }
+  @media (max-width: 900px) {
+    .controls, .layout { grid-template-columns: 1fr; }
+    .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .charts { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>URL shortener lab</h1>
+    <span class="sub">Click a box to break it, then watch what users see.</span>
+    <span class="spacer"></span>
+    <span id="busy" class="busy" hidden></span>
+    <a id="grafana" href="http://localhost:3000/d/url-shortener/" target="_blank" rel="noopener">Grafana</a>
+  </header>
+
+  <section class="controls">
+    <div class="card">
+      <h2>Load</h2>
+      <div class="row">
+        <label class="field">Reads per second
+          <select id="rate"></select></label>
+        <label class="field">Which codes
+          <select id="hot">
+            <option value="0">Every code equally likely</option>
+            <option value="90">Hot keys: 90% to 1% of codes</option>
+          </select></label>
+        <button id="load-toggle" class="primary">Start load</button>
+        <button id="warm" title="Read every code once, so the cache starts full">Warm cache</button>
+      </div>
+      <p id="load-status" class="hint"></p>
+    </div>
+    <div class="card">
+      <h2>Design</h2>
+      <div class="row" id="switches"></div>
+      <p class="hint">Applying recreates the app instances: expect a few seconds of 502s.
+        Normal settings come back when you stop the panel.</p>
+    </div>
+  </section>
+
+  <section class="layout">
+    <div class="card">
+      <h2>Architecture</h2>
+      <svg class="diagram" id="diagram" viewBox="0 0 820 380" role="group" aria-label="Architecture diagram"></svg>
+    </div>
+    <div class="card inspector" id="inspector" aria-live="polite"></div>
+  </section>
+
+  <section class="tiles" id="tiles"></section>
+
+  <section class="card">
+    <h2>Last 3 minutes</h2>
+    <div class="charts" id="charts"></div>
+    <p class="hint">Dashed lines mark your actions. Requests, errors and p99 come from nginx's log (what users
+      saw), one point per second; the rest from Prometheus, every few seconds.</p>
+  </section>
+
+  <section class="card">
+    <h2>What you did</h2>
+    <table class="events"><tbody id="events"><tr><td class="hint">Nothing yet.</td></tr></tbody></table>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const NS = 'http://www.w3.org/2000/svg';
+const fmt = (v, digits = 0) => v == null ? '–' : Number(v).toLocaleString(undefined, { maximumFractionDigits: digits, minimumFractionDigits: 0 });
+let state = null;
+let selected = 'cache';
+let pendingSettings = null; // switches changed on the page, not yet applied
+
+const ROLES = {
+  load: ['Load (k6)', 'k6 on your Mac. Sends reads, and 1 write per 100 reads, at a fixed rate whether or not answers come back, like real users.'],
+  lb: ['nginx', 'The single entry point. Spreads requests over the app instances, and retries a request on another instance if one does not answer.'],
+  app: ['App instance', 'Sinatra on Puma: 5 threads, 1 vCPU. Stateless, so any instance can answer any request.'],
+  cache: ['Redis cache', 'Cache-aside: reads try Redis first; a miss reads Postgres and stores the answer for about an hour. If Redis is down, reads go straight to Postgres.'],
+  db: ['Postgres primary', 'Every write goes here. Reads come here only if the replica is down or turned off.'],
+  'db-replica': ['Postgres replica', 'A read-only copy, streamed from the primary. Cache misses read from here.'],
+};
+
+async function post(path, body) {
+  const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Lab-Panel': '1' },
+                                  body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 409) alert(`Still busy: ${data.busy}`);
+  else if (!res.ok) alert(data.error || `Failed: ${res.status}`);
+  refresh();
+}
+
+// --- State helpers ---------------------------------------------------------------
+const containers = () => state.inside.containers;
+const service = (name) => containers().find((c) => c.service === name);
+const apps = () => containers().filter((c) => c.service === 'ruby').sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+const latest = () => state.inside.latest || {};
+function recent(seconds) {
+  const t = state.traffic.slice(-seconds);
+  const sum = (k) => t.reduce((s, b) => s + b[k], 0);
+  return { n: t.length, reads: sum('reads'), writes: sum('writes'), errors: sum('errors'), limited: sum('limited'),
+           retried: sum('retried'), p99: Math.max(0, ...t.map((b) => b.p99 || 0)), apps: t.map((b) => b.apps) };
+}
+function status(c, offInDesign) {
+  if (!c) return { cls: 'down', text: 'gone', color: 'var(--critical)' };
+  if (c.state !== 'running') return { cls: 'down', text: 'down', color: 'var(--critical)' };
+  if (offInDesign) return { cls: 'off', text: 'not used (off in the design)', color: 'var(--ink-2)' };
+  if (c.health && c.health !== 'healthy') return { cls: '', text: c.health, color: 'var(--warning)' };
+  return { cls: '', text: 'up', color: 'var(--good)' };
+}
+
+// --- Diagram ---------------------------------------------------------------------
+function svg(tag, attrs, parent) {
+  const el = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  if (parent) parent.appendChild(el);
+  return el;
+}
+function text(parent, x, y, cls, content, anchor = 'start') {
+  const t = svg('text', { x, y, class: cls, 'text-anchor': anchor }, parent);
+  t.textContent = content;
+  return t;
+}
+function edge(g, d, rate, label, lx, ly, anchor = 'middle') {
+  const width = rate > 0 ? 1.5 + 4.5 * Math.min(1, Math.log10(1 + rate) / Math.log10(6001)) : 1.5;
+  svg('path', { d, class: 'edge' + (rate > 0 ? ' flowing' : ''), 'stroke-width': width }, g);
+  if (label) text(g, lx, ly, 'edge-label', label, anchor);
+}
+function node(g, id, x, y, w, h, title, detail, st) {
+  const n = svg('g', { class: `node ${st.cls}${selected === id ? ' selected' : ''}`, tabindex: 0, role: 'button',
+                       'aria-label': `${title}: ${st.text}. ${detail}` }, g);
+  svg('rect', { x, y, width: w, height: h, rx: 10, class: 'box' }, n);
+  text(n, x + 12, y + 24, 'title', title);
+  text(n, x + 12, y + 45, 'detail', detail);
+  svg('circle', { cx: x + 17, cy: y + h - 15, r: 4.5, fill: st.color }, n);
+  text(n, x + 28, y + h - 11, 'status', st.text);
+  const pick = () => { selected = id; render(); };
+  n.addEventListener('click', pick);
+  n.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } });
+}
+
+function drawDiagram() {
+  const root = $('diagram');
+  root.replaceChildren();
+  const edges = svg('g', {}, root), nodes = svg('g', {}, root);
+  const s = state.settings, now = recent(5), L = latest();
+  const perSec = (v) => v / Math.max(1, now.n);
+  const total = perSec(now.reads + now.writes + now.errors + now.limited);
+  const cacheOff = s.CACHE_ENABLED === 'false', replicaOff = s.READ_REPLICA_ENABLED === 'false';
+
+  // Requests per app instance, from the upstream address nginx logged.
+  const byIp = {};
+  for (const a of now.apps) for (const [ip, n] of Object.entries(a)) byIp[ip] = (byIp[ip] || 0) + n;
+
+  const load = state.load;
+  node(nodes, 'load', 10, 150, 130, 80, 'Load (k6)', load ? `${fmt(load.rate)} reads/s` : 'idle',
+       load ? { cls: '', text: load.hot_share ? 'hot keys' : 'running', color: 'var(--good)' }
+            : { cls: 'off', text: 'stopped', color: 'var(--ink-2)' });
+  edge(edges, 'M140,190 L190,190', total, total ? `${fmt(total)}/s` : '', 165, 180);
+  node(nodes, 'lb', 190, 150, 130, 80, 'nginx', `${fmt(total)} req/s`, status(service('lb')));
+
+  const list = apps(), slots = list.length === 1 ? [150] : list.length === 2 ? [80, 220] : [20, 150, 280];
+  list.forEach((c, i) => {
+    const y = slots[i] ?? 20 + i * 130, rate = perSec(byIp[c.ip] || 0);
+    // Label above the line's flat end, or below it for instances below nginx.
+    edge(edges, `M320,190 C350,190 350,${y + 40} 380,${y + 40}`, rate, `${fmt(rate)}/s`, 375, y + 40 > 190 ? y + 55 : y + 33, 'end');
+    edge(edges, `M540,${y + 40} L580,${y + 40}`, rate);
+    node(nodes, c.name, 380, y, 160, 80, `app ${c.name.split('-').pop()}`,
+         c.cpu == null ? 'CPU –' : `CPU ${fmt(c.cpu)}%`, status(c));
+  });
+  if (list.length) svg('path', { d: `M580,${(slots[0] ?? 20) + 40} L580,320`, class: 'edge' }, edges);
+
+  const hit = L.hit, prim = L.primary_tx, repl = L.replica_tx; // Prometheus, every few seconds
+  const cacheSt = status(service('cache'), cacheOff);
+  edge(edges, 'M580,60 L630,60', cacheOff ? 0 : total);
+  node(nodes, 'cache', 630, 20, 180, 80, `Redis${s.CACHE_MAXMEMORY !== '256mb' ? ` (${s.CACHE_MAXMEMORY})` : ''}`,
+       cacheOff ? 'off in the design' : `${fmt(L.keys)} keys · hit ${hit == null ? '–' : fmt(hit, 1) + '%'}`, cacheSt);
+  edge(edges, 'M580,190 L630,190', prim || 0);
+  node(nodes, 'db', 630, 150, 180, 80, 'Postgres primary', `${fmt(prim)} tx/s · writes${replicaOff ? ', reads' : ''}`, status(service('db')));
+  edge(edges, 'M580,320 L630,320', replicaOff ? 0 : repl || 0);
+  node(nodes, 'db-replica', 630, 280, 180, 80, 'Postgres replica', `${fmt(repl)} tx/s · reads`, status(service('db-replica'), replicaOff));
+  svg('path', { d: 'M720,230 L720,280', class: 'edge', 'stroke-dasharray': '2 3' }, edges);
+  text(edges, 726, 259, 'edge-label', 'replication');
+}
+
+// --- Inspector -------------------------------------------------------------------
+function drawInspector() {
+  const box = $('inspector');
+  const app = selected.startsWith('url-shortener-ruby-') ? containers().find((c) => c.name === selected) : null;
+  const key = app ? 'app' : selected;
+  const [title, role] = ROLES[key] || ['', ''];
+  const c = app || service(selected);
+  const L = latest(), now = recent(5), perSec = (v) => fmt(v / Math.max(1, now.n));
+  const rows = {
+    load: [['Rate', state.load ? `${fmt(state.load.rate)} reads/s` : 'stopped'],
+           ['Which codes', state.load?.hot_share ? '90% of reads to 1% of codes' : 'every code equally likely']],
+    lb: [['Answered', `${perSec(now.reads + now.writes)} req/s`], ['Errors', `${fmt(now.errors)} in 5 s`],
+         ['Retried on another instance', `${fmt(now.retried)} in 5 s`], ['p99', `${fmt(now.p99, 1)} ms`]],
+    app: app && [['CPU', app.cpu == null ? '–' : `${fmt(app.cpu)}% of its 1 vCPU`], ['Container', app.name],
+                 ['Address', app.ip || '–']],
+    cache: [['Keys', fmt(L.keys)], ['Hit rate', L.hit == null ? '–' : `${fmt(L.hit, 1)}%`],
+            ['Memory limit', state.settings.CACHE_MAXMEMORY === '256mb' ? '256 MB: room for every code' : `${state.settings.CACHE_MAXMEMORY}: room for a fraction of the codes`]],
+    db: [['Transactions', `${fmt(L.primary_tx)}/s`], ['Pool wait, p99', L.pool_wait == null ? '–' : `${fmt(L.pool_wait, 2)} ms`]],
+    'db-replica': [['Transactions', `${fmt(L.replica_tx)}/s`], ['Pool wait, p99', L.pool_wait == null ? '–' : `${fmt(L.pool_wait, 2)} ms`]],
+  }[key] || [];
+
+  const target = app ? app.name : selected;
+  const actions = state.actions[target] || [];
+  const st = c ? status(c) : null;
+  box.innerHTML = '';
+  const h = document.createElement('h3');
+  h.textContent = app ? `App instance ${app.name.split('-').pop()}` : title;
+  box.appendChild(h);
+  if (st) {
+    const pill = document.createElement('span');
+    pill.className = 'pill';
+    pill.innerHTML = `<span class="dot" style="background:${st.color}"></span>`;
+    pill.append(st.text);
+    box.appendChild(pill);
+  }
+  const p = document.createElement('p');
+  p.textContent = role;
+  box.appendChild(p);
+  const dl = document.createElement('dl');
+  dl.className = 'numbers';
+  for (const [k, v] of rows) {
+    const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = k; dd.textContent = v;
+    dl.append(dt, dd);
+  }
+  box.appendChild(dl);
+  if (key === 'load') {
+    const hint = document.createElement('p');
+    hint.className = 'hint';
+    hint.textContent = 'Start and stop the load with the controls above. Start it before breaking something, or there is nothing to watch.';
+    box.appendChild(hint);
+  }
+  const down = !c || c.state !== 'running';
+  for (const a of actions.filter((a) => (a.id === 'start') === down)) {
+    const div = document.createElement('div');
+    div.className = 'action';
+    const b = document.createElement('button');
+    b.textContent = a.label;
+    b.disabled = Boolean(state.busy);
+    b.addEventListener('click', () => post('/api/action', { target, action: a.id }));
+    const w = document.createElement('div');
+    w.className = 'watch';
+    w.textContent = 'Watch: ' + a.watch;
+    div.append(b, w);
+    box.appendChild(div);
+  }
+}
+
+// --- Controls --------------------------------------------------------------------
+const SWITCH_LABELS = {
+  CACHE_ENABLED: ['Cache', { true: 'on', false: 'off' }],
+  READ_REPLICA_ENABLED: ['Read replica', { true: 'on', false: 'off' }],
+  DB_POOL: ['DB connections per instance', null],
+  RUBY_REPLICAS: ['App instances', null],
+  RATE_LIMIT_ENABLED: ['Rate limiter', { true: 'on (k6 writes get 429)', false: 'off' }],
+  CACHE_MAXMEMORY: ['Cache size', { '256mb': '256 MB (every code)', '3mb': '3 MB (~9% of codes)' }],
+};
+function drawControls() {
+  const rate = $('rate');
+  if (!rate.options.length) {
+    for (const r of state.rates) rate.add(new Option(`${fmt(r)}`, r, false, r === 2000));
+  }
+  const load = state.load, busy = Boolean(state.busy);
+  $('load-toggle').textContent = load ? 'Stop load' : 'Start load';
+  $('load-toggle').disabled = busy;
+  $('warm').disabled = busy;
+  if (load) { rate.value = load.rate; $('hot').value = load.hot_share; }
+  rate.disabled = $('hot').disabled = Boolean(load);
+  $('load-status').textContent = load
+    ? `Running for ${fmt(state.now - load.since)} s. Stop it before changing the rate.`
+    : 'Idle. Warm the cache first if it was just emptied.';
+
+  const box = $('switches');
+  if (!box.childElementCount) {
+    for (const [key, choices] of Object.entries(state.switches)) {
+      const [label, names] = SWITCH_LABELS[key];
+      const l = document.createElement('label');
+      l.className = 'field';
+      l.textContent = label;
+      const sel = document.createElement('select');
+      sel.dataset.key = key;
+      for (const c of choices) sel.add(new Option(names ? names[c] : c, c));
+      sel.addEventListener('change', () => {
+        pendingSettings = { ...(pendingSettings || state.settings), [key]: sel.value };
+        drawControls();
+      });
+      l.appendChild(sel);
+      box.appendChild(l);
+    }
+    const apply = document.createElement('button');
+    apply.id = 'apply';
+    apply.className = 'primary';
+    apply.textContent = 'Apply';
+    apply.addEventListener('click', () => { post('/api/settings', pendingSettings); pendingSettings = null; });
+    box.appendChild(apply);
+  }
+  const shown = pendingSettings || state.settings;
+  for (const sel of box.querySelectorAll('select')) sel.value = shown[sel.dataset.key];
+  const changed = pendingSettings && Object.keys(pendingSettings).some((k) => pendingSettings[k] !== state.settings[k]);
+  $('apply').disabled = busy || !changed;
+}
+$('load-toggle').addEventListener('click', () => post('/api/load', state.load ? { rate: 0 }
+  : { rate: Number($('rate').value), hot_share: Number($('hot').value) }));
+$('warm').addEventListener('click', () => post('/api/warm', {}));
+
+// --- Tiles -----------------------------------------------------------------------
+function drawTiles() {
+  const now = recent(5), L = latest(), per = (v) => v / Math.max(1, now.n);
+  const tiles = [
+    [fmt(per(now.reads + now.writes)), 'answered per second'],
+    [fmt(now.errors), 'errors in the last 5 s (5xx)'],
+    [now.p99 ? `${fmt(now.p99, now.p99 < 10 ? 1 : 0)} ms` : '–', 'p99, worst second of the last 5'],
+    [L.hit == null ? '–' : `${fmt(L.hit, 1)}%`, 'cache hit rate'],
+    [L.primary_tx == null ? '–' : fmt((L.primary_tx || 0) + (L.replica_tx || 0)), 'Postgres transactions/s'],
+  ];
+  $('tiles').innerHTML = '';
+  for (const [value, label] of tiles) {
+    const d = document.createElement('div');
+    d.className = 'card tile';
+    d.innerHTML = '<div class="value"></div><div class="label"></div>';
+    d.firstChild.textContent = value;
+    d.lastChild.textContent = label;
+    $('tiles').appendChild(d);
+  }
+}
+
+// --- Charts ----------------------------------------------------------------------
+const hover = {}; // chart id -> seconds before now under the pointer
+function niceMax(v) {
+  if (!(v > 0)) return 1;
+  const p = 10 ** Math.floor(Math.log10(v));
+  return [1, 2, 2.5, 5, 10].map((m) => m * p).find((m) => m >= v);
+}
+function chartDefs() {
+  const T = state.traffic, I = state.inside.history;
+  const tr = (f) => T.map((b) => [b.t, f(b)]);
+  const ins = (k) => I.map((p) => [p.t, p[k]]);
+  return [
+    { id: 'answered', title: 'Answered requests/s', series: [{ name: 'answered', color: 'var(--series-1)', points: tr((b) => b.reads + b.writes) }] },
+    { id: 'errors', title: 'Errors/s (500, 502, 503, 504)', floor: 10, series: [{ name: 'errors', color: 'var(--series-1)', points: tr((b) => b.errors) }] },
+    { id: 'p99', title: 'p99 latency (ms), what users waited', unit: ' ms', series: [{ name: 'p99', color: 'var(--series-1)', points: tr((b) => b.p99) }] },
+    { id: 'pg', title: 'Postgres transactions/s', legend: true, series: [
+      { name: 'primary', color: 'var(--series-1)', points: ins('primary_tx') },
+      { name: 'replica', color: 'var(--series-2)', points: ins('replica_tx') }] },
+    { id: 'hit', title: 'Cache hit rate (%)', max: 100, unit: '%', series: [{ name: 'hit rate', color: 'var(--series-1)', points: ins('hit') }] },
+    { id: 'wait', title: 'Wait for a DB connection, p99 (ms)', unit: ' ms', series: [{ name: 'pool wait', color: 'var(--series-1)', points: ins('pool_wait') }] },
+  ];
+}
+function drawCharts() {
+  const box = $('charts');
+  const defs = chartDefs();
+  if (box.childElementCount !== defs.length) {
+    box.innerHTML = '';
+    for (const d of defs) {
+      const div = document.createElement('div');
+      div.className = 'chart';
+      div.id = `chart-${d.id}`;
+      box.appendChild(div);
+    }
+  }
+  for (const d of defs) drawChart($(`chart-${d.id}`), d);
+}
+function drawChart(div, def) {
+  const W = div.clientWidth || 300, H = 150, left = 40, right = 8, top = 6, bottom = 20;
+  const now = state.now, from = now - 180;
+  const x = (t) => left + ((t - from) / 180) * (W - left - right);
+  const values = def.series.flatMap((s) => s.points.map((p) => p[1])).filter((v) => v != null);
+  const max = def.max || Math.max(def.floor || 0, niceMax(Math.max(0, ...values)));
+  const y = (v) => top + (1 - v / max) * (H - top - bottom);
+
+  div.innerHTML = '';
+  const h = document.createElement('h3');
+  h.textContent = def.title;
+  const legend = document.createElement('div');
+  legend.className = 'legend';
+  if (def.legend) for (const s of def.series) {
+    const span = document.createElement('span');
+    span.innerHTML = `<i style="background:${s.color}"></i>`;
+    span.append(s.name);
+    legend.appendChild(span);
+  }
+  div.append(h, legend);
+  const root = svg('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', role: 'img', 'aria-label': def.title });
+  root.style.height = `${H}px`;
+  div.appendChild(root);
+
+  for (const v of [0, max / 2, max]) {
+    svg('line', { x1: left, x2: W - right, y1: y(v), y2: y(v), class: v ? 'gridline' : 'baseline' }, root);
+    text(root, left - 6, y(v) + 4, 'tick', fmt(v, v % 1 === 0 ? 0 : v < 1 ? 2 : 1), 'end');
+  }
+  for (const [t, label] of [[from, '−3 min'], [now - 120, '−2 min'], [now - 60, '−1 min'], [now, 'now']]) {
+    text(root, x(t), H - 4, 'tick', label, t === from ? 'start' : t === now ? 'end' : 'middle');
+  }
+  const events = state.events.filter((e) => e.t >= from);
+  for (const e of events) svg('line', { x1: x(e.t), x2: x(e.t), y1: top, y2: H - bottom, class: 'event' }, root);
+
+  for (const s of def.series) {
+    let d = '', pen = false;
+    for (const [t, v] of s.points) {
+      if (t < from || v == null) { pen = false; continue; }
+      d += `${pen ? 'L' : 'M'}${x(t).toFixed(1)},${y(Math.min(v, max)).toFixed(1)}`;
+      pen = true;
+    }
+    svg('path', { d, class: 'line', stroke: s.color }, root);
+    const last = s.points.filter((p) => p[1] != null).at(-1);
+    if (last && def.legend) svg('circle', { cx: x(last[0]), cy: y(last[1]), r: 3.5, fill: s.color, stroke: 'var(--surface)', 'stroke-width': 2 }, root);
+  }
+
+  // Crosshair and tooltip: a hairline that snaps to the nearest point in time.
+  const showHover = (ago) => {
+    const t = now - ago;
+    svg('line', { x1: x(t), x2: x(t), y1: top, y2: H - bottom, class: 'crosshair' }, root);
+    const tip = document.createElement('div');
+    tip.className = 'tooltip';
+    const head = document.createElement('div');
+    head.className = 't';
+    head.textContent = `${ago} s ago`;
+    tip.appendChild(head);
+    for (const s of def.series) {
+      const near = s.points.reduce((best, p) => (Math.abs(p[0] - t) < Math.abs((best?.[0] ?? Infinity) - t) ? p : best), null);
+      const row = document.createElement('div');
+      row.innerHTML = `<i style="display:inline-block;width:10px;height:2px;vertical-align:middle;margin-right:5px;background:${s.color}"></i>`;
+      row.append(`${s.name}: ${near && near[1] != null ? fmt(near[1], near[1] < 10 ? 2 : 0) + (def.unit || '') : '–'}`);
+      tip.appendChild(row);
+    }
+    for (const e of events.filter((e) => Math.abs(e.t - t) <= 2)) {
+      const row = document.createElement('div');
+      row.className = 't';
+      row.textContent = `▸ ${e.label}`;
+      tip.appendChild(row);
+    }
+    const px = (x(t) / W) * div.clientWidth;
+    tip.style.top = '40px';
+    div.appendChild(tip);
+    tip.style.left = `${Math.max(0, Math.min(div.clientWidth - tip.offsetWidth, px + 12))}px`;
+  };
+  if (hover[def.id] != null) showHover(hover[def.id]);
+  root.addEventListener('pointermove', (e) => {
+    const r = root.getBoundingClientRect();
+    const t = from + ((e.clientX - r.left) / r.width * W - left) / (W - left - right) * 180;
+    hover[def.id] = Math.max(0, Math.min(180, Math.round(now - t)));
+    drawChart(div, def);
+  });
+  root.addEventListener('pointerleave', () => { delete hover[def.id]; drawChart(div, def); });
+}
+
+// --- Event log -------------------------------------------------------------------
+function drawEvents() {
+  const body = $('events');
+  if (!state.events.length) return;
+  body.innerHTML = '';
+  for (const e of state.events) {
+    const tr = document.createElement('tr');
+    const when = document.createElement('td');
+    when.className = 'when';
+    when.textContent = new Date(e.t * 1000).toLocaleTimeString();
+    const what = document.createElement('td');
+    const mark = document.createElement('span');
+    mark.className = e.ok ? 'ok' : 'fail';
+    mark.textContent = e.ok ? '✓ ' : '✗ failed: ';
+    what.append(mark, `${e.label} (${e.took} s)`);
+    if (!e.ok && e.output) {
+      const out = document.createElement('div');
+      out.className = 'hint';
+      out.textContent = e.output;
+      what.appendChild(out);
+    } else if (e.watch) {
+      const out = document.createElement('div');
+      out.className = 'hint';
+      out.textContent = 'Watch: ' + e.watch;
+      what.appendChild(out);
+    }
+    tr.append(when, what);
+    body.appendChild(tr);
+  }
+}
+
+// --- Loop ------------------------------------------------------------------------
+function render() {
+  if (!state) return;
+  const busy = $('busy');
+  busy.hidden = !state.busy;
+  busy.textContent = state.busy || '';
+  drawControls();
+  drawDiagram();
+  drawInspector();
+  drawTiles();
+  drawCharts();
+  drawEvents();
+}
+async function refresh() {
+  try {
+    state = await (await fetch('/api/state')).json();
+    render();
+  } catch (e) {
+    $('busy').hidden = false;
+    $('busy').textContent = 'The panel server is not answering (stopped?)';
+  }
+}
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

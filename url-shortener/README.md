@@ -112,6 +112,7 @@ url-shortener/
   load/abuse.js        k6 abuse test: normal reads plus one client flooding POST /shorten
   load/warm.js         reads every code once, so experiments start from a warm cache
   EXPERIMENTS.md       every experiment: its question, how to rerun it, what we found
+  panel/               the control panel: the architecture as a diagram you can click
 ```
 
 ## Run the shared infrastructure
@@ -130,6 +131,7 @@ docker compose exec db psql -U app -d shortener -c '\d urls'
 | 16379 | Redis | `redis-cli` |
 | 3000 | Grafana | The "URL shortener" dashboard opens as the home page, no login |
 | 9090 | Prometheus | Raw metrics queries; Status → Targets shows what's being scraped |
+| 8090 | Control panel | Only while `python3 panel/server.py` runs: click a box to break it |
 
 The odd host ports for Postgres and Redis avoid clashing with anything already
 running on your Mac.
@@ -164,6 +166,27 @@ This loads links straight into Postgres with `COPY` (100k rows in about 0.35s on
 an M-series Mac), not through `POST /shorten`, and writes their codes to
 `load/codes.json` for the load test to pick from. It runs inside the Ruby container
 so it uses the same base62 encoder as the app.
+
+## Control panel
+
+```sh
+python3 panel/server.py      # then open http://localhost:8090; Ctrl-C to stop
+```
+
+The architecture as a diagram, with what users see updating every second. Start
+some load, then click a box: stop Redis, restart Postgres, kill an app instance.
+The design switches change the setup (cache off, a smaller DB pool, a 3 MB cache),
+and "Which codes" sends 90% of reads to 1% of the codes. Every action is also
+marked on the Grafana dashboard. Ctrl-C stops the load and puts normal settings and
+every service back.
+
+It's a small local server (Python standard library only) that runs a fixed list of
+Docker commands. It listens on 127.0.0.1 only, and it refuses requests from other
+web pages: every action needs a custom header, and the `Host` header must be its own.
+
+The panel is for exploring. For numbers you can compare, use
+[scripts/experiment.sh](scripts/experiment.sh) ([EXPERIMENTS.md](EXPERIMENTS.md)): it
+runs the same faults on a schedule, from the same warm start every time.
 
 ## Back-of-envelope numbers
 
@@ -482,3 +505,97 @@ again within ~5–10 s.
 fallback (`RUBY_SRC`, see [EXPERIMENTS.md](EXPERIMENTS.md#old-code-rerun-an-experiment-from-before-a-fix))
 gave 14.5% errors, p99 3.1 s and 38,564 requests k6 couldn't start, against 16.1%,
 2.9 s and 35,920 originally. On today's code: 0 errors, p99 1.6 ms.
+
+### Break it: a database pool smaller than the thread count
+
+Each instance runs 5 Puma threads, and `DB_POOL` sets how many of them can hold a
+Postgres connection at once. The cache is off, so every read needs a replica
+connection. The apps now report `db_pool_wait_seconds`: how long each request waited
+for a free connection.
+`DB_POOL=2 RATE=5000 DURATION=60 CACHE_ENABLED=false ./scripts/experiment.sh none`
+
+| Connections per instance | Reads/s | p99, what users waited | Pool wait p99 | Busiest app CPU | Requests k6 couldn't start |
+| --- | --- | --- | --- | --- | --- |
+| 5 (the default) | 5,000 | 24 ms | 0.08 ms | ~70% | 0 |
+| 2 | 5,000 | 54 ms | ~8 ms | ~72% | 0 |
+| 1 | 4,000 | 26 ms | ~6–10 ms | ~51% | 0 |
+| 1 | 5,000 | **1,823 ms** | ~47 ms | ~95% | 23,277 (4,561 req/s achieved) |
+
+**A pool smaller than the thread count is fine until queries arrive faster than the
+pool can serve them.** With one connection, the three instances topped out at 4,561
+req/s: about 1,520 queries/s each, so each query held its connection for about
+1/1,520 s = 0.66 ms. That's Little's law: connections busy = queries/s × time each one
+holds a connection. At 4,000 reads/s each instance needed 1,333 queries/s, so its one
+connection was busy about 88% of the time, and p99 stayed at 26 ms. At 5,000 it
+needed 1,667/s, more than one connection can serve, and the queue grew until k6 ran
+out of virtual users.
+
+**The cliff is sharp.** 88% busy was fine; just over 100% made p99 70× worse. Waits in
+a queue grow like ρ/(1−ρ) as utilization ρ approaches 1, and above 1 they never stop
+growing. Two connections had room (about one busy on average) but still doubled p99,
+because bursts queued.
+
+**The queue moved where the app can't see it.** Users waited 1.8 s, but the pool wait
+p99 was only ~47 ms. Once all 5 threads were waiting for the one connection, Puma
+stopped accepting requests, and they waited in the socket queue in front of it. No
+app metric sees that queue; nginx's log does.
+
+**CPU went up although the threads were mostly waiting** (70% → 95%). A likely reason,
+not measured: connection_pool 2.5.5 wakes every waiting thread each time a connection
+comes back (`ConditionVariable#broadcast`). One thread gets it, the others go back to
+sleep. At 4,000 reads/s, CPU per request was normal.
+
+**Sizing rule:** connections per instance ≥ peak queries/s per instance × time a query
+holds one, plus headroom. All the pools together must stay under Postgres's
+`max_connections` (100 by default). Here that's 3 instances × 2 pools × 5 = 30. At 100
+instances it would be 1,000, which is why large deployments put a pooler such as
+PgBouncer between the apps and Postgres.
+
+### Hot keys: 90% of reads to 1% of codes
+
+`HOT_SHARE=90` sends 90% of reads to the first 1,000 codes (1%); the other 10% pick
+from all 100,000.
+
+**With room for every code in the cache, hot keys change nothing:** the hit rate is
+~100% either way. The question gets interesting when the cache is too small for every
+code. `CACHE_MAXMEMORY=3mb` starts Redis with room for about 8,500 of them, at 2,000
+reads/s:
+
+| Reads | Hit rate | Replica tx/s | Busiest app CPU | p99 |
+| --- | --- | --- | --- | --- |
+| Every code equally likely | 8% | ~1,800 | 28% | 1.8 ms |
+| 90% to 1% of codes | 91% | ~190 | 21% | 1.3 ms |
+
+**The hit rate is the share of traffic that lands on keys the cache can hold:** about
+8.5% for uniform reads, and 90% + 10% × 8.5% ≈ 91% with hot keys. Same cache, same
+traffic, a tenth of the database reads. Real traffic is skewed (a few links get most of
+the clicks), which is why a cache much smaller than the data can absorb most reads.
+Size a cache from the working set, not the whole dataset.
+
+**One very hot key expiring:** `./scripts/experiment.sh expire-hot`. One code gets 50%
+of reads (1,000/s), and the script deletes its key every 100 ms for 30 s: 300
+expiries. They caused 317 misses, about **one Postgres query per expiry**; p99 stayed at
+1.4 ms.
+
+No stampede, because the extra queries per expiry ≈ requests/s on the key × time to
+refill it. Refilling here is one replica query and one Redis `SET`, about 1 ms, so
+1,000/s × 1 ms ≈ 1. A stampede needs a hot key *and* an expensive refill: 50,000
+requests/s on a key whose query takes 200 ms is 10,000 identical queries at once. The
+fixes, when it matters: request coalescing (one request refills, the others wait for
+its answer), refreshing before expiry, or a short-lived copy in each app's memory. Not
+built: nothing here needs them.
+
+**Hot shard:** one Redis handles on the order of 100,000 operations/s; we sent 2,000.
+In a Redis cluster each key lives on one node, so a viral key loads one node however
+many you add. The fixes are the same in-memory copy, or several copies of the key
+(`key#1` … `key#N`) read at random.
+
+**What broke first: shrinking Redis mid-run refused every write.** The first version of
+this experiment set Redis's memory limit to 10% of its data while it was running.
+Redis counts its own bookkeeping against the limit (8.5 MB of the 17.7 MB in use with
+100k keys), and that doesn't shrink as fast as keys are evicted. Redis evicted every
+key, stayed over the limit, and refused 77,713 writes with "OOM" errors: a 0% hit rate,
+hot keys or not. The app hid it. A failed cache write is ignored on purpose, and reads
+kept working, so the circuit breaker never opened; the metrics just showed misses. A
+Redis that *starts* at 3 MB sizes its bookkeeping for what fits: 0 refused writes.
+Counting refused cache writes is on the checklist.

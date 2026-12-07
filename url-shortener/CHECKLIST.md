@@ -70,8 +70,25 @@ Break-it experiments: run each under load and write one line on what happened.
   - At 6,000 the two survivors overloaded (87% each before): p99 1.3 s until it came back.
     N+1: each of 3 instances must stay under ~67% at peak (README Results)
   - Compose doesn't restart a killed container; Kubernetes does (Weekend 4)
-- [ ] Shrink the DB connection pool to 2, below Puma's 5 threads (`DB_POOL=2 docker compose up -d ruby`). Where does latency climb?
-- [ ] Send 90% of reads to 1% of codes (hot keys). What happens to hit rate?
+- [x] Shrink the DB connection pool to 2, below Puma's 5 threads (`DB_POOL=2 docker compose up -d ruby`). Where does latency climb?
+  - Cache off, 5,000 reads/s: 5 connections p99 24 ms; 2 connections p99 54 ms (pool wait
+    p99 ~8 ms); 1 connection collapsed: p99 1.8 s, 23,277 requests k6 couldn't start
+  - 1 connection at 4,000 reads/s was fine (p99 26 ms). Little's law: one connection serves
+    ~1,520 queries/s (each held ~0.66 ms); past that, the queue grows without limit
+  - New metric `db_pool_wait_seconds`. Users waited 1.8 s while the pool wait p99 was
+    ~47 ms: the queue had moved in front of Puma, where no app metric sees it
+- [x] Send 90% of reads to 1% of codes (hot keys). What happens to hit rate?
+  - With room for every code: nothing, ~100% either way
+  - With a 3 MB cache (8,500 of 100,000 codes): 8% hit rate for uniform reads, 91% for
+    hot keys; replica 1,800 → 190 tx/s. Skew is why a small cache works
+  - A key read 1,000 times/s, expired every 100 ms: ~1 extra query per expiry, no
+    stampede, because refilling takes ~1 ms (README Results)
+  - First attempt shrank Redis live and Redis refused every write (77,713 OOM errors);
+    our metrics only showed misses
+- [x] Control panel: the architecture as a clickable diagram with live charts
+  (`python3 panel/server.py`, http://localhost:8090)
+- [ ] Count refused cache writes (`cache_writes_total`), so a full or failing Redis shows
+  in the metrics instead of looking like misses
 - [x] Flush Redis under load (cold cache). How long until p99 recovers?
   - Measured with the Redis restart above (it comes back empty), at 2,000 req/s: p99 never moved
     (under 1 ms in the app). Hit rate refills slowly, ~32% after 30 s, because k6 picks codes

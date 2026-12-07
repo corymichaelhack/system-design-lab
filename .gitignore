@@ -22,5 +22,7 @@ vendor/bundle/
 *.k6.json
 codes.json
 
-# Experiment runs (scripts/experiment.sh); the README keeps the results worth keeping
+# Experiment runs (scripts/experiment.sh) and the control panel's k6 output; the
+# README keeps the results worth keeping
 url-shortener/load/results/experiments/
+url-shortener/load/results/panel-k6.txt

@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""The lab's control panel: the architecture as a diagram you can click.
+
+    python3 panel/server.py        # then open http://localhost:8090
+    Ctrl-C                         # stops it and puts normal settings back
+
+Click a box to break that part (stop Redis, restart Postgres, kill an app
+instance) and watch what users see change, second by second. It runs the same
+Docker commands as scripts/experiment.sh, by hand instead of on a schedule:
+experiment.sh is for numbers you can compare; this is for poking at the system.
+
+What users see comes from nginx's access log, streamed: every request with its
+status and time, including the 502s the apps never see. What happens inside comes
+from Prometheus (cache hit rate, Postgres transactions, app CPU, pool waits).
+Every action is also marked on the Grafana dashboard.
+
+Safety: the server listens on 127.0.0.1 only and runs a fixed list of commands;
+nothing from a request reaches a shell. A web page you visit could still try to
+send requests to it, so every POST needs a custom header (a page on another site
+can't add one without our permission, which we never give) and the Host header
+must be ours (that stops DNS rebinding, where a hostile name points at 127.0.0.1).
+
+Python standard library only, like scripts/timeline.py. Needs the stack up,
+k6, and load/codes.json (./scripts/seed.sh).
+"""
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from collections import deque
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent  # the url-shortener folder
+PORT = int(os.environ.get("PANEL_PORT", "8090"))
+HISTORY = 180  # seconds of history on the charts
+PROMETHEUS = "http://localhost:9090"
+GRAFANA = "http://localhost:3000"
+
+# Design switches the panel can change, with their choices. The first choice is
+# what the panel starts with. The rate limiter starts off: k6 sends every write
+# from one IP, so a real limit would refuse nearly all of them.
+SWITCHES = {
+    "CACHE_ENABLED": ["true", "false"],
+    "READ_REPLICA_ENABLED": ["true", "false"],
+    "DB_POOL": ["5", "2", "1"],
+    "RUBY_REPLICAS": ["3", "2", "1"],
+    "RATE_LIMIT_ENABLED": ["false", "true"],
+    "CACHE_MAXMEMORY": ["256mb", "3mb"],  # 3mb holds ~8,700 of the 100,000 codes
+}
+RATES = [500, 1000, 2000, 3000, 5000]
+HOT_SHARES = [0, 90]
+
+
+def log(message):
+    print(f"{datetime.now():%H:%M:%S}  {message}", flush=True)
+
+
+def run(*command, timeout=180, env=None):
+    """Runs one command from the url-shortener folder. Returns (ok, output)."""
+    try:
+        done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return False, f"timed out after {timeout} s"
+    output = (done.stdout + done.stderr).strip()
+    return done.returncode == 0, output
+
+
+def compose_env(settings):
+    """The environment for `docker compose`, with our switches and nothing else's."""
+    env = {k: v for k, v in os.environ.items() if k not in SWITCHES and k != "RUBY_SRC"}
+    env.update(settings or {})
+    return env
+
+
+# --- What users see: nginx's access log, one bucket per second ------------------
+
+# nginx's "timed" format (nginx/conf.d/default.conf), after Docker's timestamp:
+# 2026-12-07T00:33:13.1Z 172.18.0.1 "GET /100wW8 HTTP/1.1" 302 upstream=172.18.0.7:8000 total=0.001s app=0.001s
+LINE = re.compile(r'^(\S+) \S+ "(\S+) (\S+) [^"]*" (\d{3}) upstream=(.*?) total=([\d.]+)s')
+
+
+class Traffic:
+    """Per-second counts from nginx's log. A second is summed up (p99 and all) once
+    it's two seconds old, so late log lines still land in the right second."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.open = {}  # second -> bucket still collecting
+        self.done = deque(maxlen=HISTORY)  # finished seconds, oldest first
+        self.last = int(time.time()) - 3  # the newest finished second
+        self._epochs = {}  # "2026-12-07T00:33:13" -> epoch, parsed once per second
+
+    @staticmethod
+    def bucket(t):
+        return {"t": t, "reads": 0, "writes": 0, "limited": 0, "errors": 0, "retried": 0, "times": [], "apps": {}}
+
+    def epoch(self, stamp):
+        second = stamp[:19]
+        if second not in self._epochs:
+            if len(self._epochs) > 600:
+                self._epochs.clear()
+            self._epochs[second] = int(datetime.strptime(second, "%Y-%m-%dT%H:%M:%S")
+                                       .replace(tzinfo=timezone.utc).timestamp())
+        return self._epochs[second]
+
+    def add(self, line):
+        m = LINE.match(line)
+        if not m:
+            return
+        stamp, method, path, status, upstream, total = m.groups()
+        if path in ("/healthz", "/metrics"):
+            return
+        t = self.epoch(stamp)
+        status = int(status)
+        with self.lock:
+            if t <= self.last:
+                return  # too late: that second is already summed up
+            b = self.open.get(t) or self.open.setdefault(t, self.bucket(t))
+            if status == 429:
+                b["limited"] += 1
+            elif status >= 500:
+                b["errors"] += 1  # 500, 502 (no instance answered), 503 (database down), 504
+            elif method == "POST":
+                b["writes"] += 1
+            else:
+                b["reads"] += 1  # 302 and 404 are both answers the app meant to give
+            b["retried"] += "," in upstream  # nginx tried more than one instance
+            b["times"].append(float(total))
+            last = upstream.split(",")[-1].strip().split(":")[0]  # the instance that answered
+            b["apps"][last] = b["apps"].get(last, 0) + 1
+
+    def tick(self):
+        """Sums up every second that is 2+ seconds old, with or without requests."""
+        ready = int(time.time()) - 2
+        with self.lock:
+            while self.last < ready:
+                self.last += 1
+                b = self.open.pop(self.last, None) or self.bucket(self.last)
+                times = sorted(b.pop("times"))
+                b["p99"] = round(times[min(len(times) - 1, int(len(times) * 0.99))] * 1000, 1) if times else None
+                b["count"] = len(times)
+                self.done.append(b)
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.done)
+
+
+def follow_nginx(traffic, stopping):
+    """Streams nginx's log into `traffic`, and starts again if the stream ends
+    (for example, when the lb container restarts)."""
+    while not stopping.is_set():
+        process = subprocess.Popen(
+            ["docker", "compose", "logs", "-f", "-t", "--no-log-prefix", "--since", str(int(time.time())), "lb"],
+            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        for line in process.stdout:
+            traffic.add(line)
+            if stopping.is_set():
+                break
+        process.kill()
+        stopping.wait(1)
+
+
+def tick_forever(traffic, stopping):
+    while not stopping.wait(0.5):
+        traffic.tick()
+
+
+# --- What happens inside: Prometheus and Docker, every 2 s -----------------------
+
+def prometheus(query):
+    """Instant query. Returns [(labels, value), ...], or [] if Prometheus didn't answer."""
+    url = f"{PROMETHEUS}/api/v1/query?" + urllib.parse.urlencode({"query": query})
+    try:
+        result = json.load(urllib.request.urlopen(url, timeout=3))["data"]["result"]
+    except (OSError, ValueError, KeyError):
+        return []
+    out = []
+    for r in result:
+        value = float(r["value"][1])
+        out.append((r["metric"], None if value != value else value))  # NaN: nothing to divide
+    return out
+
+
+def one(query):
+    result = prometheus(query)
+    return result[0][1] if result else None
+
+
+QUERIES = {
+    "hit": '100 * sum(rate(cache_lookups_total{result=~"hit|negative_hit"}[10s]))'
+           ' / sum(rate(cache_lookups_total[10s]))',
+    "primary_tx": 'sum(rate(pg_stat_database_xact_commit{datname="shortener",role="primary"}[10s]))',
+    "replica_tx": 'sum(rate(pg_stat_database_xact_commit{datname="shortener",role="replica"}[10s]))',
+    "pool_wait": '1000 * histogram_quantile(0.99, sum by (le) (rate(db_pool_wait_seconds_bucket[10s])))',
+}
+
+
+class Inside:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.history = deque(maxlen=HISTORY // 2)
+        self.containers = {}  # service or container name -> details
+        self.latest = {}
+
+    def poll(self):
+        containers = self.read_containers()
+        numbers = {key: one(query) for key, query in QUERIES.items()}
+        cpu_by_ip = {labels.get("instance", "").split(":")[0]: value
+                     for labels, value in prometheus('100 * rate(process_cpu_seconds_total{job="app"}[10s])')}
+        for c in containers.values():
+            if c["service"] == "ruby":
+                c["cpu"] = cpu_by_ip.get(c.get("ip"))
+        ok, keys = run("docker", "compose", "exec", "-T", "cache", "redis-cli", "DBSIZE", timeout=5)
+        numbers["keys"] = int(keys) if ok and keys.isdigit() else None
+        numbers["t"] = int(time.time())
+        with self.lock:
+            self.containers = containers
+            self.latest = numbers
+            self.history.append(numbers)
+
+    @staticmethod
+    def read_containers():
+        ok, output = run("docker", "compose", "ps", "-a", "--format", "json", timeout=10)
+        containers = {}
+        if not ok:
+            return containers
+        for line in output.splitlines():
+            try:
+                c = json.loads(line)
+            except ValueError:
+                continue
+            containers[c["Name"]] = {"name": c["Name"], "service": c["Service"], "state": c["State"],
+                                     "health": c.get("Health", "")}
+        apps = [name for name, c in containers.items() if c["service"] == "ruby"]
+        if apps:
+            ok, output = run("docker", "inspect", "-f",
+                             "{{.Name}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", *apps, timeout=10)
+            for line in output.splitlines() if ok else []:
+                name, _, ip = line.strip().lstrip("/").partition(" ")
+                if name in containers:
+                    containers[name]["ip"] = ip
+        return containers
+
+    def snapshot(self):
+        with self.lock:
+            return {"containers": list(self.containers.values()), "latest": self.latest,
+                    "history": list(self.history)}
+
+
+def poll_forever(inside, stopping):
+    while not stopping.is_set():
+        started = time.time()
+        try:
+            inside.poll()
+        except Exception as e:  # keep polling; show the problem in the terminal
+            log(f"poll failed: {e}")
+        stopping.wait(max(0.2, 2 - (time.time() - started)))
+
+
+# --- Actions ---------------------------------------------------------------------
+
+class Lab:
+    def __init__(self):
+        self.lock = threading.Lock()  # one action at a time
+        self.busy = None  # what's running now, shown on the page
+        self.settings = {key: choices[0] for key, choices in SWITCHES.items()}
+        self.k6 = None
+        self.load = None  # {"rate": ..., "hot_share": ..., "since": ...}
+        self.events = deque(maxlen=50)
+
+    # Each action: (label, what to watch, function returning (ok, output)).
+    def actions(self, target):
+        service = {
+            "cache": [
+                ("stop", "Stop Redis", "Reads fall back to the replica: replica tx/s jumps; errors should stay at 0.",
+                 lambda: run("docker", "compose", "stop", "cache")),
+                ("start", "Start Redis", "The circuit closes within ~5 s; hit rate climbs back as keys refill.",
+                 lambda: run("docker", "compose", "start", "cache")),
+                ("flush", "Empty the cache", "Every read misses once, then hits: a short spike in replica tx/s.",
+                 lambda: run("docker", "compose", "exec", "-T", "cache", "redis-cli", "FLUSHALL")),
+            ],
+            "db": [
+                ("restart", "Restart the primary", "Writes fail for a few seconds (503), then recover without restarting the apps.",
+                 lambda: run("docker", "compose", "restart", "--no-deps", "db")),
+                ("stop", "Stop the primary", "Writes get 503 with Retry-After; reads carry on from the cache and replica.",
+                 lambda: run("docker", "compose", "stop", "db")),
+                ("start", "Start the primary", "Writes recover within a second of Postgres being ready.",
+                 lambda: run("docker", "compose", "start", "db")),
+            ],
+            "db-replica": [
+                ("stop", "Stop the replica", "Cache misses move to the primary. Turn the cache off first to make it count.",
+                 lambda: run("docker", "compose", "stop", "db-replica")),
+                ("start", "Start the replica", "After ~5 s the circuit closes and reads return to the replica.",
+                 lambda: run("docker", "compose", "start", "db-replica")),
+            ],
+        }
+        if target in service:
+            return service[target]
+        if re.fullmatch(r"url-shortener-ruby-\d+", target):
+            return [
+                ("kill", "Kill this instance", "nginx retries the requests it was handling on another one; the others take its share.",
+                 lambda: run("docker", "kill", target)),
+                ("start", "Start this instance", "nginx finds it again within 5 s (it re-resolves Docker's DNS).",
+                 lambda: run("docker", "start", target)),
+            ]
+        return []
+
+    def apply_settings(self, settings):
+        self.settings = settings
+        return run("docker", "compose", "up", "-d", "--wait", env=compose_env(settings))
+
+    def warm(self):
+        return run("k6", "run", "-q", "load/warm.js", timeout=600)
+
+    def start_load(self, rate, hot_share):
+        self.stop_load()
+        args = ["k6", "run", "-q", "-e", f"RATE={rate}", "-e", "DURATION=60m"]
+        if hot_share:
+            args += ["-e", f"HOT_SHARE={hot_share}"]
+        output = open(ROOT / "load" / "results" / "panel-k6.txt", "w")
+        self.k6 = subprocess.Popen(args + ["load/load.js"], cwd=ROOT, stdout=output, stderr=subprocess.STDOUT)
+        self.load = {"rate": rate, "hot_share": hot_share, "since": int(time.time())}
+        return True, f"k6 pid {self.k6.pid}"
+
+    def stop_load(self):
+        if self.k6 and self.k6.poll() is None:
+            self.k6.send_signal(signal.SIGINT)
+            try:
+                self.k6.wait(10)
+            except subprocess.TimeoutExpired:
+                self.k6.kill()
+        self.k6 = None
+        self.load = None
+        return True, "stopped"
+
+    def load_state(self):
+        if self.k6 and self.k6.poll() is not None:  # k6 ended on its own
+            self.k6, self.load = None, None
+        return self.load
+
+    def perform(self, label, function, watch=""):
+        """Runs one action in the background. False if another is still running."""
+        with self.lock:
+            if self.busy:
+                return False
+            self.busy = label
+        annotate(label)
+
+        def work():
+            started = time.time()
+            try:
+                ok, output = function()
+            except Exception as e:
+                ok, output = False, str(e)
+            took = time.time() - started
+            self.events.appendleft({"t": int(started), "label": label, "ok": ok, "took": round(took, 1),
+                                    "output": output[-400:], "watch": watch})
+            log(f"{label}: {'done' if ok else 'FAILED'} in {took:.1f} s{'' if ok else ' - ' + output[-200:]}")
+            with self.lock:
+                self.busy = None
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def restore(self):
+        """Normal settings and every service running: what experiment.sh does at
+        the end of every run."""
+        self.stop_load()
+        log("Putting things back: normal settings, every service running...")
+        ok, output = run("docker", "compose", "up", "-d", "--wait", env=compose_env({}))
+        if not ok:
+            log(f"docker compose up -d --wait failed: {output[-300:]}")
+
+
+def annotate(text):
+    """Marks the action on every Grafana panel (the "Experiments" layer)."""
+    body = json.dumps({"time": int(time.time() * 1000), "tags": ["experiment", "panel"], "text": f"panel: {text}"})
+    request = urllib.request.Request(f"{GRAFANA}/api/annotations", data=body.encode(), method="POST",
+                                     headers={"Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(request, timeout=2).read()
+    except OSError:
+        pass  # Grafana isn't required
+
+
+# --- HTTP ------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    lab = traffic = inside = None  # set in main()
+    page = Path(__file__).with_name("index.html")
+
+    def log_message(self, *args):  # quiet: the page polls every second
+        pass
+
+    def ours(self):
+        """Rejects requests whose Host isn't this server (DNS rebinding)."""
+        if self.headers.get("Host") in (f"127.0.0.1:{PORT}", f"localhost:{PORT}"):
+            return True
+        self.reply(403, {"error": "wrong Host"})
+        return False
+
+    def reply(self, status, body, content_type="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if not self.ours():
+            return
+        if self.path == "/":
+            self.reply(200, self.page.read_bytes(), "text/html; charset=utf-8")
+        elif self.path == "/api/state":
+            lab = self.lab
+            actions = {}
+            for c in self.inside.snapshot()["containers"]:
+                target = c["service"] if c["service"] != "ruby" else c["name"]
+                actions[target] = [{"id": a, "label": label, "watch": watch} for a, label, watch, _ in lab.actions(target)]
+            self.reply(200, {
+                "now": int(time.time()), "busy": lab.busy, "settings": lab.settings, "switches": SWITCHES,
+                "rates": RATES, "hot_shares": HOT_SHARES, "load": lab.load_state(),
+                "events": list(lab.events),
+                "traffic": self.traffic.snapshot(), "inside": self.inside.snapshot(), "actions": actions,
+                "grafana": GRAFANA,
+            })
+        else:
+            self.reply(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self.ours():
+            return
+        # A page on another site can send a plain POST here, but not one with a
+        # custom header: the browser would first ask us (CORS), and we never agree.
+        if self.headers.get("X-Lab-Panel") != "1":
+            self.reply(403, {"error": "missing X-Lab-Panel header"})
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 10_000:
+            self.reply(413, {"error": "too large"})
+            return
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            self.reply(400, {"error": "invalid JSON"})
+            return
+
+        lab = self.lab
+        if self.path == "/api/action":
+            target, action = str(body.get("target", "")), str(body.get("action", ""))
+            match = [a for a in lab.actions(target) if a[0] == action]
+            if not match:
+                self.reply(400, {"error": f"unknown action {action!r} for {target!r}"})
+                return
+            _, label, watch, function = match[0]
+            if target.startswith("url-shortener-ruby-"):
+                label = label.replace("this instance", f"app {target.rsplit('-', 1)[1]}")
+            started = lab.perform(label, function, watch)
+        elif self.path == "/api/settings":
+            settings = {key: str(body.get(key, lab.settings[key])) for key in SWITCHES}
+            bad = [key for key, value in settings.items() if value not in SWITCHES[key]]
+            if bad:
+                self.reply(400, {"error": f"invalid value for {', '.join(bad)}"})
+                return
+            changed = ", ".join(f"{k}={v}" for k, v in settings.items() if v != lab.settings[k]) or "no change"
+            started = lab.perform(f"Apply settings: {changed}", lambda: lab.apply_settings(settings),
+                                  "Compose recreates what changed: app instances (a few seconds of 502s), or Redis (empty: warm it).")
+        elif self.path == "/api/load":
+            rate, hot = body.get("rate"), body.get("hot_share", 0)
+            if rate == 0:
+                started = lab.perform("Stop load", lab.stop_load)
+            elif rate in RATES and hot in HOT_SHARES:
+                what = f"Start load: {rate} reads/s" + (f", {hot}% to 1% of codes" if hot else "")
+                started = lab.perform(what, lambda: lab.start_load(rate, hot))
+            else:
+                self.reply(400, {"error": "rate must be one of " + ", ".join(map(str, RATES))})
+                return
+        elif self.path == "/api/warm":
+            started = lab.perform("Warm the cache (every code once)", lab.warm,
+                                  "Takes ~20 s; hit rate should then stay near 100% under load.")
+        else:
+            self.reply(404, {"error": "not found"})
+            return
+        self.reply(202 if started else 409, {"ok": started, "busy": lab.busy})
+
+
+def stop(*_):
+    raise KeyboardInterrupt  # Ctrl-C or SIGTERM: leave serve_forever and clean up
+
+
+def main():
+    ok, output = run("docker", "compose", "ps", "--status", "running", "-q", "lb", timeout=10)
+    if not ok or not output:
+        sys.exit("The stack isn't running. Start it first: docker compose up -d")
+
+    lab = Lab()
+    log("Applying the panel's starting settings (rate limiter off: k6 sends every write from one IP)...")
+    ok, output = lab.apply_settings(lab.settings)
+    if not ok:
+        sys.exit(f"docker compose up -d --wait failed:\n{output}")
+
+    stopping = threading.Event()
+    traffic, inside = Traffic(), Inside()
+    for target, args in ((follow_nginx, (traffic, stopping)), (tick_forever, (traffic, stopping)),
+                         (poll_forever, (inside, stopping))):
+        threading.Thread(target=target, args=args, daemon=True).start()
+
+    Handler.lab, Handler.traffic, Handler.inside = lab, traffic, inside
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    server.daemon_threads = True
+    # Explicitly, for Ctrl-C too: a process started in the background begins with
+    # Ctrl-C ignored, and Python keeps it that way unless told otherwise.
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    log(f"Control panel: http://localhost:{PORT}   (Ctrl-C stops it and puts normal settings back)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stopping.set()
+        server.server_close()
+        lab.restore()
+        log("Done.")
+
+
+if __name__ == "__main__":
+    main()

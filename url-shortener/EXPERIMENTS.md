@@ -22,13 +22,16 @@ are in the [README's Results](README.md#results).
    `load/results/experiments/<time>-<name>/`, and prints a Grafana link for the window.
 6. Puts back normal settings and every service, even after Ctrl-C.
 
-Settings: `RATE`, `DURATION`, `FAULT_AT`, `FAULT_FOR`, `STEP` (seconds per row), and the
+Settings: `RATE`, `DURATION`, `FAULT_AT`, `FAULT_FOR`, `STEP` (seconds per row), the
 app's switches `CACHE_ENABLED`, `READ_REPLICA_ENABLED`, `RATE_LIMIT_ENABLED`, `DB_POOL`,
-`PUMA_THREADS`, `RUBY_REPLICAS`. For example:
+`PUMA_THREADS`, `RUBY_REPLICAS`, Redis's memory limit `CACHE_MAXMEMORY` (3mb holds
+~8,500 of the 100,000 codes), and the traffic's shape: `HOT_SHARE` percent of reads go
+to the `HOT_KEYS` hottest codes (default 1% of them). For example:
 
 ```bash
 RATE=6000 ./scripts/experiment.sh kill-app
 RATE=3000 FAULT_AT=20 FAULT_FOR=10 ./scripts/experiment.sh stop-primary
+CACHE_MAXMEMORY=3mb HOT_SHARE=90 ./scripts/experiment.sh none
 ```
 
 The rate limiter is off unless the experiment is about it: k6 sends every request
@@ -48,8 +51,14 @@ Every experiment below was last run end to end with this script on December 6, 2
 - **The timeline** ([scripts/timeline.py](scripts/timeline.py)): what users saw, from
   nginx's access log (successes, errors including the 502s the apps never see,
   requests nginx retried on another instance, p99), next to what happened inside,
-  from Prometheus (cache hit rate, transactions per second on each Postgres server,
-  app instances up, the busiest instance's CPU).
+  from Prometheus (cache hit rate, exact cache misses, transactions per second on each
+  Postgres server, app instances up, the busiest instance's CPU, the p99 wait for a
+  database connection).
+- **The control panel** (`python3 panel/server.py`, then http://localhost:8090): the
+  architecture as a diagram. Click Redis, a Postgres server or an app instance to stop,
+  start, empty or kill it, with live charts of what users see. The same faults as here,
+  by hand: use the panel to explore, and this script for numbers you can compare.
+  Ctrl-C puts normal settings back.
 
 ## Two kinds of "take it out"
 
@@ -92,9 +101,9 @@ stay in history: keeping a buggy path alive behind a switch costs more than a ch
 | `stop-replica` | Do reads move to the primary? | `./scripts/experiment.sh stop-replica` | Before the fix: every read failed. After: 0 of 181,802 failed | [Restart Postgres](README.md#break-it-restart-postgres-mid-test) |
 | `write-flood` | Do readers notice one client flooding writes? | `./scripts/experiment.sh write-flood` (and with `RATE_LIMIT_ENABLED=false`) | No limiter, 3,000 writes/s: readers' p99 1.4 s, 170,644 junk links. Limiter: p99 26 ms, 59 links | [Rate limiting](README.md#rate-limiting-one-client-floods-post-shorten) |
 | `kill-app` | How many requests fail when an instance dies? | `./scripts/experiment.sh kill-app`, then `RATE=6000 ...` | 0 failed at 2,000, 5,000 or 6,000 req/s (nginx retried a few). At 6,000 the two survivors overloaded: p99 1.3 s | [Kill an instance](README.md#break-it-kill-one-app-instance) |
-
-Still to come: shrinking the database pool below the thread count, and hot keys
-([CHECKLIST.md](CHECKLIST.md)).
+| Pool below the thread count | Where does latency climb? | `DB_POOL=2 RATE=5000 CACHE_ENABLED=false ./scripts/experiment.sh none` (and `DB_POOL=5`, `DB_POOL=1`) | 5 connections: p99 24 ms. 2: 54 ms. 1: fine at 4,000, collapsed at 5,000 (p99 1.8 s) | [Pool](README.md#break-it-a-database-pool-smaller-than-the-thread-count) |
+| Hot keys, small cache | What happens to hit rate? | `CACHE_MAXMEMORY=3mb ./scripts/experiment.sh none`, then with `HOT_SHARE=90` | 8% hit rate uniform, 91% hot; with room for every code, ~100% both | [Hot keys](README.md#hot-keys-90-of-reads-to-1-of-codes) |
+| `expire-hot` | Does a hot key expiring cause a stampede? | `./scripts/experiment.sh expire-hot` | ~1 extra query per expiry at 1,000 reads/s on one key: refilling takes ~1 ms | [Hot keys](README.md#hot-keys-90-of-reads-to-1-of-codes) |
 
 ## Add an experiment
 
