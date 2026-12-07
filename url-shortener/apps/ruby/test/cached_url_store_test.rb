@@ -56,6 +56,8 @@ class FakeStore
   end
 
   def pool_stats = { primary: { size: 5, available: 5 } }
+
+  def stats(code) = { clicks: 3, last_click_at: nil, code: code }
 end
 
 class CachedUrlStoreTest < Minitest::Test
@@ -158,6 +160,13 @@ class CachedUrlStoreTest < Minitest::Test
     assert_equal 2, store.lookups, "nothing was cached, so both reads went to the database"
     assert_equal %i[miss miss], @results, "to the lookup metric this looks like ordinary misses"
     assert_equal %i[refused refused], @writes, "the write metric shows why"
+  end
+
+  def test_click_stats_are_never_cached
+    cache = cached(known_link_store)
+
+    2.times { assert_equal({ clicks: 3, last_click_at: nil, code: "abc123" }, cache.stats("abc123")) }
+    assert_equal 0, @redis.calls, "counts change every second; a cached copy would only be staler"
   end
 
   def test_pool_stats_come_from_the_database_store

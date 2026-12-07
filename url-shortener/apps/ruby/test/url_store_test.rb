@@ -1,8 +1,8 @@
 require "minitest/autorun"
 require_relative "../lib/url_store"
 
-# A stand-in for PgPool that answers the lookup query from a hash. Set `down = true`
-# to make it fail the way PgPool does when its database can't be reached.
+# A stand-in for PgPool that answers the lookup and stats queries from hashes. Set
+# `down = true` to make it fail the way PgPool does when its database can't be reached.
 class FakeDbPool
   Result = Struct.new(:rows) do
     def ntuples = rows.size
@@ -12,8 +12,9 @@ class FakeDbPool
   attr_reader :queries
   attr_accessor :down
 
-  def initialize(links = {})
+  def initialize(links = {}, clicks = {})
     @links = links
+    @clicks = clicks # code => [clicks, last click as epoch seconds]
     @queries = 0
     @down = false
   end
@@ -28,9 +29,12 @@ class FakeDbPool
     yield self
   end
 
-  def exec_params(_sql, params)
-    long_url = @links[params.first]
-    Result.new(long_url ? [[long_url, nil]] : [])
+  def exec_params(sql, params)
+    code = params.first
+    return Result.new([]) unless @links.key?(code)
+    return Result.new([@clicks.fetch(code, [0, nil])]) if sql.include?("click_counts")
+
+    Result.new([[@links[code], nil]])
   end
 end
 
@@ -77,6 +81,26 @@ class UrlStoreTest < Minitest::Test
     @store.find("abc")
     assert_equal 4, @replica.queries
     assert_equal "db: replica is back, circuit closed", @logs.last
+  end
+
+  # --- GET /{code}/stats: read like a lookup -----------------------------------
+
+  def test_stats_come_from_the_replica
+    replica = FakeDbPool.new({ "abc" => "https://example.com/a" }, { "abc" => [7, 1_800_000_000.5] })
+    store = UrlStore.new(primary: @primary, replica: replica)
+
+    assert_equal({ clicks: 7, last_click_at: Time.at(1_800_000_000.5) }, store.stats("abc"))
+    assert_equal 0, @primary.queries
+  end
+
+  def test_a_link_with_no_clicks_yet_has_zero
+    assert_equal({ clicks: 0, last_click_at: nil }, @store.stats("abc"))
+  end
+
+  def test_stats_for_a_link_the_replica_has_not_seen_yet_are_read_on_the_primary
+    assert_equal({ clicks: 0, last_click_at: nil }, @store.stats("new"))
+    assert_nil @store.stats("missing")
+    assert_equal 2, @primary.queries
   end
 
   def test_without_a_replica_everything_goes_to_the_primary

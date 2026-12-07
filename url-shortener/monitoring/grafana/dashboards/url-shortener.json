@@ -714,6 +714,173 @@
           }
         }
       ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Clicks: recorded by redirects, counted by the worker",
+      "description": "queued: redirects that put a click on the queue Redis. dropped: refused (queue full) or unavailable (queue down); the redirect still happened. counted: events the worker added into Postgres. rows: upserted rows; fewer than events when a batch holds several clicks on one link. batches: one Postgres commit each; CLICK_LINGER keeps this low.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 56
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(clicks_total{result=\"queued\"}[$__rate_interval]))",
+          "legendFormat": "queued",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (result) (rate(clicks_total{result!=\"queued\"}[$__rate_interval]))",
+          "legendFormat": "dropped: {{result}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "rate(click_events_counted_total[$__rate_interval])",
+          "legendFormat": "counted",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "D",
+          "expr": "rate(click_rows_written_total[$__rate_interval])",
+          "legendFormat": "rows written",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "E",
+          "expr": "rate(click_batch_seconds_count[$__rate_interval])",
+          "legendFormat": "batches (Postgres commits)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Click queue: how far the counts trail the clicks",
+      "description": "Age of the oldest event not yet counted: normally under CLICK_LINGER (0.5 s). It climbs while the worker is stopped or behind, and falls as it catches up in full batches. Right axis: events on the stream, and those read but not acknowledged (pending).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 56
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "showPoints": "never"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "events waiting|pending.*"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "click_queue_oldest_age_seconds",
+          "legendFormat": "oldest event's age",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "click_queue_events",
+          "legendFormat": "events waiting",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "C",
+          "expr": "click_queue_pending",
+          "legendFormat": "pending (read, not acknowledged)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
     }
   ],
   "annotations": {

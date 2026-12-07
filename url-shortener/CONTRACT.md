@@ -29,6 +29,20 @@ Parse the body as JSON even if the `Content-Type` header is missing or different
 Why 302 and not 301: browsers cache a 301 forever, so repeat clicks would never
 reach us and click analytics would undercount.
 
+Each 302 also records a click (see [Click tracking](#click-tracking)). Recording never
+changes the response: a click that can't be recorded is dropped, not an error.
+
+### `GET /{code}/stats`
+
+| Response | When |
+| --- | --- |
+| `200 OK`, body `{"code": "102Elw", "clicks": 3, "last_click_at": "2026-12-07T13:04:26.349Z"}` | The code exists and hasn't expired. Before its first click: `"clicks": 0, "last_click_at": null` |
+| `404 Not Found` | Unknown or expired code, or not a possible code |
+| `503 Service Unavailable`, as for `POST /shorten` | The database that must answer can't be reached |
+
+Read like a redirect: the replica first, the primary if the replica doesn't have the
+code yet. Never cached. The counts trail the real clicks by about one worker batch.
+
 ### `GET /healthz`
 
 `200 OK`, body `ok`. Used by Docker and nginx health checks.
@@ -55,14 +69,16 @@ Grafana dashboard covers all of them:
 | `db_pool_wait_seconds` | histogram | `pool` | Time a request waited for a free connection; buckets from 10 µs to 5 s |
 | `cache_lookups_total` | counter | `result` | Redis lookups for `GET /{code}`: `hit`, `negative_hit`, `miss`, or `unavailable` (Redis down, read from Postgres) |
 | `cache_writes_total` | counter | `result` | Cache fills after a miss: `stored`, `refused` (Redis answered with an error, usually out of memory), or `unavailable` (Redis didn't answer). Not counted when the lookup already found Redis down |
+| `clicks_total` | counter | `result` | Redirects recorded as click events: `queued`, `refused` (the queue Redis answered with an error, usually full), or `unavailable` (it didn't answer) |
 | `rate_limit_checks_total` | counter | `result` | Rate limit checks for `POST /shorten`: `allowed`, `limited` (answered 429), or `unavailable` (Redis down, not limiting) |
 
 `route` is the route pattern (`GET /:code`), never the real path: one label value
 per code would create a time series per link.
 
 At startup, create these series at 0: `http_requests_total` for `GET /:code` with
-`302`, `404`, `500`, `503` and `POST /shorten` with `201`, `400`, `429`, `500`, `503`,
-and `cache_lookups_total`, `cache_writes_total` and `rate_limit_checks_total` for every `result`. A series that first appears at 1 has no
+`302`, `404`, `500`, `503`, `GET /:code/stats` with `200`, `404`, `500`, `503` and
+`POST /shorten` with `201`, `400`, `429`, `500`, `503`, and `cache_lookups_total`,
+`cache_writes_total`, `clicks_total` and `rate_limit_checks_total` for every `result`. A series that first appears at 1 has no
 earlier sample, so `rate()` and `increase()` miss that first request: the first 503s
 after a deploy would be invisible. Histogram buckets start at 0.25 ms:
 `0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5`.
@@ -159,6 +175,36 @@ every implementation so they share one limit:
 - **Redis down: allow the request (fail open)**, behind the same circuit breaker as the
   cache, and count it as `unavailable`. A Redis outage must not become a write outage.
 
+## Click tracking
+
+A redirect doesn't write to Postgres. It adds one event to a Redis Stream, and the
+click worker ([apps/ruby/bin/click_worker](apps/ruby/bin/click_worker)) adds the events
+up into Postgres in batches. Every implementation records clicks the same way, so they
+share one queue and one worker.
+
+- **Its own Redis, not the cache** (`CLICKS_REDIS_URL`, `redis://queue:6379`). The cache
+  evicts keys when full and keeps nothing on disk: right for cached links, wrong for
+  clicks. The queue Redis refuses new writes when full (`noeviction`) and logs every
+  write to disk once a second (`appendfsync everysec`): a clean restart loses nothing,
+  a crash at most about one second of clicks.
+- **The event:** after a 302, `XADD clicks * code {code}`. Nothing for 404s. The
+  stream entry's ID carries the click's time in milliseconds.
+- **Queue full or down: drop the click, still redirect,** and count it in
+  `clicks_total` as `refused` or `unavailable`. Only failures to reach Redis count
+  toward the circuit breaker (3 in a row, skip for 5 s); a refusal is a fast answer.
+- **The worker** reads up to 1,000 events as consumer `counter-1` of group `counter`,
+  adds them up per code, writes every code in one upsert into `click_counts` (codes
+  sorted, so two workers lock rows in the same order and can't deadlock), then
+  acknowledges and deletes the events in one command (`XACKDEL`).
+- **After a batch that isn't full, the worker waits** `CLICK_LINGER` seconds (0.5) so
+  the next one is bigger. Without the wait, a worker faster than the clicks reads them
+  one or two at a time and commits to Postgres almost once per click. A full batch
+  means a backlog, so it reads again right away. `GET /{code}/stats` trails the clicks
+  by about this long.
+- **At least once, not exactly once.** Events read but not acknowledged stay pending
+  for that consumer, and a restarted worker counts them first. If it died after the
+  upsert and before `XACKDEL`, that batch is counted twice.
+
 ## Configuration
 
 | Variable | Example | Meaning |
@@ -175,3 +221,5 @@ every implementation so they share one limit:
 | `RATE_LIMIT_ENABLED` | `true` | `false` turns the limit off, for load tests (k6 sends everything from one IP) |
 | `RATE_LIMIT_BURST` | `30` | Requests a client can make at once |
 | `RATE_LIMIT_PER_MINUTE` | `30` | Steady rate after the burst |
+| `CLICKS_ENABLED` | `true` | `false` records no clicks, for before/after load tests |
+| `CLICKS_REDIS_URL` | `redis://queue:6379` | The click queue's Redis; `redis://cache:6379` shares the cache's, for the one-Redis experiment |

@@ -20,11 +20,11 @@ flowchart TB
     more["TypeScript, Go, Rust<br/>(later)"]:::later
   end
 
-  cache[("Redis<br/>cache-aside, 256 MB LRU<br/>rate-limit buckets")]
+  cache[("Redis: cache<br/>cache-aside, 256 MB LRU<br/>rate-limit buckets")]
   db[("Postgres primary<br/>urls table")]
   replica[("Postgres read replica<br/>streaming, read-only")]
-  stream[["Redis Stream<br/>click events<br/>(Weekend 3)"]]:::later
-  worker["Click worker<br/>batched counts<br/>(Weekend 3)"]:::later
+  queue[["Redis: queue<br/>clicks stream<br/>noeviction, AOF every 1 s"]]
+  worker["Click worker<br/>up to 1,000 events per batch,<br/>one upsert each"]
   metrics["Prometheus + Grafana<br/>:9090, :3000"]
 
   client -.-> cdn -.-> lb
@@ -36,8 +36,11 @@ flowchart TB
   apps -- "~40 writes/s<br/>POST /shorten" --> db
   apps -- "rate limit per IP<br/>POST /shorten" --> cache
   db -- "WAL streaming (async)" --> replica
-  apps -. "click event, async" .-> stream --> worker --> db
+  apps -- "XADD per redirect" --> queue
+  worker -- "XREADGROUP,<br/>XACKDEL" --> queue
+  worker -- "~4 commits/s<br/>click_counts" --> db
   metrics -- "scrapes /metrics" --> apps
+  metrics -- "scrapes /metrics" --> worker
   metrics -- "scrapes, via exporters" --> db
   metrics -- "scrapes, via exporters" --> replica
 
@@ -68,7 +71,8 @@ Following a short link (cache-aside; the exact rules are in [CONTRACT.md](CONTRA
 sequenceDiagram
   participant C as Client
   participant A as App
-  participant R as Redis
+  participant R as Redis (cache)
+  participant Q as Redis (queue)
   participant RP as Postgres replica
   participant P as Postgres primary
   C->>A: GET /100000
@@ -85,8 +89,9 @@ sequenceDiagram
     end
     A->>R: SET url:100000 long_url EX ttl (unknown code: "" for 30 s)
   end
+  A->>Q: XADD clicks * code 100000 (full or down: drop the click)
   A-->>C: 302 Location: long_url
-  A--)R: XADD clicks (async, Weekend 3)
+  Note over Q,P: later, the click worker counts the event into Postgres
 ```
 
 ## Layout
@@ -101,12 +106,14 @@ url-shortener/
   db/replica/start.sh  first start of the read replica: copies the primary, then streams
   apps/                one folder per language, added step by step
     ruby/              Sinatra + Puma, 3 instances behind nginx (RUBY_REPLICAS)
+    ruby/bin/click_worker  counts clicks from the queue into Postgres, in batches
   nginx/nginx.conf     load balancer config: upstream pool, keepalive, timing log
   monitoring/          Prometheus scrape config, Grafana datasource and dashboard
   scripts/smoke.sh     checks any running app against CONTRACT.md
   scripts/seed.sh      bulk-loads links and writes load/codes.json (git-ignored)
   scripts/ceiling.sh   runs the load test at rising rates, one table row per step
   scripts/cpu-per-request.sh  CPU each container spends per request at a fixed rate
+  scripts/click-batching.sh   how well the click worker batches: commits, rows, CPU
   scripts/experiment.sh  break-it experiments, one command each (EXPERIMENTS.md)
   scripts/timeline.py  what users saw and what happened inside, in 5 s rows
   load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
@@ -129,7 +136,8 @@ docker compose exec db psql -U app -d shortener -c '\d urls'
 | 8080 | nginx | Everything: this is the public entry point, and what `short_url` points at |
 | 15432 | Postgres primary | `psql`, or a GUI client |
 | 15433 | Postgres read replica | Read-only queries; writes are refused |
-| 16379 | Redis | `redis-cli` |
+| 16379 | Redis: cache | `redis-cli -p 16379` |
+| 16380 | Redis: queue (clicks) | `redis-cli -p 16380 XLEN clicks` |
 | 3000 | Grafana | The "URL shortener" dashboard opens as the home page, no login |
 | 9090 | Prometheus | Raw metrics queries; Status → Targets shows what's being scraped |
 | 8090 | Control panel | Only while `python3 panel/server.py` runs: click a box to break it |
@@ -672,3 +680,44 @@ problem mustn't block every write). Its own metric already showed that
 timeline prints both totals when they aren't 0, the control panel turns Redis amber
 ("refusing writes") and shows its memory use against its limit, and Grafana has a
 "Cache writes after a miss" panel.
+
+### Click tracking: a queue, a worker, and batches that don't form by themselves
+
+Each redirect adds one event to a Redis Stream on its own Redis (`queue`), and the click
+worker adds the events up into Postgres: one upsert per batch of up to 1,000. The
+question: does the queue take the click writes off Postgres? 3,000 redirects/s for
+30 s, measured with `./scripts/click-batching.sh`:
+
+| | No wait (`CLICK_LINGER=0`) | Wait 0.5 s after a partial batch | The same, 90% of clicks on 10 links |
+| --- | --- | --- | --- |
+| Clicks queued / counted | 90,001 / 90,001 | 89,995 / 89,995 | 90,001 / 90,001 |
+| Batches (one Postgres commit each) | 52,230 | 116 | 118 |
+| Events per batch | 1.7 | 776 | 763 |
+| Rows upserted | 90,001 | 89,623 | 10,231 |
+| Worker CPU | 24% of a core, 112 µs per click | 2%, 10 µs | 2%, 9 µs |
+
+**At first it didn't.** The redirect no longer waited on Postgres, but Postgres still
+committed almost once per click: 52,230 times for 90,001 clicks. The worker is faster
+than the clicks. Each read blocks until an event arrives and returns what came in
+during the last half millisecond, about two events. A queue on its own only makes
+batches when the consumer falls behind.
+
+**The fix makes the batches form: wait a moment after a batch that isn't full**
+(`CLICK_LINGER`, Kafka's `linger.ms`). A full batch means a backlog, so the worker
+reads again right away. Commits fell from 52,230 to 116, and worker CPU fell 11×.
+The cost is freshness: `GET /{code}/stats` trails the clicks by up to half a second,
+and up to ~1,500 events (half a second of clicks) wait on the stream. That adds no
+risk of losing them. They're in the queue Redis, which writes them to disk every
+second either way.
+
+**Batching also merges clicks on the same link.** With 100,000 links picked evenly, a
+batch of 776 rarely has a link twice: 89,623 rows. When 90% of the clicks went to 10
+links, 90,001 clicks became 10,231 row updates. Without the queue, each of those 10
+rows would take ~270 updates a second, each waiting for the row lock held by the
+last. With batches, each takes about 4, one per batch. One viral link
+(`HOT_SHARE=90 HOT_KEYS=1`) is the same story: ~81,000 clicks on one link in 30 s
+became 118 updates to its row, not 2,700 a second.
+
+In the runs with the wait, Postgres committed about 2,165 times in all, and only 116
+of those were the worker's. Most of the rest were k6's 900 new links, two commits each
+(`nextval`, then `INSERT`).

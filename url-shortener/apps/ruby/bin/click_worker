@@ -1,0 +1,119 @@
+#!/usr/bin/env ruby
+# The click worker: counts click events from the queue Redis into Postgres, one
+# batch at a time (ClickCounter). Runs as its own Compose service, click-worker:
+#
+#   docker compose logs -f click-worker
+#
+# Settings (environment):
+#   CLICKS_REDIS_URL   the queue Redis, e.g. redis://queue:6379
+#   DATABASE_URL       the primary; counts are writes
+#   CLICK_WORKER_NAME  its consumer name in the group; keep it the same across restarts,
+#                      so a restarted worker finds what it read but never acknowledged
+#   CLICK_BATCH        events per batch, at most (default 1000)
+#   CLICK_LINGER       seconds to wait after a batch that wasn't full, so batches grow
+#                      (default 0.5); the counts trail the clicks by about this much
+#   METRICS_PORT       where Prometheus scrapes /metrics (default 9394)
+$stdout.sync = true
+$stderr.sync = true
+
+require "socket"
+require "redis-client"
+require "prometheus/client"
+require "prometheus/client/formats/text"
+require_relative "../lib/click_counter"
+require_relative "../lib/pg_pool"
+
+name = ENV.fetch("CLICK_WORKER_NAME", "counter-1")
+batch = Integer(ENV.fetch("CLICK_BATCH", "1000"))
+linger = Float(ENV.fetch("CLICK_LINGER", "0.5"))
+redis_config = RedisClient.config(url: ENV.fetch("CLICKS_REDIS_URL"),
+                                  connect_timeout: 1, read_timeout: 2, write_timeout: 2)
+
+# --- Metrics -----------------------------------------------------------------------
+registry = Prometheus::Client::Registry.new
+counted = registry.counter(:click_events_counted_total, docstring: "Click events added into Postgres")
+rows_written = registry.counter(:click_rows_written_total,
+                        docstring: "Rows upserted into click_counts; events counted / rows written = what batching saves")
+failures = registry.counter(:click_batch_failures_total,
+                            docstring: "Batches that failed; their events are read again and retried")
+batch_seconds = registry.histogram(:click_batch_seconds, docstring: "Time to write one batch to Postgres and acknowledge it",
+                                                         buckets: [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5])
+waiting = registry.gauge(:click_queue_events,
+                         docstring: "Click events on the stream not yet counted, read or not (counted ones are deleted)")
+pending = registry.gauge(:click_queue_pending, docstring: "Events a worker has read but not yet acknowledged")
+oldest = registry.gauge(:click_queue_oldest_age_seconds,
+                        docstring: "Age of the oldest event not yet counted: how far the counts trail the clicks")
+
+# Read the queue when Prometheus asks, with a connection of its own: the main loop's
+# connection sits in a blocking read.
+refresh = lambda do |redis|
+  length = redis.call("XLEN", ClickCounter::STREAM)
+  group = (redis.call("XINFO", "GROUPS", ClickCounter::STREAM) rescue []).find { |g| g["name"] == ClickCounter::GROUP }
+  first = redis.call("XRANGE", ClickCounter::STREAM, "-", "+", "COUNT", "1").first
+  age = first ? Time.now.to_f - Integer(first[0].split("-").first) / 1000.0 : 0
+  waiting.set(length)
+  pending.set(group ? group["pending"] : 0)
+  oldest.set([age, 0].max)
+end
+
+Thread.new do
+  server = TCPServer.new("0.0.0.0", Integer(ENV.fetch("METRICS_PORT", "9394")))
+  redis = redis_config.new_client
+  loop do
+    client = server.accept
+    begin
+      while (line = client.gets) && line != "\r\n"; end # skip the request; every path gets the metrics
+      begin
+        refresh.call(redis)
+      rescue RedisClient::Error
+        nil # serve the counters anyway; the gauges keep their last values
+      end
+      body = Prometheus::Client::Formats::Text.marshal(registry)
+      client.write("HTTP/1.1 200 OK\r\nContent-Type: #{Prometheus::Client::Formats::Text::CONTENT_TYPE}\r\n" \
+                   "Content-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+    rescue StandardError => e
+      warn "click worker: metrics request failed (#{e.class}: #{e.message})"
+    ensure
+      client.close
+    end
+  end
+end
+
+# --- The loop ------------------------------------------------------------------------
+stopping = false
+%w[TERM INT].each { |signal| trap(signal) { stopping = true } } # finish the batch, then stop
+
+counter = ClickCounter.new(
+  redis: redis_config.new_client,
+  db: PgPool.new(ENV.fetch("DATABASE_URL"), size: 1),
+  consumer: name, batch: batch, linger: linger,
+  on_batch: lambda do |events:, rows:, seconds:|
+    counted.increment(by: events)
+    rows_written.increment(by: rows)
+    batch_seconds.observe(seconds)
+  end
+)
+
+begin
+  counter.setup
+rescue RedisClient::Error => e
+  warn "click worker: queue Redis not ready (#{e.message}); retrying"
+  sleep 1
+  retry unless stopping
+end
+puts "click worker #{name}: counting batches of up to #{batch} events, waiting #{linger} s after one that isn't full"
+
+failing = false
+until stopping
+  begin
+    counter.run_once
+    puts "click worker: batches succeed again" if failing
+    failing = false
+  rescue RedisClient::Error, PgPool::Unavailable, PG::Error => e
+    failures.increment
+    warn "click worker: batch failed (#{e.class}: #{e.message.lines.first&.strip}); retrying every second" unless failing
+    failing = true
+    sleep 1
+  end
+end
+puts "click worker: stopped"

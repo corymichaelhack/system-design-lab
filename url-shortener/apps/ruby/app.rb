@@ -1,10 +1,12 @@
 require "sinatra/base"
 require "json"
+require "time"
 require "uri"
 require "redis-client"
 require_relative "lib/url_store"
 require_relative "lib/cached_url_store"
 require_relative "lib/rate_limiter"
+require_relative "lib/click_recorder"
 require_relative "lib/metrics"
 
 class Shortener < Sinatra::Base
@@ -58,6 +60,22 @@ class Shortener < Sinatra::Base
       set :rate_limiter, nil
     end
 
+    # Click events go to their own Redis, the queue (see ClickRecorder). Pointing
+    # CLICKS_REDIS_URL at the cache shows what sharing one Redis costs; and
+    # CLICKS_ENABLED=false turns recording off, for before/after comparisons.
+    if ENV.fetch("CLICKS_ENABLED", "true") == "true"
+      queue = RedisClient.config(
+        url: ENV.fetch("CLICKS_REDIS_URL"),
+        connect_timeout: 0.5, read_timeout: 0.5, write_timeout: 0.5
+      ).new_pool(size: Integer(ENV.fetch("PUMA_THREADS", "5")), timeout: 1)
+      set :clicks, ClickRecorder.new(
+        redis: queue,
+        on_record: ->(result) { Metrics::CLICKS.increment(labels: { result: result.to_s }) }
+      )
+    else
+      set :clicks, nil
+    end
+
     set :store, store
     set :base_url, ENV.fetch("BASE_URL", "http://localhost:8080")
   end
@@ -102,8 +120,22 @@ class Shortener < Sinatra::Base
     long_url = settings.store.find(code)
     halt 404 unless long_url
 
+    settings.clicks&.record(code) # one Redis write; never fails the redirect
     # 302, not 301: browsers cache a 301 forever and we'd lose click counts.
     redirect long_url, 302
+  end
+
+  # Click counts, as of the click worker's last batch. "/:code" above doesn't match
+  # this path: a named parameter never matches a "/".
+  get "/:code/stats" do
+    code = params[:code]
+    halt 404 unless CODE_FORMAT.match?(code)
+
+    stats = settings.store.stats(code)
+    halt 404 unless stats
+
+    content_type :json
+    { code: code, clicks: stats[:clicks], last_click_at: stats[:last_click_at]&.utc&.iso8601(3) }.to_json
   end
 
   # The database is down or restarting. 503, not 500: the failure is temporary and

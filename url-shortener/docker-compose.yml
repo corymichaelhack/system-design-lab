@@ -64,6 +64,57 @@ services:
       timeout: 3s
       retries: 10
 
+  # The click queue: a Redis Stream of click events (CONTRACT.md, Click tracking).
+  # Configured as a small database, not a cache: when full it refuses new writes
+  # instead of evicting old ones (noeviction), and it logs every write to disk once
+  # a second (AOF), so a clean restart loses nothing and a crash at most ~1 s of
+  # clicks. QUEUE_MAXMEMORY makes it small for the full-queue experiment.
+  queue:
+    image: redis:8
+    command: ["redis-server", "--maxmemory", "${QUEUE_MAXMEMORY:-256mb}", "--maxmemory-policy", "noeviction",
+              "--appendonly", "yes", "--appendfsync", "everysec", "--save", ""]
+    volumes:
+      - queuedata:/data
+    ports:
+      - "127.0.0.1:16380:6379"   # localhost only
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Counts click events from the queue into Postgres in batches (bin/click_worker).
+  # Built from today's code even when RUBY_SRC points the apps at an old commit,
+  # which has no worker. Metrics for Prometheus on :9394.
+  click-worker:
+    build: ./apps/ruby
+    command: ["bundle", "exec", "ruby", "bin/click_worker"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-shortener}
+      CLICKS_REDIS_URL: ${CLICKS_REDIS_URL:-redis://queue:6379}
+      CLICK_WORKER_NAME: counter-1   # the same after every restart: see bin/click_worker
+      CLICK_BATCH: ${CLICK_BATCH:-1000}
+      CLICK_LINGER: ${CLICK_LINGER:-0.5}
+    cpus: 1
+    mem_limit: 256m
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      db:
+        condition: service_healthy
+      queue:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "ruby", "-rsocket", "-e", "TCPSocket.new('127.0.0.1', 9394).close"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   # --- Implementations: one service per language, all matching CONTRACT.md ---
 
   ruby:
@@ -93,6 +144,11 @@ services:
       RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
       RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-30}
       RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-30}
+      # Each redirect adds a click event to the queue Redis. CLICKS_REDIS_URL=redis://cache:6379
+      # puts them on the cache instead (the one-Redis experiment); CLICKS_ENABLED=false
+      # records none, for before/after comparisons.
+      CLICKS_ENABLED: ${CLICKS_ENABLED:-true}
+      CLICKS_REDIS_URL: ${CLICKS_REDIS_URL:-redis://queue:6379}
     # No host port: several instances can't all bind the same port on your Mac,
     # so every request goes through nginx, as real traffic would. To reach one
     # instance directly: docker compose exec ruby ruby -rnet/http -e 'puts Net::HTTP.get(URI("http://localhost:8000/healthz"))'
@@ -120,6 +176,8 @@ services:
       db-replica:
         condition: service_healthy
       cache:
+        condition: service_healthy
+      queue:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "ruby", "-rnet/http", "-e", "exit Net::HTTP.get_response(URI('http://localhost:8000/healthz')).code == '200'"]
@@ -200,4 +258,5 @@ services:
 volumes:
   pgdata:
   pgreplica:
+  queuedata:
   promdata:

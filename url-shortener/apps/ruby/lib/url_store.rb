@@ -49,20 +49,29 @@ class UrlStore
   # lag"), so a link created a moment ago may not be there yet. A "not found" from
   # the replica is therefore checked on the primary before anyone, the cache
   # included, is told the code doesn't exist. Found links never need the primary.
-  def lookup(code)
-    found = lookup_on_replica(code) if @replica
-    found || lookup_on(@primary, code)
-  end
+  def lookup(code) = read { |pool| lookup_on(pool, code) }
+
+  # GET /{code}/stats: { clicks:, last_click_at: } (a Time, or nil before the first
+  # click), or nil if the code is unknown or expired. Read like a lookup, replica
+  # first. The click worker updates the counts in batches, so they trail the real
+  # clicks by a batch or so either way.
+  def stats(code) = read { |pool| stats_on(pool, code) }
 
   private
+
+  # Runs a read on the replica, and on the primary if the replica returned nil.
+  def read(&query)
+    found = on_replica(&query) if @replica
+    found || query.call(@primary)
+  end
 
   # nil if the replica doesn't have the code or can't answer; either way the
   # primary decides. A replica that keeps failing is skipped for a few seconds
   # (the same circuit breaker as Redis), so reads don't each wait on it.
-  def lookup_on_replica(code)
+  def on_replica
     return nil unless @replica_breaker.allow?
 
-    found = lookup_on(@replica, code)
+    found = yield @replica
     @log.call("db: replica is back, circuit closed") if @replica_breaker.success!
     found
   rescue PgPool::Unavailable, PG::Error => e
@@ -83,6 +92,21 @@ class UrlStore
 
       expires = result.getvalue(0, 1)
       { long_url: result.getvalue(0, 0), expires_at: expires && Time.at(Float(expires)) }
+    end
+  end
+
+  # LEFT JOIN: a link nobody has clicked yet has no click_counts row, and shows 0.
+  def stats_on(pool, code)
+    pool.with(retry_once: true) do |conn|
+      result = conn.exec_params(<<~SQL, [code])
+        SELECT coalesce(c.clicks, 0), extract(epoch FROM c.last_click_at)::float8
+        FROM urls u LEFT JOIN click_counts c ON c.code = u.code
+        WHERE u.code = $1 AND (u.expires_at IS NULL OR u.expires_at > now())
+      SQL
+      next nil if result.ntuples.zero?
+
+      last = result.getvalue(0, 1)
+      { clicks: Integer(result.getvalue(0, 0)), last_click_at: last && Time.at(Float(last)) }
     end
   end
 end

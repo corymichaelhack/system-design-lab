@@ -106,6 +106,7 @@ stay in history: keeping a buggy path alive behind a switch costs more than a ch
 | Pool below the thread count | Where does latency climb? | `DB_POOL=2 RATE=5000 CACHE_ENABLED=false ./scripts/experiment.sh none` (and `DB_POOL=5`, `DB_POOL=1`) | 5 connections: p99 24 ms. 2: 54 ms. 1: fine at 4,000, collapsed at 5,000 (p99 1.8 s) | [Pool](README.md#break-it-a-database-pool-smaller-than-the-thread-count) |
 | Hot keys, small cache | What happens to hit rate? | `CACHE_MAXMEMORY=3mb ./scripts/experiment.sh none`, then with `HOT_SHARE=90` | 8% hit rate uniform, 91% hot; with room for every code, ~100% both | [Hot keys](README.md#hot-keys-90-of-reads-to-1-of-codes) |
 | `expire-hot` | Does a hot key expiring cause a stampede? | `./scripts/experiment.sh expire-hot` | ~1 extra query per expiry at 1,000 reads/s on one key: refilling takes ~1 ms | [Hot keys](README.md#hot-keys-90-of-reads-to-1-of-codes) |
+| Click batching | Does the click queue take the writes off Postgres? | `CLICK_LINGER=0 ./scripts/click-batching.sh`, then `./scripts/click-batching.sh`, then `HOT_SHARE=90 HOT_KEYS=10 ./scripts/click-batching.sh` | Not by itself: a fast worker read 1.7 events per batch, 52,230 commits for 90,001 clicks. Waiting 0.5 s after a partial batch: 116 commits. 90% on 10 links: 10,231 rows | [Click tracking](README.md#click-tracking-a-queue-a-worker-and-batches-that-dont-form-by-themselves) |
 
 ## Add an experiment
 

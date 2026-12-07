@@ -117,14 +117,17 @@ test over the internet) became a local stand-in that teaches the same lesson.
 
 Click tracking:
 
-- [ ] One Redis or two? The cache evicts any key when full and saves nothing to disk; a
-  queue of clicks must not lose them
-- [ ] Async click tracking: each redirect pushes to a Redis Stream; a worker writes batched counts to Postgres
-- [ ] `GET /{code}/stats` reads those counts
+- [x] One Redis or two? The cache evicts any key when full and saves nothing to disk; a
+  queue of clicks must not lose them. Two: `queue` refuses writes when full and logs
+  them to disk every second; `CLICKS_REDIS_URL=redis://cache:6379` switches to one
+- [x] Async click tracking: each redirect pushes to a Redis Stream; a worker writes batched counts to Postgres
+- [x] Batches that form: a fast worker read 1.7 events per batch, so it waits 0.5 s after
+  a partial one (`CLICK_LINGER`): 52,230 commits → 116 for 90,000 clicks
+- [x] `GET /{code}/stats` reads those counts
 - [ ] Kill the worker under load. Do redirects notice? How far does it fall behind, and how fast does it catch up?
 - [ ] Restart Redis under load. How many clicks are lost?
 - [ ] Crash the worker halfway through a batch. Are clicks counted twice?
-- [ ] One viral link: what does batching save?
+- [x] One viral link: what does batching save? ~81,000 clicks in 30 s became 118 updates to its row
 
 The edge (stands in for Cloudflare):
 

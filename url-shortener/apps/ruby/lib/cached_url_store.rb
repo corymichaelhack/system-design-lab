@@ -52,6 +52,9 @@ class CachedUrlStore
 
   def pool_stats = @store.pool_stats
 
+  # Never cached: counts change every second, so a cached copy would only be staler.
+  def stats(code) = @store.stats(code)
+
   def create(long_url)
     code = @store.create(long_url)
     # If this fails, a cached "not found" for the code can hide the new link for

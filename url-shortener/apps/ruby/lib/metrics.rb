@@ -34,6 +34,11 @@ module Metrics
     docstring: "Redis writes after a miss: stored, refused (Redis answered with an error, e.g. out of memory) or unavailable (Redis down)",
     labels: [:result]
   )
+  CLICKS = REGISTRY.counter(
+    :clicks_total,
+    docstring: "Redirects recorded as click events: queued, refused (the queue Redis answered with an error, usually full) or unavailable (queue Redis down)",
+    labels: [:result]
+  )
   RATE_LIMIT_CHECKS = REGISTRY.counter(
     :rate_limit_checks_total,
     docstring: "Rate limit checks for POST /shorten: allowed, limited, or unavailable (Redis down, not limiting)",
@@ -55,11 +60,13 @@ module Metrics
   # Start the outcomes we expect at 0. A series that first appears at 1 has no
   # earlier sample, so rate() and increase() can't count that first request, and
   # the first 503s after a deploy would be missing from the graphs.
-  { "GET /:code" => %w[302 404 500 503], "POST /shorten" => %w[201 400 429 500 503] }.each do |route, statuses|
+  { "GET /:code" => %w[302 404 500 503], "GET /:code/stats" => %w[200 404 500 503],
+    "POST /shorten" => %w[201 400 429 500 503] }.each do |route, statuses|
     statuses.each { |status| REQUESTS.init_label_set(route: route, status: status) }
   end
   %w[hit negative_hit miss unavailable].each { |result| CACHE_LOOKUPS.init_label_set(result: result) }
   %w[stored refused unavailable].each { |result| CACHE_WRITES.init_label_set(result: result) }
+  %w[queued refused unavailable].each { |result| CLICKS.init_label_set(result: result) }
   %w[allowed limited unavailable].each { |result| RATE_LIMIT_CHECKS.init_label_set(result: result) }
 
   # Records every request under its route PATTERN ("GET /:code"), never its real

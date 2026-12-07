@@ -17,6 +17,12 @@ scrape_configs:
       - target_label: implementation
         replacement: ruby
 
+  # The click worker: events counted, batch times, and how far the counts trail
+  # the clicks (events waiting, age of the oldest).
+  - job_name: click-worker
+    static_configs:
+      - targets: ["click-worker:9394"]
+
   # Postgres internals (connections, transactions, replication lag) via one
   # postgres-exporter per server. `role` tells the primary and the replica apart.
   - job_name: postgres
