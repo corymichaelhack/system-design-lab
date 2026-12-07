@@ -106,8 +106,12 @@ url-shortener/
   scripts/smoke.sh     checks any running app against CONTRACT.md
   scripts/seed.sh      bulk-loads links and writes load/codes.json (git-ignored)
   scripts/ceiling.sh   runs the load test at rising rates, one table row per step
+  scripts/experiment.sh  break-it experiments, one command each (EXPERIMENTS.md)
+  scripts/timeline.py  what users saw and what happened inside, in 5 s rows
   load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
   load/abuse.js        k6 abuse test: normal reads plus one client flooding POST /shorten
+  load/warm.js         reads every code once, so experiments start from a warm cache
+  EXPERIMENTS.md       every experiment: its question, how to rerun it, what we found
 ```
 
 ## Run the shared infrastructure
@@ -176,6 +180,9 @@ another; they aren't absolute capacity.
 
 Current load tests also require every response-status check to pass. Run
 `./scripts/smoke.sh http://localhost:8080` first for the API contract checks.
+
+Every experiment below can be rerun with one command, on today's code or on the code
+from before a fix: see [EXPERIMENTS.md](EXPERIMENTS.md).
 
 Run it yourself: `k6 run -e RATE=1000 load/load.js`, or `./scripts/ceiling.sh` for the stepped table.
 k6 sends every request from one IP, so turn the rate limiter off first
@@ -440,3 +447,38 @@ Checked on the way:
   transaction): 1,000 writes/s showed ~1,930 commits/s on the primary.
 
 The flood's 290,866 junk links were deleted afterwards.
+
+### Break it: kill one app instance
+
+`./scripts/experiment.sh kill-app`: `docker kill` one of the three app instances at
+30 s, `docker start` it at 60 s, with a fully warm cache. Request numbers are from
+nginx's access log, so they include anything the apps never saw.
+
+| Reads/s | CPU per instance before | Failed requests | Retried by nginx | p99 while one was down | Busiest survivor |
+| --- | --- | --- | --- | --- | --- |
+| 2,000 | 20% | 0 | 3 | ~1 ms (unchanged) | 28% |
+| 5,000 | ~65% | 0 | 10 | ~42 ms (13–51 ms before) | ~95% |
+| 6,000 | 87% | 0 | 26 | **1,331 ms** (29–55 ms before); k6 couldn't start 21,752 requests | 96–110% |
+
+**No request failed, even when the survivors were overloaded.** nginx sent the few
+requests that hit the dying instance to another one (`proxy_next_upstream error
+timeout`), Docker's DNS dropped the dead container, and nginx picked that up within
+5 s.
+
+**Redundancy only helps if the survivors have room.** At 6,000 reads/s the three
+instances ran at 87% each. Two of them would need ~130%, so requests queued: p99 went
+from ~40 ms to 1.3 s and stayed there until the third instance came back. At 5,000
+they ran at ~65%, and two needed ~98%: just enough. To survive losing one of N
+instances, each must run below (N−1)/N at peak: 67% for three. This is N+1 capacity
+planning.
+
+**Compose doesn't bring a killed instance back.** Docker restart policies treat
+`docker kill` like an operator's stop and leave the container stopped; they only
+restart a process that crashes on its own. Bringing back instances that die for any
+reason is an orchestrator's job (Kubernetes, Weekend 4). The started instance served
+again within ~5–10 s.
+
+**Rerunning an old experiment reproduces it.** `stop-redis` on the code from before the
+fallback (`RUBY_SRC`, see [EXPERIMENTS.md](EXPERIMENTS.md#old-code-rerun-an-experiment-from-before-a-fix))
+gave 14.5% errors, p99 3.1 s and 38,564 requests k6 couldn't start, against 16.1%,
+2.9 s and 35,920 originally. On today's code: 0 errors, p99 1.6 ms.

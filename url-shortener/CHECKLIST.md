@@ -65,7 +65,11 @@ Break-it experiments: run each under load and write one line on what happened.
     Postgres was ready; replica outages cost 0 requests (README Results)
   - `/healthz` stayed 200 throughout, on purpose: it's a liveness check, and cached reads
     kept working with both databases down
-- [ ] Kill one app instance mid-test. How many requests fail, and for how long?
+- [x] Kill one app instance mid-test. How many requests fail, and for how long?
+  - None, at 2,000, 5,000 or 6,000 reads/s: nginx retried the few that hit the dead instance
+  - At 6,000 the two survivors overloaded (87% each before): p99 1.3 s until it came back.
+    N+1: each of 3 instances must stay under ~67% at peak (README Results)
+  - Compose doesn't restart a killed container; Kubernetes does (Weekend 4)
 - [ ] Shrink the DB connection pool to 2, below Puma's 5 threads (`DB_POOL=2 docker compose up -d ruby`). Where does latency climb?
 - [ ] Send 90% of reads to 1% of codes (hot keys). What happens to hit rate?
 - [x] Flush Redis under load (cold cache). How long until p99 recovers?

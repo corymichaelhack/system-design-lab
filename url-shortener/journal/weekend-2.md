@@ -2,8 +2,9 @@
 
 In progress, started December 6, 2026. Done so far: a load test, a baseline,
 Prometheus + Grafana, 3 app instances behind nginx, container hardening, a
-Redis cache, a Postgres read replica, a per-IP rate limit, and three break-it
-experiments (stop Redis, cold cache, restart Postgres), each followed by its fix.
+Redis cache, a Postgres read replica, a per-IP rate limit, four break-it
+experiments (stop Redis, cold cache, restart Postgres, kill an instance), and a
+one-command runner that reruns any of them, on today's code or an old commit.
 Still to come: the other break-it experiments ([CHECKLIST.md](../CHECKLIST.md)).
 
 ## What runs now
@@ -30,6 +31,10 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | Connection rules | [CONTRACT.md](../CONTRACT.md#database-connections) | The same reconnect, retry and 503 rules for every language |
 | Rate limiter | [apps/ruby/lib/rate_limiter.rb](../apps/ruby/lib/rate_limiter.rb), [token_bucket.lua](../apps/ruby/lib/token_bucket.lua) | Per-IP token bucket for `POST /shorten`, atomic inside Redis; 429 with `Retry-After`; fails open |
 | Abuse test | [load/abuse.js](../load/abuse.js) | Normal reads plus one client flooding `POST /shorten` |
+| Experiment runner | [scripts/experiment.sh](../scripts/experiment.sh) | One command per break-it experiment: settings, warm cache, load, fault on schedule, restore; marks the fault in Grafana |
+| Timeline | [scripts/timeline.py](../scripts/timeline.py) | 5 s rows: what users saw (nginx log, including 502s and retries) and what happened inside (Prometheus) |
+| Full warm-up | [load/warm.js](../load/warm.js) | Reads every code once, so every run starts from the same warm cache |
+| Experiment index | [EXPERIMENTS.md](../EXPERIMENTS.md) | Each experiment's question, rerun command, result, and the old commits to rerun "before the fix" |
 | Cache rules | [CONTRACT.md](../CONTRACT.md#caching) | Key format and TTLs, shared by every language so they share one cache |
 | nginx main config | [nginx/nginx.conf](../nginx/nginx.conf) | `worker_connections 8192` (the default 1024 collapsed throughput) |
 | Instance count | [docker-compose.yml](../docker-compose.yml) | `RUBY_REPLICAS`, default 3 |
@@ -62,6 +67,9 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | Write flood 1,000/s + 2,000 reads/s, no limiter | 60,001 junk links in 60 s; readers' p99 2.9 ms |
 | Write flood 3,000/s + 2,000 reads/s, no limiter | 170,644 junk links; readers' p99 1,394 ms; apps at 100% CPU |
 | The same floods with the limiter (burst 30, 30/min) | 59 links each; readers' p99 2.0 ms and 26 ms; primary at 0.1–1% CPU |
+| One of 3 instances killed at 2,000 / 5,000 reads/s | 0 failed requests (3 and 10 retried by nginx); survivors at 28% and ~95% CPU |
+| The same at 6,000 reads/s (87% CPU each before) | 0 failed, but p99 1.3 s and 21,752 requests k6 couldn't start, until the instance came back |
+| `stop-redis` rerun on the pre-fallback code (483718d) | 14.5% errors, p99 3.1 s (originally 16.1%, 2.9 s): the old failure reproduces |
 | 200 concurrent writes from one IP, across 3 instances | Exactly 30 accepted; a naive GET-then-INCR limiter let 22–50 of 50 through a limit of 10 |
 
 Full tables: the Results section of the [README](../README.md#results).
@@ -169,6 +177,22 @@ Full tables: the Results section of the [README](../README.md#results).
 - **Per IP is coarse.** An office or a mobile carrier puts many users behind one IP, and
   one IPv6 user has billions of addresses (limit per /64 then). With accounts, limit
   per API key instead.
+- **One command per experiment, the same steps every time.** Warm the whole cache,
+  run the same load, break one thing at the same moment, put everything back. Before
+  this, each experiment was a one-off script in a scratch folder that nobody else
+  could rerun.
+- **What users saw comes from nginx's log, not the apps' metrics.** An app can't count
+  a 502 it never received, or a request nginx retried elsewhere. The internals
+  (cache, Postgres, CPU) come from Prometheus, side by side in one timeline.
+- **Faults are marked on the dashboard.** A shaded band across every panel shows
+  exactly when Redis was down, so cause and effect line up on screen.
+- **Old code through a build path, not switches.** `RUBY_SRC` builds the app from an
+  old commit checked out with `git worktree`, against today's infrastructure. Switches
+  compare designs (cache on or off); keeping old bugs alive behind switches would cost
+  more than a checkout.
+- **No restart policy for the apps.** It wouldn't help with what we tested: Docker
+  doesn't restart a container stopped with `docker kill`. Bringing instances back is an
+  orchestrator's job (Weekend 4), and that's the comparison the checklist asks for.
 - **`CACHE_ENABLED` switch.** The same build runs with and without the cache, so the
   before/after comparison changes exactly one thing.
 
@@ -194,6 +218,9 @@ Full tables: the Results section of the [README](../README.md#results).
 | Prometheus counted 0 of 3 failed writes | A counter series that first appears at 1 has no earlier sample for `increase()` | Create the expected label sets at 0 at startup |
 | k6 said "0.00% errors" and FAIL | 3 failures in 181,802 rounds to 0.00% | Print counts next to percentages |
 | Rack's `request.ip` returned a forged IP | It skips private addresses as trusted proxies; every real client here arrives from Docker's `172.18.0.1` | Know exactly which proxy you trust; take the client IP that proxy recorded |
+| The first runner run started with a 35% cache hit rate | A 20 s random warm-up touches only ~45% of 100k codes (random picks repeat) | Warm deterministically: read every key once |
+| Every short check run failed at its first step | `"${build[@]}"` of an empty array is an "unbound variable" in macOS's bash 3.2 with `set -u` | Test scripts with the shell that will run them; use `${a[@]+"${a[@]}"}` |
+| I nearly published CPU numbers I never measured | The CPU column was added after two of the three runs; I filled the gaps from memory | Measure it (Prometheus still had the data) or write "not measured" |
 | A flood of 1,000 writes/s hurt nobody | The system had room; the damage was 60,000 junk links a minute | Abuse costs more than CPU: storage, data quality, money |
 | With the limiter on, a 3,000/s flood still put the apps at 77% CPU | Every 429 is still a request plus a Redis call | Refuse floods as early as possible: at the edge, before the app |
 | ~5 s of 502s on every deploy | `docker compose up --build` replaces all app instances at once | Deploy one instance at a time (rolling), so some always serve |
@@ -238,6 +265,13 @@ Full tables: the Results section of the [README](../README.md#results).
 - *What if the rate limiter's store goes down?* Fail open for an abuse limit (keep the
   product working, alert on it); fail closed where the limit protects money or
   security, such as login attempts.
+- *What happens when a server dies?* Measured: no request failed, because the load
+  balancer retried on another instance and stopped sending to the dead one within
+  5 s. The catch is capacity: at 87% CPU each, two survivors overloaded (p99 1.3 s).
+  Plan N+1: each of N instances under (N−1)/N at peak.
+- *How do you test resilience?* Fault injection on a schedule, under load, with the
+  results visible and the run repeatable: chaos engineering, here at small scale. Real
+  tools: Toxiproxy (slow or broken connections), Chaos Mesh (Kubernetes), AWS FIS.
 - *How do you keep the cache correct?* TTLs capped at expiry, delete on write, and
   every out-of-band database change deletes the key. Negative caching stops floods
   of unknown codes from reaching the database.
@@ -253,7 +287,7 @@ Full tables: the Results section of the [README](../README.md#results).
 
 ## Next
 
-1. The other break-it experiments: kill an app instance, shrink the pool to 2, hot keys.
-   Load tests now need `RATE_LIMIT_ENABLED=false` (k6 is one IP).
+1. The last break-it experiments: shrink the pool to 2, hot keys (including what a hot key
+   expiring does: a stampede?). Both as `scripts/experiment.sh` experiments.
 2. Find why 3 instances give 1.8x: raise nginx's upstream `keepalive`, compare CPU per request.
 3. Run k6 inside the Docker network to get past the macOS connection limit.

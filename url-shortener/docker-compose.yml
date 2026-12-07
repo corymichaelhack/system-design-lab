@@ -66,7 +66,10 @@ services:
   # --- Implementations: one service per language, all matching CONTRACT.md ---
 
   ruby:
-    build: ./apps/ruby
+    # RUBY_SRC builds the app from another folder, e.g. an old commit checked out
+    # with `git worktree`, to rerun an experiment on code from before a fix
+    # (EXPERIMENTS.md). Infrastructure and settings stay as they are now.
+    build: ${RUBY_SRC:-./apps/ruby}
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-shortener}
       DATABASE_REPLICA_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db-replica:5432/${POSTGRES_DB:-shortener}
