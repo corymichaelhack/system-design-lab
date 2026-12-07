@@ -9,6 +9,7 @@
 #   ./scripts/experiment.sh stop-redis                # what happens when Redis dies?
 #   CACHE_ENABLED=false ./scripts/experiment.sh none  # what does Redis buy us? (compare with plain `none`)
 #   RATE=3000 FAULT_AT=20 FAULT_FOR=10 ./scripts/experiment.sh stop-primary
+#   REDIS_TIMEOUT=0.5 ./scripts/experiment.sh slow-redis  # the old timeout (compare with the default)
 #
 # Settings (environment):
 #   RATE       reads/s (default 2000; writes are 1 per 100 reads)
@@ -26,8 +27,9 @@
 #   CLICKS_REDIS_URL  redis://cache:6379 puts the click queue on the cache's Redis
 #              (the one-Redis setup); crash-queue then kills that one
 #   App switches, passed to Compose: CACHE_ENABLED, READ_REPLICA_ENABLED,
-#   RATE_LIMIT_ENABLED, DB_POOL, PUMA_THREADS, RUBY_REPLICAS. RATE_LIMIT_ENABLED
-#   defaults to false (k6 sends everything from one IP) except for write-flood.
+#   RATE_LIMIT_ENABLED, DB_POOL, PUMA_THREADS, RUBY_REPLICAS, REDIS_TIMEOUT,
+#   DB_STATEMENT_TIMEOUT. RATE_LIMIT_ENABLED defaults to false (k6 sends
+#   everything from one IP) except for write-flood.
 #   RUBY_SRC   build the app from another folder, e.g. an old commit:
 #              git worktree add ../old 483718d
 #              RUBY_SRC=../old/url-shortener/apps/ruby ./scripts/experiment.sh stop-redis
@@ -59,11 +61,13 @@ about() {
     kill-worker)     echo "Kill the click worker; start it again after $FAULT_FOR s. Do redirects notice? How far do the counts fall behind, and how fast do they catch up?" ;;
     crash-mid-batch) echo "Crash the click worker after it commits a batch, before it acknowledges it. Is that batch counted twice? (Not since click_progress.)" ;;
     crash-queue)     echo "Kill the Redis that holds the clicks ($(clicks_service)); start it after $FAULT_FOR s. Which clicks are lost?" ;;
+    slow-redis)      echo "Make the cache's Redis slow for $FAULT_FOR s: each call waits up to 80 ms. It never fails; does the breaker notice? (REDIS_TIMEOUT=0.5: the old timeout)" ;;
+    lock-writes)     echo "Lock the urls table against writes for $FAULT_FOR s. Do stuck writes take every thread, and stall reads the cache could answer? (DB_STATEMENT_TIMEOUT=0: no limit)" ;;
     *) return 1 ;;
   esac
 }
 experiments=(none stop-redis flush-redis restart-primary stop-primary stop-replica kill-app write-flood
-             expire-hot kill-worker crash-mid-batch crash-queue)
+             expire-hot kill-worker crash-mid-batch crash-queue slow-redis lock-writes)
 
 if [[ "$name" == list || -z "$name" ]] || ! about "$name" >/dev/null; then
   [[ "$name" == list || -z "$name" ]] || echo "Unknown experiment: $name" >&2
@@ -79,7 +83,8 @@ export RATE_LIMIT_ENABLED="${RATE_LIMIT_ENABLED:-$([[ $name == write-flood ]] &&
 hot=() # k6 options for hot keys, only when asked for
 [[ -n "${HOT_SHARE:-}" ]] && hot+=(-e "HOT_SHARE=$HOT_SHARE")
 [[ -n "${HOT_KEYS:-}" ]] && hot+=(-e "HOT_KEYS=$HOT_KEYS")
-export CACHE_ENABLED READ_REPLICA_ENABLED DB_POOL PUMA_THREADS RUBY_REPLICAS RUBY_SRC CACHE_MAXMEMORY 2>/dev/null
+export CACHE_ENABLED READ_REPLICA_ENABLED DB_POOL PUMA_THREADS RUBY_REPLICAS RUBY_SRC CACHE_MAXMEMORY \
+       REDIS_TIMEOUT DB_STATEMENT_TIMEOUT 2>/dev/null
 build=() # rebuild the app image only when it comes from another folder
 if [[ -n "${RUBY_SRC:-}" ]]; then
   [[ -f "$RUBY_SRC/Dockerfile" ]] || { echo "RUBY_SRC=$RUBY_SRC has no Dockerfile" >&2; exit 1; }
@@ -105,9 +110,13 @@ region() { # region <start_ms> <label>: shade the fault's whole span on the dash
 
 victim="" # kill-app: the instance that gets killed
 expirer="" # expire-hot: the loop that deletes the hot key
+slower="" # slow-redis: the scripts that keep Redis busy
+locker="" # lock-writes: the transaction that holds the lock
 fault() {
   case "$name" in
     expire-hot)      expire_hot & expirer=$! ;;
+    slow-redis)      slow_redis & slower=$! ;;
+    lock-writes)     lock_writes & locker=$! ;;
     stop-redis)      docker compose stop cache ;;
     flush-redis)     docker compose exec -T cache redis-cli FLUSHALL ;;
     restart-primary) docker compose restart --no-deps db ;;
@@ -172,9 +181,28 @@ expire_hot() {
       n=\$((n + \$(redis-cli DEL $key))); i=\$((i + 1)); sleep 0.1
     done; echo \$n" > "$dir/expiries.txt"
 }
+# Keep Redis busy for FAULT_FOR s with ~80 ms scripts, back to back (50 million
+# turns of an empty Lua loop take ~80 ms here). Redis runs one command at a time,
+# so each call from the apps waits for the script ahead of it: Redis is slow, not
+# down. Not a loop on TIME: inside a script, time stands still (Redis 7+), so that
+# loop never ends and Redis answers BUSY to everyone. The count is fixed, so the
+# scripts stop by themselves; restore stops them early (killing `docker compose
+# exec` doesn't stop what it started in the container).
+slow_redis() {
+  docker compose exec -T cache sh -c "echo \$\$ > /tmp/slow-redis.pid
+    exec redis-cli -r $((FAULT_FOR * 1000 / 80)) EVAL 'for i = 1, tonumber(ARGV[1]) do end' 0 50000000" >/dev/null
+}
+# Hold a lock that blocks every INSERT into urls for FAULT_FOR s, as a long
+# migration or a forgotten transaction would. SHARE mode: reads carry on.
+lock_writes() {
+  docker compose exec -T -e PGAPPNAME=lock-writes db psql -U app -d shortener -qc \
+    "BEGIN; LOCK TABLE urls IN SHARE MODE; SELECT pg_sleep($FAULT_FOR); COMMIT;" >/dev/null
+}
 recover() { # returns 1 if this experiment has nothing to undo
   case "$name" in
     expire-hot)   wait "$expirer" ;;
+    slow-redis)   wait "$slower" ;;
+    lock-writes)  wait "$locker" ;;
     stop-redis)   docker compose start cache ;;
     stop-primary) docker compose start db ;;
     stop-replica) docker compose start db-replica ;;
@@ -189,9 +217,19 @@ k6pid=""
 restore() {
   [[ -n "$k6pid" ]] && kill "$k6pid" 2>/dev/null
   [[ -n "$expirer" ]] && kill "$expirer" 2>/dev/null
+  # Still running only after Ctrl-C: `docker compose exec` lasts as long as what it started.
+  if [[ -n "$slower" ]] && kill -0 "$slower" 2>/dev/null; then # stop the scripts, in the container
+    docker compose exec -T cache sh -c 'kill $(cat /tmp/slow-redis.pid) 2>/dev/null; rm -f /tmp/slow-redis.pid'
+    kill "$slower" 2>/dev/null
+  fi
+  if [[ -n "$locker" ]] && kill -0 "$locker" 2>/dev/null; then # release the lock
+    docker compose exec -T db psql -U app -d shortener -qAtc \
+      "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'lock-writes'" >/dev/null
+    kill "$locker" 2>/dev/null
+  fi
   echo "Putting things back: normal settings, every service running..."
   (unset CACHE_ENABLED READ_REPLICA_ENABLED RATE_LIMIT_ENABLED DB_POOL PUMA_THREADS RUBY_REPLICAS RUBY_SRC CACHE_MAXMEMORY \
-          CLICKS_ENABLED CLICKS_REDIS_URL QUEUE_MAXMEMORY CLICK_BATCH CLICK_LINGER EDGE_CACHE_SECONDS
+          CLICKS_ENABLED CLICKS_REDIS_URL QUEUE_MAXMEMORY CLICK_BATCH CLICK_LINGER EDGE_CACHE_SECONDS REDIS_TIMEOUT DB_STATEMENT_TIMEOUT
    docker compose up -d --wait ${build[@]+"${build[@]}"} >/dev/null 2>&1) || echo "  docker compose up -d --wait failed; check docker compose ps" >&2
   sleep 6 # nginx asks Docker's DNS for the app instances every 5 s
 }
@@ -203,12 +241,13 @@ echo "Experiment: $name. $(about "$name")"
   echo "load sent to $BASE$([[ $name == write-flood ]] && echo ", flood of $ABUSE_RATE writes/s")"
   echo "CACHE_ENABLED=${CACHE_ENABLED:-default} READ_REPLICA_ENABLED=${READ_REPLICA_ENABLED:-default}" \
        "RATE_LIMIT_ENABLED=$RATE_LIMIT_ENABLED DB_POOL=${DB_POOL:-default} RUBY_REPLICAS=${RUBY_REPLICAS:-default}"
+  echo "REDIS_TIMEOUT=${REDIS_TIMEOUT:-default (0.05)} DB_STATEMENT_TIMEOUT=${DB_STATEMENT_TIMEOUT:-default (0.2)}"
   if [[ -n "${HOT_KEYS:-}" ]]; then echo "reads: ${HOT_SHARE:-0}% to the $HOT_KEYS hottest codes"
   elif [[ -n "${HOT_SHARE:-}" ]]; then echo "reads: $HOT_SHARE% to the hottest 1% of codes"
   else echo "reads: every code equally likely"; fi
   echo "cache memory: ${CACHE_MAXMEMORY:-256mb (default)}"
   echo "app code: ${RUBY_SRC:-apps/ruby (this checkout)}"
-} | tee "$dir/settings.txt" | tail -6 | sed 's/^/  /'
+} | tee "$dir/settings.txt" | tail -7 | sed 's/^/  /'
 
 # Apply the settings. Compose recreates the apps only if a setting changed, and
 # starts anything a previous run left stopped.
@@ -304,6 +343,28 @@ print(f"  refused at the edge: {refused - limited:,}")
 PY_
 fi
 
+# Writes the apps saved against writes whose client got a 201. A write can be saved
+# after its client gave up (a timeout at nginx or k6): the client saw an error, and
+# a retry would save it twice.
+k6json="load/results/rate-$RATE.k6.json"
+if [[ $name != write-flood && "$k6json" -nt "$dir/settings.txt" ]]; then
+  python3 - "$stored_before" "$stored_after" "$k6json" > "$dir/writes.txt" <<'PY_'
+import json, sys
+stored = int(float(sys.argv[2])) - int(float(sys.argv[1]))
+checks = json.load(open(sys.argv[3]))["root_group"]["checks"]
+told = next((c["passes"] for c in checks if c["name"] == "write is 201"), 0)
+print(f"Writes: the apps saved {stored:,}; their clients got a 201 for {told:,}")
+if stored > told:
+    print(f"  => {stored - told:,} saved after the client got an error or gave up: a retry would save them twice")
+print("  (The apps' counters reset if an app restarts during the run; then this is off.)")
+PY_
+fi
+# What the apps said about their dependencies: each distinct cache:/db: line, counted.
+case $name in slow-redis | lock-writes)
+  docker compose logs --no-log-prefix --since "$start" --until "$((end + 1))" ruby 2>&1 |
+    grep -oE '(cache|db|rate limit): .*' | sort | uniq -c | sort -rn > "$dir/app-log.txt" ;;
+esac
+
 case $name in kill-worker | crash-mid-batch | crash-queue) export TIMELINE_CLICKS=1 ;; esac
 docker compose logs -t --no-log-prefix --since "$start" --until "$((end + 1))" lb 2>/dev/null |
   python3 scripts/timeline.py "$start" "$end" "$STEP" "$dir/events.txt" > "$dir/timeline.txt"
@@ -338,6 +399,11 @@ cat "$dir/timeline.txt"
 echo
 cat "$dir/cpu.txt"
 [[ -s "$dir/flood.txt" ]] && cat "$dir/flood.txt"
+[[ -s "$dir/writes.txt" ]] && cat "$dir/writes.txt"
+if [[ -s "$dir/app-log.txt" ]]; then
+  echo "The apps' log during the run (count, line; all of it in app-log.txt):"
+  head -8 "$dir/app-log.txt"
+fi
 echo
 cat "$dir/clicks.txt"
 if [[ -n "${TIMELINE_CLICKS:-}" ]]; then

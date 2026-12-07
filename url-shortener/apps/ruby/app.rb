@@ -15,8 +15,14 @@ class Shortener < Sinatra::Base
 
   configure do
     pool_size = Integer(ENV.fetch("DB_POOL", "5"))
+    # Seconds a query may run before Postgres cancels it and the app answers 503;
+    # 0 for no limit. Queries here take about 1 ms, so 0.2 s means something is
+    # wrong, such as a lock. Without it, a blocked write holds its Puma thread for
+    # as long as the lock lasts.
+    statement_timeout = Float(ENV.fetch("DB_STATEMENT_TIMEOUT", "0.2"))
+    statement_timeout = nil unless statement_timeout.positive?
     new_pool = lambda do |url, name|
-      PgPool.new(url, size: pool_size,
+      PgPool.new(url, size: pool_size, statement_timeout: statement_timeout,
                       on_wait: ->(seconds) { Metrics::POOL_WAIT.observe(seconds, labels: { pool: name }) })
     end
     primary = new_pool.call(ENV.fetch("DATABASE_URL"), "primary")
@@ -27,12 +33,17 @@ class Shortener < Sinatra::Base
 
     cache_enabled = ENV.fetch("CACHE_ENABLED", "true") == "true"
     rate_limit_enabled = ENV.fetch("RATE_LIMIT_ENABLED", "true") == "true"
+    # Seconds a Redis call may take before it fails. Redis answers in well under
+    # 1 ms, so 50 ms means it's in trouble. Only a failure trips the circuit breaker
+    # (CachedUrlStore, RateLimiter): with a long timeout, a slow Redis never fails,
+    # and every request waits on it.
+    redis_timeout = Float(ENV.fetch("REDIS_TIMEOUT", "0.05"))
     # One Redis pool for the cache and the rate limiter. A request uses one at a
     # time, so one connection per Puma thread is enough.
     if cache_enabled || rate_limit_enabled
       redis = RedisClient.config(
         url: ENV.fetch("REDIS_URL"),
-        connect_timeout: 0.5, read_timeout: 0.5, write_timeout: 0.5
+        connect_timeout: redis_timeout, read_timeout: redis_timeout, write_timeout: redis_timeout
       ).new_pool(size: Integer(ENV.fetch("PUMA_THREADS", "5")), timeout: 1)
     end
 
@@ -66,7 +77,7 @@ class Shortener < Sinatra::Base
     if ENV.fetch("CLICKS_ENABLED", "true") == "true"
       queue = RedisClient.config(
         url: ENV.fetch("CLICKS_REDIS_URL"),
-        connect_timeout: 0.5, read_timeout: 0.5, write_timeout: 0.5
+        connect_timeout: redis_timeout, read_timeout: redis_timeout, write_timeout: redis_timeout
       ).new_pool(size: Integer(ENV.fetch("PUMA_THREADS", "5")), timeout: 1)
       set :clicks, ClickRecorder.new(
         redis: queue,

@@ -1,5 +1,5 @@
 # Stops calling a dependency that keeps failing, so every request doesn't pay for
-# a failed connect (up to the 0.5 s timeout if the host hangs) before falling back.
+# a failed call (up to REDIS_TIMEOUT if the host hangs or is slow) before falling back.
 #
 #   closed     calls go through; count consecutive failures
 #   open       after `threshold` failures in a row: skip calls for `cooldown` seconds

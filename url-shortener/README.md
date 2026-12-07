@@ -951,3 +951,81 @@ the origin; only the connection differs:
 - The client runs in a container because from the Mac, Docker Desktop's port proxy adds
   its own connection setup, and the only Python here with modern TLS is x86_64, run
   translated by Rosetta.
+
+### Break it: slow dependencies
+
+A dead dependency fails fast: a stopped Redis refuses connections at once, the breaker
+opens after 3 failures, and users saw 0 errors ([above](#break-it-stop-redis-mid-test)).
+A slow one doesn't fail at all. It holds the thread that called it. Two experiments,
+each run with the old setting and then the new one:
+
+- `slow-redis`: the cache's Redis runs an 80 ms Lua script over and over for 30 s, so
+  each call from the apps waits up to 80 ms for the script ahead of it.
+  `REDIS_TIMEOUT=0.5 ./scripts/experiment.sh slow-redis` (the old timeout), then
+  `./scripts/experiment.sh slow-redis` (50 ms, the new default).
+- `lock-writes`: a transaction holds `LOCK TABLE urls IN SHARE MODE` for 30 s, as a
+  migration or a forgotten transaction would. Inserts wait; reads don't.
+  `DB_STATEMENT_TIMEOUT=0 ./scripts/experiment.sh lock-writes` (no limit, as before),
+  then `./scripts/experiment.sh lock-writes` (200 ms, the new default).
+
+2,000 reads/s and 20 writes/s for 90 s; the fault from 30 s to about 60 s:
+
+| | Slow Redis, 0.5 s timeout | Slow Redis, 50 ms timeout | Write lock, no statement timeout | Write lock, 200 ms statement timeout |
+| --- | --- | --- | --- | --- |
+| Errors | 27% (43,265) | **0** | 25% (41,328) | 0.33%: the 597 writes during the lock got 503 |
+| Requests k6 couldn't start | 21,648 | 0 | 17,651 | 0 |
+| Read p99 over the run | 10,000 ms | **2.7 ms** | 10,000 ms | **1.9 ms** |
+| Successful reads/s during the fault | 426, 181, 92, then 0 for 15 s | 2,000 | 0 for 25 s | 2,000 |
+| Writes saved after their client got an error | 26 | 0 | 15 | 0 |
+| What the apps logged | Nothing | Breaker opened, then closed: once per instance | Nothing | 597 × "canceling statement due to statement timeout" |
+
+- **Slow is worse than dead.** With the same circuit breaker that made a stopped Redis
+  cost nothing, a slow Redis took down every read. No call failed, so the breaker never
+  opened. A breaker counts failures, and a slow call becomes a failure only when a
+  timeout says so.
+- **Little's law says how fast it goes wrong.** Threads busy = requests/s × seconds
+  each one holds a thread. Normally 2,000 reads/s × ~1 ms is about 2 of the 15 threads
+  (3 instances × 5). With each Redis call waiting ~40 ms on average, 2,000 × 0.04 = 80
+  threads; with 15, the apps could serve ~375 reads/s, and the rest queued. In the lock
+  run each stuck insert held its thread for the whole 30 s: at 20 writes/s all 15 were
+  taken in under a second, and the reads behind them waited too, although every one
+  was in the cache.
+- **Then the load balancer made it an outage.** Requests queued until nginx gave up on
+  them (`proxy_read_timeout 10s`) and retried 2,000 of the reads on another instance,
+  just as stuck. After one failure nginx takes an instance out for 10 s (`max_fails=1`,
+  `fail_timeout=10s`, its defaults). All three were slow for the same reason, so all three
+  went out, and nginx answered 43,219 requests with an instant 502, "no live upstreams".
+  Removing a sick instance helps when one is sick. When a shared dependency makes them
+  all sick, it removes the whole service. (Envoy caps the share it removes,
+  `max_ejection_percent`, for this reason.)
+- **The monitoring went blind at the same moment.** With every thread busy, Prometheus
+  couldn't scrape the apps ("apps up" in the timeline went from 3 to 1, then blank), so their panels went
+  empty when they mattered most. nginx's log still saw every request.
+- **The fix: set each timeout from the dependency's normal latency.** Redis answers in
+  well under 1 ms, so 0.5 s was 500 times normal: nothing ever failed. At 50 ms, calls
+  that waited longer failed, each instance's breaker opened within about 5 s, and the
+  replica served the reads (~1,900 tx/s, hit rate 0%). The trial calls every 5 s failed
+  and quietly re-opened it; the first one after Redis recovered closed it, and reads
+  were back on the cache 5–10 s after the slowdown ended. Read p99 during the fault was
+  18–29 ms (the replica, and one core busy running Redis's scripts); the worst read took
+  105 ms.
+- **A statement timeout turns a stuck write into a fast 503.** Postgres cancelled each
+  insert after 200 ms. It's set on the session (`statement_timeout`), so the server
+  cancels the statement and the connection stays usable; a timer in the app would leave
+  the statement running. 20 writes/s × 0.2 s is 4 threads busy on average, not all 15,
+  and reads didn't notice. The writes still failed, as they must while the table is
+  locked, but in 200 ms, with `Retry-After: 1`.
+- **Without the timeouts, writes were saved after their client was told they failed:**
+  26 with slow Redis, 15 with the lock. 15 is the number of threads: each held one
+  stuck insert, which went through when the lock was released, long after nginx had
+  answered with an error. A client that retried would get a second link. An idempotency
+  key (the client names each request, and the server stores the name with the link)
+  would make that retry safe; not built here.
+- **How to pick a timeout:** well above the dependency's slowest normal calls, so
+  healthy calls never fail, and well below what you can afford to hold a thread for:
+  threads busy = requests/s × timeout. Here: Redis 50 ms, Postgres 200 ms, against ~1 ms
+  normal for both.
+- **Not built: a bulkhead.** With the timeout, writes still held about 4 threads during
+  the lock. More writes, or a longer timeout, could still crowd out reads. A cap on
+  concurrent writes per instance (a semaphore, or separate thread pools) protects reads
+  whatever the timeout.

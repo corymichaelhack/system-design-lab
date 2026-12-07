@@ -158,17 +158,35 @@ The edge (stands in for Cloudflare):
   Keep-alive: 7 µs of edge CPU per request. A full handshake: ~316 µs with ECDSA, ~736 µs with RSA;
   resuming saves 12% and 56%. Over a network the round trips cost more: 3 against 1
 
-The network and a small server (stand in for the load test of a deployed copy):
+Slow dependencies (in place of Toxiproxy, which needs an image that isn't local). A dead
+dependency fails fast and trips its breaker; a slow one holds threads. Little's law: threads
+busy = requests/s × seconds each one waits.
 
-- [ ] Toxiproxy between the apps and Postgres and Redis: latency, jitter, a slow Redis instead of
-  a dead one. Do the timeouts and circuit breakers hold?
-- [ ] Latency between k6 and nginx: how much of p99 is the network?
-- [ ] The whole stack capped at 2 CPUs and 2 GB: what fails first?
+- [x] Slow Redis: each call waits up to 80 ms (`slow-redis`). With the old 0.5 s timeout no call
+  fails, so the breaker never opens. What does a 50 ms timeout (`REDIS_TIMEOUT`) change?
+  - 0.5 s: reads fell to 0, then nginx marked all 3 instances down (one timeout each) and
+    answered 43,219 requests with an instant 502. 27% errors; a stopped Redis cost 0
+  - 50 ms: each breaker opened within ~5 s, the replica took the reads: 0 errors, p99 2.7 ms
+- [x] Writes blocked by a lock on `urls` (`lock-writes`). With no statement timeout, do stuck
+  writes take every Puma thread and stall reads the cache could answer? What does a 200 ms
+  `statement_timeout` (`DB_STATEMENT_TIMEOUT`) change?
+  - No limit: yes. All 15 threads held an insert within a second; reads fell to 0 for 25 s;
+    15 writes were saved after their clients got errors
+  - 200 ms: the 597 writes during the lock got 503; reads untouched, p99 1.9 ms
+  - Not built: a bulkhead (a cap on concurrent writes per instance), so reads keep their
+    threads whatever the timeouts are
+
+Optional (more about the laptop than about design):
+
+- [ ] Latency between k6 and nginx: how much of p99 is the network? The TLS round trips
+  above already make the point
+- [ ] The whole stack capped at 2 CPUs and 2 GB: what fails first? Weekend 2 already found
+  the limit (the apps' CPU) and the cost of sharing cores
 
 ## Weekend 4: Scale the data (all local)
 
 Replaces the original optional Weekend 4. These are the URL-shortener interview staples the
-first three weekends didn't touch.
+first three weekends didn't touch, most important first.
 
 - [ ] Code generation. Today: base62 of one Postgres sequence, so one primary hands out every
   code and codes are guessable in order. Build and compare random codes with a collision retry,
@@ -177,13 +195,17 @@ first three weekends didn't touch.
   move with modulo hashing, and how many with consistent hashing?
 - [ ] Failover: promote the replica when the primary dies. How long are writes down, and how
   many confirmed writes are lost with async replication?
-- [ ] Hot shard: a 3-node Redis cluster under 90% of reads to 1% of codes
 - [ ] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test
   tables, what broke and why, what changes at 100x
+
+Smaller versions are enough:
+
+- [ ] Hot shard: one code's key lives on one Redis node, so sharding doesn't spread its reads.
+  A short demo with the local Redis image (3 nodes, 90% of reads to 1% of codes), or on paper
 - [ ] The serverless version (Lambda + API Gateway + DynamoDB) compared on paper: cold starts,
   scaling by concurrency, hot partitions. Local emulators don't reproduce any of these
 
-Terraform, to learn the tool (it adds little system design):
+Optional: Terraform, to learn the tool (it adds little system design):
 
 - [ ] Install Terraform, or OpenTofu (its open-source fork, same language)
 - [ ] Create the Postgres shards with the Docker provider, shard count as a variable: plan,
@@ -191,7 +213,18 @@ Terraform, to learn the tool (it adds little system design):
 - [ ] Change a shard's container by hand and watch `terraform plan` find the drift
 - [x] Keep state out of the repo (`*.tfstate*` and `.terraform/` are in `.gitignore`)
 
-## Optional: Kubernetes with kind (local; more operations than design)
+## Beyond the URL shortener
+
+Interviews ask other problems. The same building blocks answer most of them; practice using
+them without a lab.
+
+- [ ] Sketch 3 or 4 other problems on paper, each with requirements, the math, an API, a
+  data model, a diagram and the bottleneck at 10x: a news feed (fan-out on write or on read),
+  chat (connections, delivery, ordering), typeahead (a trie or prefix index, caching) or a web
+  crawler (a frontier, politeness, dedup)
+- [ ] Practise the URL shortener walkthrough out loud in 35-40 minutes, then one of the sketches
+
+## Optional: Kubernetes with kind (local; more operations than design, not needed for interviews)
 
 - [ ] Create a local cluster with `kind create cluster`
 - [ ] Turn each Compose service into a Deployment and a Service; move passwords into a Secret

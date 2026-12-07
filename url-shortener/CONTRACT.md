@@ -134,7 +134,13 @@ restarts. So:
    a retry would store the link twice. Answer 503 and let the client decide.
 4. **Connect timeout: 2 s.** Without one, a database host that doesn't answer holds
    the request for the operating system's TCP timeout, a minute or more.
-5. If the database still can't be reached, answer **503** with `Retry-After: 1`
+5. **Statement timeout: `DB_STATEMENT_TIMEOUT` (default 0.2 s).** Set it on the session
+   (`statement_timeout`), so Postgres cancels the statement itself and the connection
+   stays usable. Without one, a statement stuck behind a lock holds its connection and
+   its request thread for as long as the lock lasts. A cancelled statement is treated
+   like an unreachable database (rule 6), and never repeated: the next try would most
+   likely wait just as long.
+6. If the database still can't be reached, answer **503** with `Retry-After: 1`
    (not 500: the failure is temporary and not a bug in the app).
 
 ## Caching
@@ -161,6 +167,10 @@ share one cache:
   answer normally; never return a 500 because of the cache. After 3 failures in a row,
   skip Redis for 5 seconds (circuit breaker), then try again. Log when that starts and
   stops, not on every request.
+- **A slow call is a failed call.** Every Redis call (connect, read, write) gives up after
+  `REDIS_TIMEOUT` (default 0.05 s; Redis normally answers in under 1 ms). The breaker
+  counts only failures, so with a long timeout a slow Redis never trips it, and every
+  request waits.
 
 ## Rate limiting
 
@@ -273,6 +283,8 @@ still reaches the origin directly.
 | `DATABASE_REPLICA_URL` | `postgres://app:app@db-replica:5432/shortener` | Read replica connection |
 | `READ_REPLICA_ENABLED` | `true` | `false` sends lookups to the primary, for before/after load tests |
 | `REDIS_URL` | `redis://cache:6379` | Redis connection |
+| `REDIS_TIMEOUT` | `0.05` | Seconds a Redis call (connect, read or write) may take before it fails; both Redis connections |
+| `DB_STATEMENT_TIMEOUT` | `0.2` | Seconds a Postgres statement may run before Postgres cancels it and the app answers 503; `0` for no limit |
 | `BASE_URL` | `http://localhost:8080` | Prefix for `short_url` |
 | `PORT` | `8000` | Port the app listens on inside its container |
 | `CACHE_ENABLED` | `true` | `false` reads Postgres directly, for before/after load tests |

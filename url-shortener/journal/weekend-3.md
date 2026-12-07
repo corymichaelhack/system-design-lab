@@ -1,6 +1,6 @@
 # Weekend 3: Click tracking, the edge and the network (all local)
 
-In progress, started December 7, 2026. Replanned to run entirely on the laptop: the goal
+Done December 7, 2026 (started the same day). Replanned to run entirely on the laptop: the goal
 is interview prep, and each item that needed real infrastructure (a VPS, Cloudflare, a
 load test over the internet) became a local stand-in that teaches the same lesson.
 
@@ -20,6 +20,13 @@ limit there kept a 6,000 writes/s flood off the apps, which their own limiter co
 it stopped the links, but refusing took every app to 100% CPU. TLS there costs almost
 nothing per request on an open connection. A new HTTPS connection cost the edge 5 times
 the CPU of a new plain one with an ECDSA certificate, 10 times with RSA.
+
+Last, slow dependencies, in place of Toxiproxy. A slow Redis, with the same breaker that
+made a dead one cost nothing, took down every read: no call failed, so the breaker never
+opened, and then nginx marked all three instances down. Writes stuck behind a lock did
+the same by taking every thread. Timeouts set from normal latency (Redis 50 ms, Postgres
+200 ms) turned both into 0 read errors. The remaining items (network latency, a 2 CPU /
+2 GB cap) are optional now: they're more about the laptop than about design.
 
 ## What runs now
 
@@ -52,6 +59,8 @@ queue-exporter watches the stream from outside the worker
 | Client IP rule | [nginx/conf.d/default.conf](../nginx/conf.d/default.conf) | `set_real_ip_from 172.30.250.10`: believe `X-Forwarded-For` from the edge only |
 | Edge scripts | [scripts/](../scripts/) | `edge-cache.sh` (savings and lost clicks), `edge-purge.sh` (a takedown), `client-ip.sh` (who the apps think sent each write), `edge-tls.sh` (what a handshake costs) |
 | Edge TLS | [docker-compose.yml](../docker-compose.yml) | HTTPS on :8443 with a self-signed certificate that the one-shot `edge-cert` makes into a volume; `EDGE_TLS_KEY=ecdsa\|rsa` |
+| Timeouts | [apps/ruby/app.rb](../apps/ruby/app.rb), [pg_pool.rb](../apps/ruby/lib/pg_pool.rb) | `REDIS_TIMEOUT` (0.05 s, was a fixed 0.5) for every Redis call; `DB_STATEMENT_TIMEOUT` (0.2 s, was none) as the session's `statement_timeout`; a cancelled statement answers 503 |
+| Slow-dependency experiments | [scripts/experiment.sh](../scripts/experiment.sh) | `slow-redis` (80 ms Lua scripts back to back), `lock-writes` (`LOCK TABLE urls IN SHARE MODE`); every run now counts writes saved after their client got an error |
 
 ## Numbers
 
@@ -107,6 +116,16 @@ TLS at the edge, one request at a time, 1,000 per case
 | HTTPS, new connection, resumed | 1.06 ms | 350–363 µs |
 | HTTPS, new connection, ECDSA | 1.17 ms | 399 µs |
 | HTTPS, new connection, RSA | 1.57 ms | 819 µs |
+
+Slow dependencies, 2,000 reads/s and 20 writes/s, the fault for 30 s
+([README](../README.md#break-it-slow-dependencies)):
+
+| | Errors | Read p99 | Reads/s during the fault | Writes saved after the client got an error |
+| --- | --- | --- | --- | --- |
+| Slow Redis, 0.5 s timeout | 27%; 43,219 instant 502s from nginx | 10,000 ms | 426, then 0 | 26 |
+| Slow Redis, 50 ms timeout | 0 | 2.7 ms | 2,000, from the replica | 0 |
+| Write lock, no statement timeout | 25% | 10,000 ms | 0 for 25 s | 15, one per thread |
+| Write lock, 200 ms statement timeout | 0.33%: the 597 writes, 503 | 1.9 ms | 2,000 | 0 |
 
 ## Decisions and their trade-offs
 
@@ -165,6 +184,19 @@ TLS at the edge, one request at a time, 1,000 per case
   the edge's CPU for a new HTTPS connection (819 against 399 µs).
 - **TLS ends at the edge; edge to origin stays plain HTTP** over kept-alive connections.
   On a real network, a CDN would encrypt that hop too, still over reused connections.
+- **Redis timeout 50 ms, not 0.5 s.** Redis answers in under 1 ms; at 50 times normal,
+  healthy calls still never fail, and a slow Redis now trips the breaker. The cost: a
+  pause longer than 50 ms (a long command such as `KEYS *`, say) sends reads to Postgres
+  for 5 s, which Postgres can carry.
+- **Statement timeout 200 ms, set on the session, not a timer in Ruby.** Postgres cancels
+  the statement itself and the connection stays usable. A cancelled statement answers
+  503 and is never retried: the next try would most likely wait just as long. The click
+  worker has no limit: its batch upserts may be slower, and nothing waits on them.
+- **Toxiproxy dropped.** It needs an image that isn't local. An 80 ms Lua script makes
+  Redis slow, and a table lock makes writes slow, with only what's here. What they can't
+  do: add latency to the network itself, or jitter.
+- **Network latency and a 2 CPU / 2 GB cap made optional.** The TLS round trips already
+  make the network's point, and Weekend 2 already found the CPU limit.
 
 ## What broke, and what it taught
 
@@ -186,6 +218,10 @@ TLS at the edge, one request at a time, 1,000 per case
 | Load tests through the edge failed past ~1,000 reads/s | k6's writes (1 per 100 reads, all from one address) passed the edge's new 10/s limit; the load-test switch only turned off the apps' | A new limit needs the same off switch as the old ones |
 | The TLS timer's 1,001st keep-alive request found the connection closed | nginx ends a keep-alive connection after 1,000 requests (`keepalive_requests`) | Keep-alive isn't forever; clients must reconnect |
 | The first TLS timings came from a translated client | The only Python with modern TLS here is x86_64, run under Rosetta | Check what the client runs on; the timer moved into a container on the edge's network |
+| A slow Redis took down every read, with a breaker that made a dead Redis cost nothing | No call failed (0.5 s timeout, 80 ms waits), so the breaker never opened; at ~40 ms per call the reads needed 80 threads and had 15 | A breaker sees only failures. Set every timeout from the dependency's normal latency, so slow becomes a failure |
+| nginx answered 43,219 requests with an instant 502, "no live upstreams" | One 10 s timeout takes an instance out for 10 s (`max_fails=1`, `fail_timeout=10s`); a shared dependency made all three time out | Removing sick instances only helps if some are healthy. Cap the share removed (Envoy's `max_ejection_percent`) |
+| Reads that the cache could answer fell to 0 during a write lock | Each insert held its thread for the whole lock; 20 writes/s took all 15 threads in under a second | One slow path starves the rest through the shared thread pool. Time it out, or give it its own threads (a bulkhead) |
+| A test script meant to slow Redis for 80 ms ran forever, and the cache's Redis answered `BUSY` to every client (no load was running) | It looped until `TIME` moved on, but inside a script time stands still (Redis 7+). Killing the `docker compose exec` client didn't stop the loop in the container, which kept starting new scripts | Bound a fault by a count, not a clock. Stop what runs in a container from inside it (a PID file), or by name (`pg_terminate_backend` by `application_name`). `SCRIPT KILL` stops a script that hasn't written |
 
 ## Interview questions this weekend answers
 
@@ -236,3 +272,16 @@ TLS at the edge, one request at a time, 1,000 per case
 - *What's the cost of batching?* Freshness. The stats trail the clicks by up to the
   wait (0.5 s here), plus a growing backlog if the worker falls behind, which the
   oldest event's age on the queue panel shows (from queue-exporter).
+- *Which is worse, a dead dependency or a slow one?* Slow. A dead one fails fast and
+  trips the breaker (here: 0 errors with Redis stopped). A slow one fails nothing and
+  holds threads: Little's law, threads busy = requests/s × seconds each waits. 2,000
+  reads/s × 40 ms is 80 threads; with 15, reads fell to 0, and the load balancer marked
+  every instance down. A 50 ms timeout made the same slowdown cost 0 errors.
+- *How do you choose a timeout?* Above the dependency's slowest normal calls, so
+  healthy calls never fail, and below what you can afford to hold a thread for
+  (requests/s × timeout = threads busy). Here 50 ms for Redis and 200 ms for Postgres,
+  against ~1 ms normal. Put the database's timeout on the server (`statement_timeout`),
+  so the statement stops too.
+- *A client got a timeout. Was the write saved?* Maybe: here 15 inserts stuck on a lock
+  went through after their clients had been told they failed. So don't let writes wait
+  longer than the client will, and make retries safe with an idempotency key.

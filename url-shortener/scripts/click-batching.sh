@@ -24,7 +24,7 @@ k6pid=""
 restore() {
   [[ -n "$k6pid" ]] && kill "$k6pid" 2>/dev/null
   echo "Putting things back: normal settings..."
-  (unset CACHE_ENABLED READ_REPLICA_ENABLED RATE_LIMIT_ENABLED RUBY_REPLICAS CLICKS_ENABLED CLICKS_REDIS_URL QUEUE_MAXMEMORY CLICK_BATCH CLICK_LINGER EDGE_CACHE_SECONDS
+  (unset CACHE_ENABLED READ_REPLICA_ENABLED RATE_LIMIT_ENABLED RUBY_REPLICAS CLICKS_ENABLED CLICKS_REDIS_URL QUEUE_MAXMEMORY CLICK_BATCH CLICK_LINGER EDGE_CACHE_SECONDS REDIS_TIMEOUT DB_STATEMENT_TIMEOUT
    docker compose up -d --wait >/dev/null 2>&1) || echo "  docker compose up -d --wait failed; check docker compose ps" >&2
 }
 trap restore EXIT

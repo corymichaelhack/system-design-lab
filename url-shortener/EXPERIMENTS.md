@@ -24,7 +24,7 @@ are in the [README's Results](README.md#results).
 
 Settings: `RATE`, `DURATION`, `FAULT_AT`, `FAULT_FOR`, `STEP` (seconds per row), the
 app's switches `CACHE_ENABLED`, `READ_REPLICA_ENABLED`, `RATE_LIMIT_ENABLED`, `DB_POOL`,
-`PUMA_THREADS`, `RUBY_REPLICAS`, Redis's memory limit `CACHE_MAXMEMORY` (3mb holds
+`PUMA_THREADS`, `RUBY_REPLICAS`, the timeouts `REDIS_TIMEOUT` and `DB_STATEMENT_TIMEOUT`, Redis's memory limit `CACHE_MAXMEMORY` (3mb holds
 ~8,500 of the 100,000 codes), and the traffic's shape: `HOT_SHARE` percent of reads go
 to the `HOT_KEYS` hottest codes (default 1% of them). For example:
 
@@ -116,6 +116,8 @@ stay in history: keeping a buggy path alive behind a switch costs more than a ch
 | Edge TLS | What does a TLS handshake cost, with and without keep-alive? | `./scripts/edge-tls.sh` | Keep-alive: TLS adds 7 µs of edge CPU and 0.02 ms per request. A new connection: 399 µs and 1.17 ms with ECDSA, 819 µs and 1.57 ms with RSA, against 83 µs and 0.53 ms over HTTP. Resumed: 350–363 µs, either key | [The edge](README.md#tls-at-the-edge) |
 | Edge cache lock | Why did a read through the edge take exactly 501 ms? | 50 requests at once for one code at `:8081` (`seq 50 \| xargs -P 50 …`), before and after `proxy_cache_lock_timeout 20ms` | Before: half waited ~500 ms (nginx's lock waiters check every 500 ms), with the cache off. After: none over 100 ms; with the cache on, still 1 MISS and 49 HITs. Under load: max 502 → 65 ms | [The edge](README.md#the-edge-a-second-nginx-in-place-of-a-cdn) |
 | Edge takedown | Does a link taken down at the origin stop redirecting at the edge? | Expire a cached link in Postgres, `DEL` its Redis key, request it at `:8081`; then `./scripts/edge-purge.sh CODE` | No: `X-Cache: HIT`, 302, while the origin said 404. After the purge: 404 | [The edge](README.md#the-edge-a-second-nginx-in-place-of-a-cdn) |
+| `slow-redis` | Redis is slow, not down: does the breaker notice? | `REDIS_TIMEOUT=0.5 ./scripts/experiment.sh slow-redis` (the old timeout), then `./scripts/experiment.sh slow-redis` | 0.5 s: no call failed, the breaker never opened, reads fell to 0; nginx marked all 3 instances down: 43,219 instant 502s, 27% errors. 50 ms: each breaker opened within ~5 s, the replica took the reads, 0 errors, p99 2.7 ms | [Slow dependencies](README.md#break-it-slow-dependencies) |
+| `lock-writes` | Do writes stuck on a lock take every thread, and stall reads the cache could answer? | `DB_STATEMENT_TIMEOUT=0 ./scripts/experiment.sh lock-writes` (no limit), then `./scripts/experiment.sh lock-writes` | No limit: all 15 threads held a stuck insert within a second, reads fell to 0 for 25 s, 15 writes saved after their clients got errors. 200 ms: the 597 writes got 503, reads untouched (p99 1.9 ms) | [Slow dependencies](README.md#break-it-slow-dependencies) |
 
 ## Add an experiment
 
