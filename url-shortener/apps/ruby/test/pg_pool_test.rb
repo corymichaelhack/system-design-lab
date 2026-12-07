@@ -130,6 +130,22 @@ class PgPoolTest < Minitest::Test
     assert_equal "result", query(retry_once: true)
   end
 
+  def test_reports_how_long_each_caller_waited_for_a_connection
+    waits = Queue.new
+    pool = PgPool.new("postgres://test", size: 1, connect: ->(_url) { FakePgConn.new },
+                                         on_wait: ->(seconds) { waits << seconds })
+
+    holding = Queue.new
+    holder = Thread.new { pool.with { holding << true; sleep 0.05 } }
+    holding.pop # the only connection is now taken
+    pool.with { }
+    holder.join
+
+    first, second = waits.pop, waits.pop
+    assert_operator first, :<, 0.01 # the holder found the connection free
+    assert_operator second, :>=, 0.04 # this caller waited for the holder to finish
+  end
+
   def test_cannot_open_a_new_connection
     pool = PgPool.new("postgres://test", size: 1, connect: ->(_url) { raise PG::ConnectionBad, "connection refused" })
 

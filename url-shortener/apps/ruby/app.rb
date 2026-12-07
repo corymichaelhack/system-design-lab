@@ -13,10 +13,14 @@ class Shortener < Sinatra::Base
 
   configure do
     pool_size = Integer(ENV.fetch("DB_POOL", "5"))
-    primary = PgPool.new(ENV.fetch("DATABASE_URL"), size: pool_size)
+    new_pool = lambda do |url, name|
+      PgPool.new(url, size: pool_size,
+                      on_wait: ->(seconds) { Metrics::POOL_WAIT.observe(seconds, labels: { pool: name }) })
+    end
+    primary = new_pool.call(ENV.fetch("DATABASE_URL"), "primary")
     # READ_REPLICA_ENABLED=false sends lookups to the primary, for comparisons.
     replica_url = ENV["DATABASE_REPLICA_URL"] if ENV.fetch("READ_REPLICA_ENABLED", "true") == "true"
-    replica = replica_url && PgPool.new(replica_url, size: pool_size)
+    replica = replica_url && new_pool.call(replica_url, "replica")
     store = UrlStore.new(primary: primary, replica: replica)
 
     cache_enabled = ENV.fetch("CACHE_ENABLED", "true") == "true"

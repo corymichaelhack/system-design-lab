@@ -7,6 +7,7 @@
 //
 //   k6 run load/load.js                       # 200 reads/s for 30s against :8080
 //   k6 run -e RATE=1000 -e DURATION=1m load/load.js
+//   k6 run -e HOT_SHARE=90 -e HOT_KEYS=1000 load/load.js   # 90% of reads to 1,000 codes
 //
 // Run from the url-shortener folder after ./scripts/seed.sh has written load/codes.json.
 import http from 'k6/http';
@@ -18,6 +19,10 @@ const BASE = __ENV.BASE || 'http://localhost:8080';
 const RATE = Number(__ENV.RATE || 200);            // reads per second
 const WRITE_RATE = Math.max(1, Math.round(RATE / 100));
 const DURATION = __ENV.DURATION || '30s';
+// Hot keys: HOT_SHARE percent of reads go to the first HOT_KEYS codes in
+// codes.json (default 1% of them); the rest pick from all codes. 0 = every code
+// equally likely, as before.
+const HOT_SHARE = Number(__ENV.HOT_SHARE || 0);
 
 // SharedArray loads the 100k codes once and shares them read-only across all
 // virtual users, instead of one copy per user.
@@ -26,6 +31,7 @@ const DURATION = __ENV.DURATION || '30s';
 const rateLimited = new Counter('rate_limited');
 
 const codes = new SharedArray('codes', () => JSON.parse(open('./codes.json')));
+const HOT_KEYS = Math.min(codes.length, Number(__ENV.HOT_KEYS || Math.ceil(codes.length / 100)));
 
 export const options = {
   // Arrival-rate executors start requests on a fixed schedule whether or not the
@@ -57,7 +63,8 @@ export const options = {
 };
 
 export function read() {
-  const code = codes[Math.floor(Math.random() * codes.length)];
+  const hot = HOT_SHARE > 0 && Math.random() * 100 < HOT_SHARE;
+  const code = codes[Math.floor(Math.random() * (hot ? HOT_KEYS : codes.length))];
   // `name` groups every code under one metric series. Without it, k6 would track
   // 100k separate URLs and run out of memory.
   const res = http.get(`${BASE}/${code}`, { redirects: 0, tags: { name: 'GET /{code}' } });
@@ -87,7 +94,8 @@ export function handleSummary(data) {
 
   const lines = [
     '',
-    `target    ${RATE} reads/s + ${WRITE_RATE} writes/s for ${DURATION} against ${BASE}`,
+    `target    ${RATE} reads/s + ${WRITE_RATE} writes/s for ${DURATION} against ${BASE}` +
+      (HOT_SHARE > 0 ? `, ${HOT_SHARE}% of reads to ${HOT_KEYS} hot codes` : ''),
     `achieved  ${m.http_reqs.values.rate.toFixed(0)} req/s total`,
     `reads     p50 ${ms(reads, 'p(50)')} ms   p95 ${ms(reads, 'p(95)')} ms   p99 ${ms(reads, 'p(99)')} ms   max ${ms(reads, 'max')} ms`,
     `writes    p50 ${ms(writes, 'p(50)')} ms   p95 ${ms(writes, 'p(95)')} ms   p99 ${ms(writes, 'p(99)')} ms   max ${ms(writes, 'max')} ms`,

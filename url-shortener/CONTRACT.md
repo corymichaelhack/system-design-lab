@@ -52,6 +52,7 @@ Grafana dashboard covers all of them:
 | `process_cpu_seconds_total` | counter | – | CPU time used; `rate()` of it = cores busy |
 | `db_pool_size` | gauge | `pool` | Database connections in the pool; `pool` is `primary` or `replica` |
 | `db_pool_in_use` | gauge | `pool` | Connections checked out right now |
+| `db_pool_wait_seconds` | histogram | `pool` | Time a request waited for a free connection; buckets from 10 µs to 5 s |
 | `cache_lookups_total` | counter | `result` | Redis lookups for `GET /{code}`: `hit`, `negative_hit`, `miss`, or `unavailable` (Redis down, read from Postgres) |
 | `rate_limit_checks_total` | counter | `result` | Rate limit checks for `POST /shorten`: `allowed`, `limited` (answered 429), or `unavailable` (Redis down, not limiting) |
 

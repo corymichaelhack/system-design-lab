@@ -13,8 +13,12 @@ class PgPool
 
   # connect_timeout: without it, connecting to a host that doesn't answer waits
   # for the operating system's TCP timeout, a minute or more.
-  def initialize(url, size:, connect: ->(u) { PG.connect(u, connect_timeout: 2) })
+  # on_wait: called with the seconds each caller waited for a free connection, for
+  # metrics. Near zero while the pool has spare connections; it grows when every
+  # connection is in use and requests queue for one.
+  def initialize(url, size:, connect: ->(u) { PG.connect(u, connect_timeout: 2) }, on_wait: ->(_) {})
     @pool = ConnectionPool.new(size: size, timeout: 5) { connect.call(url) }
+    @on_wait = on_wait
   end
 
   def size = @pool.size
@@ -26,7 +30,9 @@ class PgPool
   # block runs once more on a new connection. Writes must not retry: if the
   # connection broke after Postgres ran the INSERT, a retry would save it twice.
   def with(retry_once: false)
+    asked = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     @pool.with do |conn|
+      @on_wait.call(Process.clock_gettime(Process::CLOCK_MONOTONIC) - asked)
       attempts = 0
       begin
         attempts += 1

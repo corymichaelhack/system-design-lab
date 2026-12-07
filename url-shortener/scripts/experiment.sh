@@ -16,6 +16,10 @@
 #   FAULT_AT   seconds into the load when the fault starts (default 30)
 #   FAULT_FOR  seconds until it's undone, if it can be (default 30)
 #   STEP       seconds per timeline row (default 5)
+#   HOT_SHARE  percent of reads that go to the HOT_KEYS hottest codes (default 0:
+#              every code equally likely); HOT_KEYS defaults to 1% of the codes
+#   CACHE_MAXMEMORY  Redis's memory limit (default 256mb, room for every code);
+#              3mb holds about 8,700 of the 100,000 codes
 #   App switches, passed to Compose: CACHE_ENABLED, READ_REPLICA_ENABLED,
 #   RATE_LIMIT_ENABLED, DB_POOL, PUMA_THREADS, RUBY_REPLICAS. RATE_LIMIT_ENABLED
 #   defaults to false (k6 sends everything from one IP) except for write-flood.
@@ -42,10 +46,12 @@ about() {
     stop-replica)    echo "Stop the replica for $FAULT_FOR s, cache off so reads need it. Do reads move to the primary?" ;;
     kill-app)        echo "Kill one app instance; start it again after $FAULT_FOR s. How many requests fail, for how long?" ;;
     write-flood)     echo "One client floods POST /shorten (load/abuse.js) with the rate limiter on. Do readers notice?" ;;
+    expire-hot)      echo "One code gets ${HOT_SHARE:-50}% of reads; expire it every 100 ms for $FAULT_FOR s. How many queries does each expiry cost?" ;;
     *) return 1 ;;
   esac
 }
-experiments=(none stop-redis flush-redis restart-primary stop-primary stop-replica kill-app write-flood)
+experiments=(none stop-redis flush-redis restart-primary stop-primary stop-replica kill-app write-flood
+             expire-hot)
 
 if [[ "$name" == list || -z "$name" ]] || ! about "$name" >/dev/null; then
   [[ "$name" == list || -z "$name" ]] || echo "Unknown experiment: $name" >&2
@@ -57,7 +63,11 @@ fi
 # Settings an experiment needs unless you say otherwise.
 export RATE_LIMIT_ENABLED="${RATE_LIMIT_ENABLED:-$([[ $name == write-flood ]] && echo true || echo false)}"
 [[ $name == stop-replica ]] && export CACHE_ENABLED="${CACHE_ENABLED:-false}"
-export CACHE_ENABLED READ_REPLICA_ENABLED DB_POOL PUMA_THREADS RUBY_REPLICAS RUBY_SRC 2>/dev/null
+[[ $name == expire-hot ]] && HOT_SHARE="${HOT_SHARE:-50}" HOT_KEYS="${HOT_KEYS:-1}"
+hot=() # k6 options for hot keys, only when asked for
+[[ -n "${HOT_SHARE:-}" ]] && hot+=(-e "HOT_SHARE=$HOT_SHARE")
+[[ -n "${HOT_KEYS:-}" ]] && hot+=(-e "HOT_KEYS=$HOT_KEYS")
+export CACHE_ENABLED READ_REPLICA_ENABLED DB_POOL PUMA_THREADS RUBY_REPLICAS RUBY_SRC CACHE_MAXMEMORY 2>/dev/null
 build=() # rebuild the app image only when it comes from another folder
 if [[ -n "${RUBY_SRC:-}" ]]; then
   [[ -f "$RUBY_SRC/Dockerfile" ]] || { echo "RUBY_SRC=$RUBY_SRC has no Dockerfile" >&2; exit 1; }
@@ -82,8 +92,10 @@ region() { # region <start_ms> <label>: shade the fault's whole span on the dash
 }
 
 victim="" # kill-app: the instance that gets killed
+expirer="" # expire-hot: the loop that deletes the hot key
 fault() {
   case "$name" in
+    expire-hot)      expire_hot & expirer=$! ;;
     stop-redis)      docker compose stop cache ;;
     flush-redis)     docker compose exec -T cache redis-cli FLUSHALL ;;
     restart-primary) docker compose restart --no-deps db ;;
@@ -92,8 +104,20 @@ fault() {
     kill-app)        docker kill "$victim" ;;
   esac >/dev/null 2>&1
 }
+cached_keys() { docker compose exec -T cache redis-cli DBSIZE 2>/dev/null | tr -d '\r'; }
+# Delete the hottest code's key every 100 ms, as if its TTL ran out, and count
+# how many deletes found it there (each is one expiry the app had to refill).
+expire_hot() {
+  local key
+  key="url:$(python3 -c 'import json; print(json.load(open("load/codes.json"))[0])')"
+  docker compose exec -T cache sh -c "n=0; i=0
+    while [ \$i -lt $((FAULT_FOR * 10)) ]; do
+      n=\$((n + \$(redis-cli DEL $key))); i=\$((i + 1)); sleep 0.1
+    done; echo \$n" > "$dir/expiries.txt"
+}
 recover() { # returns 1 if this experiment has nothing to undo
   case "$name" in
+    expire-hot)   wait "$expirer" ;;
     stop-redis)   docker compose start cache ;;
     stop-primary) docker compose start db ;;
     stop-replica) docker compose start db-replica ;;
@@ -105,8 +129,9 @@ recover() { # returns 1 if this experiment has nothing to undo
 k6pid=""
 restore() {
   [[ -n "$k6pid" ]] && kill "$k6pid" 2>/dev/null
+  [[ -n "$expirer" ]] && kill "$expirer" 2>/dev/null
   echo "Putting things back: normal settings, every service running..."
-  (unset CACHE_ENABLED READ_REPLICA_ENABLED RATE_LIMIT_ENABLED DB_POOL PUMA_THREADS RUBY_REPLICAS RUBY_SRC
+  (unset CACHE_ENABLED READ_REPLICA_ENABLED RATE_LIMIT_ENABLED DB_POOL PUMA_THREADS RUBY_REPLICAS RUBY_SRC CACHE_MAXMEMORY
    docker compose up -d --wait ${build[@]+"${build[@]}"} >/dev/null 2>&1) || echo "  docker compose up -d --wait failed; check docker compose ps" >&2
   sleep 6 # nginx asks Docker's DNS for the app instances every 5 s
 }
@@ -117,8 +142,12 @@ echo "Experiment: $name. $(about "$name")"
   echo "RATE=$RATE DURATION=$DURATION FAULT_AT=$FAULT_AT FAULT_FOR=$FAULT_FOR"
   echo "CACHE_ENABLED=${CACHE_ENABLED:-default} READ_REPLICA_ENABLED=${READ_REPLICA_ENABLED:-default}" \
        "RATE_LIMIT_ENABLED=$RATE_LIMIT_ENABLED DB_POOL=${DB_POOL:-default} RUBY_REPLICAS=${RUBY_REPLICAS:-default}"
+  if [[ -n "${HOT_KEYS:-}" ]]; then echo "reads: ${HOT_SHARE:-0}% to the $HOT_KEYS hottest codes"
+  elif [[ -n "${HOT_SHARE:-}" ]]; then echo "reads: $HOT_SHARE% to the hottest 1% of codes"
+  else echo "reads: every code equally likely"; fi
+  echo "cache memory: ${CACHE_MAXMEMORY:-256mb (default)}"
   echo "app code: ${RUBY_SRC:-apps/ruby (this checkout)}"
-} | tee "$dir/settings.txt" | tail -3 | sed 's/^/  /'
+} | tee "$dir/settings.txt" | tail -5 | sed 's/^/  /'
 
 # Apply the settings. Compose recreates the apps only if a setting changed, and
 # starts anything a previous run left stopped.
@@ -131,6 +160,7 @@ docker compose up -d --wait ${build[@]+"${build[@]}"} >/dev/null 2>&1 || { echo 
 echo "Resetting: empty the cache, then warm every code once (load/warm.js)..."
 docker compose exec -T cache redis-cli FLUSHALL >/dev/null
 k6 run -q load/warm.js 2>/dev/null | sed 's/^/  /'
+echo "  the cache holds $(cached_keys) keys" | tee -a "$dir/settings.txt"
 sleep 5 # let the warm-up's queues drain
 docker compose exec -T cache sh -c "redis-cli --scan --pattern 'ratelimit:*' | xargs -r redis-cli DEL" >/dev/null
 
@@ -138,7 +168,7 @@ script=load/load.js
 [[ $name == write-flood ]] && script=load/abuse.js
 start=$(date +%s)
 event "load starts: $RATE reads/s for ${DURATION}s"
-k6 run -e RATE="$RATE" -e DURATION="${DURATION}s" "$script" > "$dir/k6.txt" 2>&1 &
+k6 run -e RATE="$RATE" -e DURATION="${DURATION}s" ${hot[@]+"${hot[@]}"} "$script" > "$dir/k6.txt" 2>&1 &
 k6pid=$!
 
 if [[ $name != none && $name != write-flood ]]; then
@@ -168,6 +198,11 @@ echo
 sed -n '/^target/,/^verdict/p' "$dir/k6.txt"
 echo
 cat "$dir/timeline.txt"
+echo "The cache held $(cached_keys) keys at the end."
+if [[ -s "$dir/expiries.txt" ]]; then
+  echo "The hot key expired $(cat "$dir/expiries.txt") times; compare with the misses column, which is"
+  echo "nearly all that key: every other code stays cached for the whole run."
+fi
 echo
 echo "Grafana, this window: http://localhost:3000/d/url-shortener/?from=$(( (start - 30) * 1000 ))&to=$(( (end + 30) * 1000 ))"
 echo "Saved in $dir/"

@@ -52,8 +52,9 @@ services:
     image: redis:8
     # Configured as a cache, not a database: a memory cap, evict the least
     # recently used keys when full, and no snapshots to disk (a lost cache refills
-    # from Postgres).
-    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru",
+    # from Postgres). CACHE_MAXMEMORY=3mb makes a cache too small for every code,
+    # for the hot-keys experiment (EXPERIMENTS.md).
+    command: ["redis-server", "--maxmemory", "${CACHE_MAXMEMORY:-256mb}", "--maxmemory-policy", "allkeys-lru",
               "--save", "", "--appendonly", "no"]
     ports:
       - "127.0.0.1:16379:6379"   # localhost only

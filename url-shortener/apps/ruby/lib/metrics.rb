@@ -38,6 +38,14 @@ module Metrics
                              labels: [:pool])
   POOL_IN_USE = REGISTRY.gauge(:db_pool_in_use, docstring: "Database connections checked out right now",
                                labels: [:pool])
+  # Waiting for a free connection. A free one takes microseconds, so the buckets
+  # start at 10 µs; the pool gives up at 5 s.
+  POOL_WAIT = REGISTRY.histogram(
+    :db_pool_wait_seconds,
+    docstring: "Time a request waited for a free database connection",
+    labels: [:pool],
+    buckets: [0.00001, 0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5]
+  )
 
   # Start the outcomes we expect at 0. A series that first appears at 1 has no
   # earlier sample, so rate() and increase() can't count that first request, and

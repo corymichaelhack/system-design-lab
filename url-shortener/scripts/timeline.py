@@ -58,9 +58,9 @@ for line in sys.stdin:
     row["times"].append(float(total))
 
 
-def prometheus(query):
+def prometheus(query, until=end):
     url = "http://localhost:9090/api/v1/query_range?" + urllib.parse.urlencode(
-        {"query": query, "start": start, "end": end, "step": step})
+        {"query": query, "start": start, "end": until, "step": step})
     try:
         result = json.load(urllib.request.urlopen(url, timeout=10))["data"]["result"]
     except OSError:
@@ -68,14 +68,27 @@ def prometheus(query):
     return {(int(t) - start) // step: float(v) for t, v in result[0]["values"]} if result else {}
 
 
+def per_row(counter):
+    # Exact counts per row: the counter's value at the row's end minus its value
+    # at the row's start. (rate() over a short window estimates; this counts.)
+    values = prometheus(f"sum({counter})", until=end + step)
+    return {i: values[i + 1] - values[i] for i in values
+            if i + 1 in values and values[i + 1] >= values[i]}  # an app restart resets its count
+
+
 inside = {
     "hit %": prometheus('100 * sum(rate(cache_lookups_total{result=~"hit|negative_hit"}[10s]))'
                         ' / sum(rate(cache_lookups_total[10s]))'),
+    # Reads Redis didn't have; each one became a Postgres query.
+    "misses": per_row('cache_lookups_total{result="miss"}'),
     "primary tx/s": prometheus('sum(rate(pg_stat_database_xact_commit{datname="shortener",role="primary"}[10s]))'),
     "replica tx/s": prometheus('sum(rate(pg_stat_database_xact_commit{datname="shortener",role="replica"}[10s]))'),
     "apps up": prometheus('count(up{job="app"} == 1)'),
     # 100% = one full core, the most one instance can use (1 vCPU each).
     "busiest app %": prometheus('100 * max(rate(process_cpu_seconds_total{job="app"}[10s]))'),
+    # How long the slowest 1% waited for a free database connection, either pool.
+    "pool wait ms": prometheus('1000 * histogram_quantile(0.99,'
+                               ' sum by (le) (rate(db_pool_wait_seconds_bucket[10s])))'),
 }
 
 
@@ -90,7 +103,8 @@ def inside_cell(value):
     # Missing, or NaN when there was nothing to divide (e.g. no cache lookups at all).
     if value is None or math.isnan(value):
         return f"{'-':>12}"
-    return f"{value:>12.0f}"
+    # Small fractions (a pool wait of 0.04 ms) keep two decimals; counts don't need them.
+    return f"{value:>12.2f}" if value < 10 and value != int(value) else f"{value:>12.0f}"
 
 
 head = ["t(s)", "reads/s", "read errs", "writes/s", "429s", "write errs", "retried", "p99 ms", *inside]
@@ -111,3 +125,4 @@ print(f"\nTotals: {totals['read_err']} read errors, {totals['write_err']} write 
       f"{totals['limited']} rate-limited (429), {totals['retried']} retried by nginx on another instance.")
 print("reads/s and writes/s are successful requests per second; the other request columns are counts per row.")
 print("p99 is nginx's total time for every request in the row: what clients waited.")
+print("pool wait ms is the p99 wait for a free database connection, from the apps' histogram.")
