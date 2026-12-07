@@ -1,14 +1,13 @@
 # Weekend 2: Scale it, measure it, break it
 
-In progress, started December 6, 2026. Done so far: a load test, a baseline,
-Prometheus + Grafana, 3 app instances behind nginx, container hardening, a
-Redis cache, a Postgres read replica, a per-IP rate limit, every break-it
-experiment on the checklist (stop Redis, cold cache, restart Postgres, kill an
-instance, a pool smaller than the thread count, hot keys), a one-command runner that
-reruns any of them on today's code or an old commit, and a control panel: the
-architecture as a diagram you can click to break things. Also measured: why 3
-instances gave only 1.8x (competition for the Mac's cores). Still to come: k6 inside
-Docker (optional) and the merge ([CHECKLIST.md](../CHECKLIST.md)).
+Finished December 7, 2026 (started December 6). Three Ruby instances run behind nginx
+with a Redis cache, a Postgres read replica and a per-IP rate limit, measured under load
+with k6, Prometheus and Grafana. Every break-it experiment on the checklist ran (stop
+Redis, cold cache, restart Postgres, kill an instance, a pool smaller than the thread
+count, hot keys), and one command reruns any of them on today's code or an old commit.
+A control panel shows the architecture as a diagram you can click to break things. Also
+measured: why 3 instances gave only 1.8x (competition for the Mac's cores). One item
+deferred: k6 inside Docker (see Decisions).
 
 ## What runs now
 
@@ -220,6 +219,12 @@ Full tables: the Results section of the [README](../README.md#results).
   breaker stayed closed and hits kept being served. The limiter's breaker opened, since
   every limiter call writes. Both fail open either way, so changing the breaker would
   change behavior for no measured gain. The fix was to make the failure visible.
+- **k6 stays on the Mac, outside Docker (deferred).** Inside Docker it would get past
+  the ~8,000 req/s limit of the Mac's port forwarder, but nothing here comes near that:
+  the apps run out of CPU at ~6,000. In the same VM it would also compete with the apps
+  for CPU, which the 1.8x runs showed raises the cost of every request, so every earlier
+  number would need rerunning. Revisit when an implementation can pass 8,000 req/s;
+  Weekend 3's test of the deployed version already runs k6 on another machine.
 - **`keepalive 32` stays.** 256 removed every reopened connection and saved no CPU.
   A bigger number would only be a setting nobody can explain.
 - **No request coalescing for hot keys.** Measured: an expiring key read 1,000 times/s
@@ -343,7 +348,9 @@ Full tables: the Results section of the [README](../README.md#results).
   like cold keys. `cache_writes_total{result="refused"}` showed 19,982 refusals that
   users and the lookup metrics never saw.
 
-## Next
+## Next: Weekend 3
 
-1. Run k6 inside the Docker network to get past the macOS connection limit.
-2. Wrap up: finish this journal, merge `weekend-2` into `main`.
+Deploy the Compose stack to a small VPS behind Cloudflare, add async click tracking (a
+Redis Stream and a worker that writes batched counts) and `GET /{code}/stats`, then load
+test the deployed version and compare it with these laptop numbers. That test runs k6
+on a different machine from the system. See [CHECKLIST.md](../CHECKLIST.md).

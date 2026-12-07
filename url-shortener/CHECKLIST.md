@@ -47,7 +47,12 @@ Record req/s, p99 latency and error rate after every change, in the README's Res
     6,000 req/s: 456–466 µs. The same load split over 3 instances: only +10%
   - Not churn: `keepalive 256` removed every reopened connection; 471 µs, no change.
     Kept at 32. `scripts/cpu-per-request.sh` reruns it (README Results)
-- [ ] Run k6 inside the Docker network, past the macOS listen-queue limit (~8,000 req/s)
+- [ ] Deferred: run k6 inside the Docker network, past the macOS listen-queue limit (~8,000 req/s)
+  - No result here comes near 8,000 req/s: the apps run out of CPU at ~6,000. And k6 in the
+    same VM would compete with the apps for CPU, which raises the cost of every request (the
+    1.8x finding), so every number so far would need rerunning to compare
+  - Revisit when an implementation can pass 8,000 req/s (Go, Rust). Weekend 3's load test of
+    the deployed version runs k6 on another machine, the real fix; Weekend 4 runs it as a Job
 - [x] Postgres read replica; send cache-miss reads to it
   - Cache off, 6,000 req/s: primary CPU 64% → 2%, replica 63%. Same ceiling: the app is still the limit
   - A "not found" on the replica is checked on the primary (read-your-writes); smoke.sh pauses replay to prove it

@@ -259,7 +259,9 @@ What broke on the way:
   `connect: connection refused` before requests reach Docker: macOS queues at most 128
   pending connections per listening socket (`kern.ipc.somaxconn`), and Docker
   Desktop's port forwarder overflows it. Running k6 inside the Docker network
-  would avoid it.
+  would avoid it, but no result here comes near 8,000 req/s, and k6 in the same VM
+  would compete with the apps for CPU ([Why 3 instances gave 1.8x](#why-3-instances-gave-18x-not-3x)).
+  Deferred until an implementation is fast enough to need it.
 
 ### Why 3 instances gave 1.8x, not 3x
 
