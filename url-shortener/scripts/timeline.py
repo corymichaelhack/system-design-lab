@@ -8,9 +8,11 @@ time, including 502s the apps never see, and requests nginx retried on another
 instance. What happened inside comes from Prometheus. EVENTS_FILE has one
 "<epoch> <label>" line per fault or recovery; each label shows on its row.
 Written by scripts/experiment.sh; usable on its own for any window.
+TIMELINE_CLICKS=1 swaps some cache and pool columns for the click queue's.
 """
 import json
 import math
+import os
 import re
 import sys
 import urllib.parse
@@ -90,6 +92,24 @@ inside = {
     "pool wait ms": prometheus('1000 * histogram_quantile(0.99,'
                                ' sum by (le) (rate(db_pool_wait_seconds_bucket[10s])))'),
 }
+
+# The oldest click event's age: its stream ID is its time in ms. 0 when the stream is empty.
+AGE = ('(timestamp(redis_stream_first_entry_id{stream="clicks"}) - redis_stream_first_entry_id{stream="clicks"} / 1000)'
+       ' * (redis_stream_length{stream="clicks"} > bool 0)')
+if os.environ.get("TIMELINE_CLICKS"):
+    for column in ("misses", "replica tx/s", "busiest app %", "pool wait ms"):
+        del inside[column]
+    queued = per_row('clicks_total{result="queued"}')
+    inside.update({
+        "queued/s": {i: n / step for i, n in queued.items()},
+        # Clicks the apps dropped: the queue refused them (full) or couldn't be reached.
+        "dropped": per_row('clicks_total{result!="queued"}'),
+        "counted/s": prometheus("sum(rate(click_events_counted_total[10s])) or vector(0)"),
+        # The rest come from queue-exporter, outside the worker, so they carry on while it's down.
+        "on stream": prometheus('max(redis_stream_length{stream="clicks"})'),
+        "oldest s": prometheus(f"max({AGE})"),
+        "worker idle s": prometheus('max(redis_stream_group_consumer_idle_seconds{stream="clicks"})'),
+    })
 
 
 def p99_ms(times):

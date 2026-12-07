@@ -107,11 +107,24 @@ class ClickCounterTest < Minitest::Test
     @batches = []
   end
 
-  def counter(batch: 1000, linger: 0)
+  def counter(batch: 1000, linger: 0, on_commit: ->(_) {})
     @sleeps = []
+    @logs = []
     ClickCounter.new(redis: @redis, db: @db, consumer: "counter-1", batch: batch, linger: linger,
-                     sleeper: ->(seconds) { @sleeps << seconds },
+                     sleeper: ->(seconds) { @sleeps << seconds }, on_commit: on_commit,
+                     log: ->(message) { @logs << message },
                      on_batch: ->(**stats) { @batches << stats }).tap(&:setup)
+  end
+
+  # The crash-mid-batch experiment crashes the worker here, so it must be exactly
+  # between the two: counts committed, events not yet acknowledged.
+  def test_on_commit_runs_after_the_upsert_and_before_the_ack
+    3.times { @redis.add("aaa") }
+    seen = []
+
+    counter(on_commit: ->(events) { seen << [events, @db.upserts.size, @redis.acked.size] }).run_once
+
+    assert_equal [[3, 1, 0]], seen, "3 events, 1 upsert committed, 0 acknowledged"
   end
 
   # A worker faster than the clicks would read them one or two at a time and commit
@@ -216,6 +229,8 @@ class ClickCounterTest < Minitest::Test
     @redis.add("aaa")
 
     assert_equal 1, clicks.run_once
+    assert_equal 1, @logs.size, "clicks were lost with the stream: say so, once"
+    assert_match(/lost/, @logs.first)
   end
 
   def test_events_deleted_before_they_were_counted_are_skipped_and_acknowledged

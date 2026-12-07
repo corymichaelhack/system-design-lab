@@ -20,6 +20,8 @@
 #              every code equally likely); HOT_KEYS defaults to 1% of the codes
 #   CACHE_MAXMEMORY  Redis's memory limit (default 256mb, room for every code);
 #              3mb holds about 8,700 of the 100,000 codes
+#   CLICKS_REDIS_URL  redis://cache:6379 puts the click queue on the cache's Redis
+#              (the one-Redis setup); crash-queue then kills that one
 #   App switches, passed to Compose: CACHE_ENABLED, READ_REPLICA_ENABLED,
 #   RATE_LIMIT_ENABLED, DB_POOL, PUMA_THREADS, RUBY_REPLICAS. RATE_LIMIT_ENABLED
 #   defaults to false (k6 sends everything from one IP) except for write-flood.
@@ -36,6 +38,9 @@ name="${1:-}"
 RATE="${RATE:-2000}" DURATION="${DURATION:-90}" FAULT_AT="${FAULT_AT:-30}"
 FAULT_FOR="${FAULT_FOR:-30}" STEP="${STEP:-5}"
 
+# The Redis that holds the click stream: the queue, or the cache in the one-Redis setup.
+clicks_service() { [[ "${CLICKS_REDIS_URL:-}" == *//cache:* ]] && echo cache || echo queue; }
+
 about() {
   case "$1" in
     none)            echo "No fault: a reference run. Compare settings, e.g. CACHE_ENABLED=false (what does Redis buy us?)" ;;
@@ -47,11 +52,14 @@ about() {
     kill-app)        echo "Kill one app instance; start it again after $FAULT_FOR s. How many requests fail, for how long?" ;;
     write-flood)     echo "One client floods POST /shorten (load/abuse.js) with the rate limiter on. Do readers notice?" ;;
     expire-hot)      echo "One code gets ${HOT_SHARE:-50}% of reads; expire it every 100 ms for $FAULT_FOR s. How many queries does each expiry cost?" ;;
+    kill-worker)     echo "Kill the click worker; start it again after $FAULT_FOR s. Do redirects notice? How far do the counts fall behind, and how fast do they catch up?" ;;
+    crash-mid-batch) echo "Crash the click worker after it commits a batch, before it acknowledges it. Is that batch counted twice?" ;;
+    crash-queue)     echo "Kill the Redis that holds the clicks ($(clicks_service)); start it after $FAULT_FOR s. Which clicks are lost?" ;;
     *) return 1 ;;
   esac
 }
 experiments=(none stop-redis flush-redis restart-primary stop-primary stop-replica kill-app write-flood
-             expire-hot)
+             expire-hot kill-worker crash-mid-batch crash-queue)
 
 if [[ "$name" == list || -z "$name" ]] || ! about "$name" >/dev/null; then
   [[ "$name" == list || -z "$name" ]] || echo "Unknown experiment: $name" >&2
@@ -102,9 +110,30 @@ fault() {
     stop-primary)    docker compose stop db ;;
     stop-replica)    docker compose stop db-replica ;;
     kill-app)        docker kill "$victim" ;;
+    kill-worker)     docker compose kill click-worker ;;
+    crash-mid-batch) docker compose kill -s USR1 click-worker ;; # it crashes after its next commit
+    crash-queue)     docker compose kill "$(clicks_service)" ;;
   esac >/dev/null 2>&1
 }
 cached_keys() { docker compose exec -T cache redis-cli DBSIZE 2>/dev/null | tr -d '\r'; }
+# Clicks: the total in Postgres, and the events still on the stream.
+clicks_counted() { docker compose exec -T db psql -U app -d shortener -Atc 'SELECT coalesce(sum(clicks), 0) FROM click_counts'; }
+clicks_waiting() { docker compose exec -T "$(clicks_service)" redis-cli XLEN clicks 2>/dev/null | tr -d '\r'; }
+clicks_drain() { # wait up to $1 s for the worker to count everything on the stream
+  local i
+  for ((i = 0; i < $1; i++)); do [[ "$(clicks_waiting)" == 0 ]] && return 0; sleep 1; done
+  return 1
+}
+# What the apps did with each click so far, summed over the instances: queued refused unavailable.
+clicks_recorded() {
+  python3 - <<'PY_'
+import json, urllib.parse, urllib.request
+url = "http://localhost:9090/api/v1/query?" + urllib.parse.urlencode({"query": "sum by (result) (clicks_total)"})
+result = json.load(urllib.request.urlopen(url))["data"]["result"]
+by = {r["metric"]["result"]: float(r["value"][1]) for r in result}
+print(" ".join(f"{by.get(k, 0):.0f}" for k in ("queued", "refused", "unavailable")))
+PY_
+}
 # Delete the hottest code's key every 100 ms, as if its TTL ran out, and count
 # how many deletes found it there (each is one expiry the app had to refill).
 expire_hot() {
@@ -122,6 +151,8 @@ recover() { # returns 1 if this experiment has nothing to undo
     stop-primary) docker compose start db ;;
     stop-replica) docker compose start db-replica ;;
     kill-app)     docker start "$victim" ;;
+    kill-worker | crash-mid-batch) docker compose start click-worker ;;
+    crash-queue)  docker compose start "$(clicks_service)" ;;
     *) return 1 ;;
   esac >/dev/null 2>&1
 }
@@ -164,6 +195,11 @@ k6 run -q load/warm.js 2>/dev/null | sed 's/^/  /'
 echo "  the cache holds $(cached_keys) keys" | tee -a "$dir/settings.txt"
 sleep 5 # let the warm-up's queues drain
 docker compose exec -T cache sh -c "redis-cli --scan --pattern 'ratelimit:*' | xargs -r redis-cli DEL" >/dev/null
+# The warm-up's 100,000 redirects are clicks too: count from after they're in Postgres.
+clicks_drain 60 || echo "  the click worker hasn't emptied the stream ($(clicks_waiting) left); click totals will be off" >&2
+sleep 5 # a scrape after the last of them
+read -r queued_before refused_before unavailable_before <<<"$(clicks_recorded)"
+counted_before=$(clicks_counted)
 
 script=load/load.js
 [[ $name == write-flood ]] && script=load/abuse.js
@@ -191,14 +227,50 @@ k6pid=""
 end=$(date +%s)
 event "load ends (k6 exit $k6_status)"
 sleep 5 # one more Prometheus scrape
+drain_start=$(date +%s)
+clicks_drain 120 && drained=yes || drained=no
+drain_secs=$(($(date +%s) - drain_start))
+sleep 5 # a scrape after the worker's last batch
+read -r queued_after refused_after unavailable_after <<<"$(clicks_recorded)"
+counted_after=$(clicks_counted)
 
+case $name in kill-worker | crash-mid-batch | crash-queue) export TIMELINE_CLICKS=1 ;; esac
 docker compose logs -t --no-log-prefix --since "$start" --until "$((end + 1))" lb 2>/dev/null |
   python3 scripts/timeline.py "$start" "$end" "$STEP" "$dir/events.txt" > "$dir/timeline.txt"
+python3 - "$queued_before" "$queued_after" "$refused_before" "$refused_after" "$unavailable_before" \
+  "$unavailable_after" "$counted_before" "$counted_after" "$(clicks_waiting)" "$drained" "$drain_secs" \
+  > "$dir/clicks.txt" <<'PY_'
+import sys
+qb, qa, rb, ra, ub, ua, cb, ca = (int(float(x)) for x in sys.argv[1:9])
+left, drained, secs = sys.argv[9], sys.argv[10], sys.argv[11]
+queued, refused, unavailable, counted = qa - qb, ra - rb, ua - ub, ca - cb
+print("Clicks, from the first redirect to the last batch:")
+print(f"  redirects that recorded a click: {queued + refused + unavailable:,}")
+print(f"  dropped by the apps:             {refused + unavailable:,} ({refused:,} refused: queue full; {unavailable:,} unavailable: queue down)")
+print(f"  queued:                          {queued:,}")
+print(f"  counted into Postgres:           {counted:,}")
+when = f"emptied {secs} s after the load ended" if drained == "yes" else f"still holds {left} after {secs} s"
+print(f"  the stream:                      {when}")
+diff = counted - queued
+if diff > 0:
+    print(f"  => {diff:,} clicks counted twice")
+elif diff < 0:
+    print(f"  => {-diff:,} queued clicks never counted" + (" (some may still be on the stream)" if drained != "yes" else ""))
+else:
+    print("  => every queued click counted exactly once (or losses and double counts cancelled out)")
+print("  (Apps' counters reset if an app restarts during the run; then these totals are off.)")
+PY_
 
 echo
 sed -n '/^target/,/^verdict/p' "$dir/k6.txt"
 echo
 cat "$dir/timeline.txt"
+echo
+cat "$dir/clicks.txt"
+if [[ -n "${TIMELINE_CLICKS:-}" ]]; then
+  echo "The click worker's log during the run:"
+  docker compose logs --no-log-prefix --since "$start" click-worker 2>&1 | sed 's/^/  /'
+fi
 echo "The cache held $(cached_keys) keys at the end."
 if [[ -s "$dir/expiries.txt" ]]; then
   echo "The hot key expired $(cat "$dir/expiries.txt") times; compare with the misses column, which is"

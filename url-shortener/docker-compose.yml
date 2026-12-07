@@ -83,6 +83,22 @@ services:
       timeout: 3s
       retries: 10
 
+  # Measures the click queue from outside the worker: events waiting, the oldest
+  # one's age, pending, and how long the worker has been idle. The worker can't
+  # report these itself: when it dies, its metrics go with it. Follows
+  # CLICKS_REDIS_URL, so in the one-Redis setup it watches the cache's Redis.
+  queue-exporter:
+    image: oliver006/redis_exporter:v1.67.0
+    command: ["--redis.addr=${CLICKS_REDIS_URL:-redis://queue:6379}", "--check-streams=clicks"]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      queue:
+        condition: service_healthy
+
   # Counts click events from the queue into Postgres in batches (bin/click_worker).
   # Built from today's code even when RUBY_SRC points the apps at an old commit,
   # which has no worker. Metrics for Prometheus on :9394.

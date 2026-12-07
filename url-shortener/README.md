@@ -41,6 +41,7 @@ flowchart TB
   worker -- "~4 commits/s<br/>click_counts" --> db
   metrics -- "scrapes /metrics" --> apps
   metrics -- "scrapes /metrics" --> worker
+  metrics -- "scrapes, via exporter" --> queue
   metrics -- "scrapes, via exporters" --> db
   metrics -- "scrapes, via exporters" --> replica
 
@@ -721,3 +722,52 @@ became 118 updates to its row, not 2,700 a second.
 In the runs with the wait, Postgres committed about 2,165 times in all, and only 116
 of those were the worker's. Most of the rest were k6's 900 new links, two commits each
 (`nextval`, then `INSERT`).
+
+### Break it: the click pipeline
+
+2,000 redirects/s for 90 s, one fault at 30 s. Every run compares the clicks the apps
+queued with the clicks that reached Postgres, after the worker has emptied the stream.
+
+| Experiment | Down for | Clicks dropped at the door | Queued | Counted | Result |
+| --- | --- | --- | --- | --- | --- |
+| `kill-worker`: SIGKILL the worker | 30 s | 0 | 179,940 | 179,940 | Exact. Caught up on 64,349 events in 0.94 s |
+| `crash-mid-batch`: crash after a commit, before the ack | 10 s | 0 | 180,001 | 181,001 | **1,000 counted twice**: the batch it crashed on |
+| `crash-queue`: SIGKILL the queue Redis | 10 s | 30,052 | 149,949 | 149,949 | Exact: the AOF kept what was queued |
+| `crash-queue`, one Redis (`CLICKS_REDIS_URL=redis://cache:6379`) | 10 s | 30,156 | 149,845 | 149,738 | **107 lost**: what was waiting on the stream |
+
+Redirects never noticed: 0 errors in every run, and p99 at or under 10 ms in every 5 s
+row but two, both in `kill-worker`: 97 ms in the row of the kill, 14 ms later on
+(not investigated; the first `kill-worker` run had 23 ms in the row after its kill).
+
+**Killing the worker first made its queue metrics vanish.** The worker reported its
+own backlog, so the numbers stopped exactly when the backlog started growing. The
+queue is now measured from outside, by `queue-exporter` (redis_exporter), as consumer
+lag is in Kafka setups. With it, the second run showed the stream growing by 2,000
+events/s to 53,065, the oldest event reaching 27 s, and the worker's idle time (seconds
+since it last read) climbing alongside. That idle time is the one to alert on.
+
+**Catching up took under a second.** The worker logged `caught up: 64349 events in 65
+batches, 0.94 s (68202 events/s)`: 34 times the rate clicks arrive. Catch-up time is
+backlog ÷ (drain rate − arrival rate) = 64,349 ÷ 66,202 ≈ 0.97 s. A worker with
+1.2× headroom would take about 2.5 minutes to get over the same outage.
+
+**At least once, measured.** `crash-mid-batch` makes the worker exit right after a
+commit (fault injection on `USR1`: a SIGKILL at a random moment almost always lands
+in the half-second wait, not in the millisecond between commit and ack). The
+restarted worker read its pending list first and counted that batch of 1,000 again.
+Each crash in that spot can add at most one batch.
+
+**A Redis crash loses what's on its way in, not what's queued.** While the queue
+Redis was down, the apps dropped clicks: 30,052 over ~15 s, because each app's
+circuit breaker waits 5 s between tries, so it kept dropping for a few seconds after
+Redis was back. Of the ~650 events on the stream at the crash, none were lost. A
+killed Redis process had already written them to the AOF file. `appendfsync everysec`
+only decides when the file is flushed to disk, which matters if the whole machine
+goes down, not just the process.
+
+**One Redis lost the queue with the cache.** The cache's Redis keeps nothing on disk,
+so a crash took the stream and its consumer group with it. Only 107 clicks were
+waiting at that moment; with the worker 30 s behind (as in `kill-worker`) it would
+have been ~53,000. The worker recreated the group without a word, so it now logs
+that clicks were lost. The cache also came back empty: hit rate 0, back to 55% by the
+end of the run.

@@ -124,9 +124,14 @@ Click tracking:
 - [x] Batches that form: a fast worker read 1.7 events per batch, so it waits 0.5 s after
   a partial one (`CLICK_LINGER`): 52,230 commits → 116 for 90,000 clicks
 - [x] `GET /{code}/stats` reads those counts
-- [ ] Kill the worker under load. Do redirects notice? How far does it fall behind, and how fast does it catch up?
-- [ ] Restart Redis under load. How many clicks are lost?
-- [ ] Crash the worker halfway through a batch. Are clicks counted twice?
+- [x] Kill the worker under load. Do redirects notice? How far does it fall behind, and how fast does it catch up?
+  No; 27 s and 53,065 events behind after 30 s; caught up in 0.94 s
+- [x] Measure the queue from outside the worker (`queue-exporter`): its own metrics died with it
+- [x] Restart Redis under load. How many clicks are lost? Queue Redis killed for 10 s: 30,052
+  dropped at the door, 0 of the queued. One Redis: also the 107 waiting on the stream
+- [x] Crash the worker halfway through a batch. Are clicks counted twice? Yes, that batch: 1,000
+- [ ] Optional: exactly once. Save the last counted stream ID in the same transaction as
+  the counts, and skip what's at or below it on recovery; rerun `crash-mid-batch`
 - [x] One viral link: what does batching save? ~81,000 clicks in 30 s became 118 updates to its row
 
 The edge (stands in for Cloudflare):

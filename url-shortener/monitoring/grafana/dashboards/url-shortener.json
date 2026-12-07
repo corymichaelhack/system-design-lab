@@ -803,7 +803,7 @@
       "id": 16,
       "type": "timeseries",
       "title": "Click queue: how far the counts trail the clicks",
-      "description": "Age of the oldest event not yet counted: normally under CLICK_LINGER (0.5 s). It climbs while the worker is stopped or behind, and falls as it catches up in full batches. Right axis: events on the stream, and those read but not acknowledged (pending).",
+      "description": "Measured from outside the worker (queue-exporter), so it keeps working while the worker is down. Oldest event's age: normally under CLICK_LINGER (0.5 s); it climbs while the worker is stopped or behind. Worker idle: seconds since the worker last read from the stream; normally under 1.5 s, it climbs while the worker is dead. Right axis: events on the stream, and those read but not acknowledged (pending).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -855,7 +855,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "click_queue_oldest_age_seconds",
+          "expr": "(timestamp(redis_stream_first_entry_id{stream=\"clicks\"}) - redis_stream_first_entry_id{stream=\"clicks\"} / 1000) * (redis_stream_length{stream=\"clicks\"} > bool 0)",
           "legendFormat": "oldest event's age",
           "datasource": {
             "type": "prometheus",
@@ -864,8 +864,8 @@
         },
         {
           "refId": "B",
-          "expr": "click_queue_events",
-          "legendFormat": "events waiting",
+          "expr": "redis_stream_group_consumer_idle_seconds{stream=\"clicks\"}",
+          "legendFormat": "worker idle ({{consumer}})",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -873,7 +873,16 @@
         },
         {
           "refId": "C",
-          "expr": "click_queue_pending",
+          "expr": "redis_stream_length{stream=\"clicks\"}",
+          "legendFormat": "events waiting",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "D",
+          "expr": "redis_stream_group_messages_pending{stream=\"clicks\"}",
           "legendFormat": "pending (read, not acknowledged)",
           "datasource": {
             "type": "prometheus",

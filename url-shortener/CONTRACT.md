@@ -204,6 +204,14 @@ share one queue and one worker.
 - **At least once, not exactly once.** Events read but not acknowledged stay pending
   for that consumer, and a restarted worker counts them first. If it died after the
   upsert and before `XACKDEL`, that batch is counted twice.
+- **If the stream and group are gone** (a Redis with nothing on disk restarted), the
+  worker creates them again and logs that the clicks waiting on it are lost.
+- **The queue is measured from outside the worker** by `queue-exporter`
+  (redis_exporter, `--check-streams=clicks`): stream length, pending, the oldest
+  event's ID (its time in ms) and the worker's idle time. A worker that reported its
+  own backlog would stop reporting it when it died, which is when the backlog grows.
+- **Fault injection:** `USR1` makes the worker exit right after its next commit,
+  before acknowledging that batch (`./scripts/experiment.sh crash-mid-batch`).
 
 ## Configuration
 

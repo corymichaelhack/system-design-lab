@@ -38,7 +38,11 @@ class ClickCounter
   #           bigger (Kafka calls this linger.ms). Fewer Postgres commits, and
   #           counts that trail the clicks by up to this long. 0: don't wait.
   # on_batch: called with events:, rows:, seconds: after each batch, for metrics
+  # on_commit: called with the batch's event count after the upsert commits and
+  #           before the ack: where the crash-mid-batch experiment crashes the worker
+  # log:      called with a line when clicks were lost with the stream
   def initialize(redis:, db:, consumer:, batch: 1000, block: 1.0, linger: 0, on_batch: ->(**) {},
+                 on_commit: ->(_) {}, log: ->(message) { warn(message) },
                  clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) },
                  sleeper: ->(seconds) { sleep(seconds) })
     @redis = redis
@@ -48,6 +52,8 @@ class ClickCounter
     @block = block
     @linger = linger
     @on_batch = on_batch
+    @on_commit = on_commit
+    @log = log
     @clock = clock
     @sleeper = sleeper
     @encoder = PG::TextEncoder::Array.new
@@ -101,6 +107,8 @@ class ClickCounter
     raise unless e.message.start_with?("NOGROUP") && !(retried ||= false)
 
     retried = true
+    @log.call("clicks: the stream and its group are gone (Redis restarted with nothing on disk?); " \
+              "creating them again. Clicks that were waiting on it are lost.")
     setup
     retry
   end
@@ -125,10 +133,11 @@ class ClickCounter
         conn.exec_params(UPSERT, [codes, codes.map { clicks[_1] }, codes.map { newest[_1] }].map { @encoder.encode(_1) })
       end
     end
+    events = clicks.values.sum
+    @on_commit.call(events)
     ids = entries.map(&:first)
     @redis.call("XACKDEL", STREAM, GROUP, "IDS", ids.size.to_s, *ids)
 
-    events = clicks.values.sum
     @on_batch.call(events: events, rows: codes.size, seconds: @clock.call - started)
     events
   end
