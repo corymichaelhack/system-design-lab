@@ -51,8 +51,8 @@ Record req/s, p99 latency and error rate after every change, in the README's Res
   - No result here comes near 8,000 req/s: the apps run out of CPU at ~6,000. And k6 in the
     same VM would compete with the apps for CPU, which raises the cost of every request (the
     1.8x finding), so every number so far would need rerunning to compare
-  - Revisit when an implementation can pass 8,000 req/s (Go, Rust). Weekend 3's load test of
-    the deployed version runs k6 on another machine, the real fix; Weekend 4 runs it as a Job
+  - Revisit when an implementation can pass 8,000 req/s (Go, Rust); the honest fix then is k6 on
+    a separate machine. The optional Kubernetes section runs k6 as a Job in the cluster
 - [x] Postgres read replica; send cache-miss reads to it
   - Cache off, 6,000 req/s: primary CPU 64% → 2%, replica 63%. Same ceiling: the app is still the limit
   - A "not found" on the replica is checked on the primary (read-your-writes); smoke.sh pauses replay to prove it
@@ -109,25 +109,65 @@ Break-it experiments: run each under load and write one line on what happened.
     uniformly from 100k; real traffic is skewed. Not measured near the ceiling, where a miss's
     3 round trips would cost more
 
-## Weekend 3: Ship it and write it up
+## Weekend 3: Click tracking, the edge and the network (all local)
 
-- [ ] Deploy the Compose stack to a small VPS or a free tier (check current limits first)
-- [ ] Cloudflare's free plan in front for DNS and TLS
+Replanned December 7, 2026. The goal is interview prep, so everything runs on the laptop:
+each item of the original plan that needed real infrastructure (a VPS, Cloudflare, a load
+test over the internet) became a local stand-in that teaches the same lesson.
+
+Click tracking:
+
+- [ ] One Redis or two? The cache evicts any key when full and saves nothing to disk; a
+  queue of clicks must not lose them
 - [ ] Async click tracking: each redirect pushes to a Redis Stream; a worker writes batched counts to Postgres
 - [ ] `GET /{code}/stats` reads those counts
-- [ ] One load test against the deployed version, compared with laptop numbers
-- [ ] README: architecture diagram, back-of-envelope math, load-test table, what broke and why, what changes at 100x
-- [ ] Optional stretch: rebuild the core on Lambda + API Gateway + DynamoDB and compare
+- [ ] Kill the worker under load. Do redirects notice? How far does it fall behind, and how fast does it catch up?
+- [ ] Restart Redis under load. How many clicks are lost?
+- [ ] Crash the worker halfway through a batch. Are clicks counted twice?
+- [ ] One viral link: what does batching save?
 
-## Optional Weekend 4: Terraform and Kubernetes
+The edge (stands in for Cloudflare):
 
-Terraform:
+- [ ] An edge proxy container in front of nginx
+- [ ] Cache redirects at the edge: how much load does it take off the apps, and how many clicks go uncounted?
+- [ ] Rate-limit at the edge and rerun `write-flood`: what does it save the apps compared with their own limiter?
+- [ ] Client IPs through two proxies: the apps trust only the edge's header
+- [ ] TLS at the edge with a self-signed certificate: what does a handshake cost, with and without keep-alive?
 
-- [ ] Define the VPS and the Cloudflare DNS record in Terraform
+The network and a small server (stand in for the load test of a deployed copy):
+
+- [ ] Toxiproxy between the apps and Postgres and Redis: latency, jitter, a slow Redis instead of
+  a dead one. Do the timeouts and circuit breakers hold?
+- [ ] Latency between k6 and nginx: how much of p99 is the network?
+- [ ] The whole stack capped at 2 CPUs and 2 GB: what fails first?
+
+## Weekend 4: Scale the data (all local)
+
+Replaces the original optional Weekend 4. These are the URL-shortener interview staples the
+first three weekends didn't touch.
+
+- [ ] Code generation. Today: base62 of one Postgres sequence, so one primary hands out every
+  code and codes are guessable in order. Build and compare random codes with a collision retry,
+  ID ranges handed to each instance in advance, and Snowflake-style IDs
+- [ ] Shard the links table across 3 Postgres containers by code. Add a fourth: how many keys
+  move with modulo hashing, and how many with consistent hashing?
+- [ ] Failover: promote the replica when the primary dies. How long are writes down, and how
+  many confirmed writes are lost with async replication?
+- [ ] Hot shard: a 3-node Redis cluster under 90% of reads to 1% of codes
+- [ ] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test
+  tables, what broke and why, what changes at 100x
+- [ ] The serverless version (Lambda + API Gateway + DynamoDB) compared on paper: cold starts,
+  scaling by concurrency, hot partitions. Local emulators don't reproduce any of these
+
+Terraform, to learn the tool (it adds little system design):
+
+- [ ] Install Terraform, or OpenTofu (its open-source fork, same language)
+- [ ] Create the Postgres shards with the Docker provider, shard count as a variable: plan,
+  apply, change the count, destroy
+- [ ] Change a shard's container by hand and watch `terraform plan` find the drift
 - [x] Keep state out of the repo (`*.tfstate*` and `.terraform/` are in `.gitignore`)
-- [ ] Practice the full loop: `terraform apply`, then `terraform destroy`
 
-Kubernetes with kind:
+## Optional: Kubernetes with kind (local; more operations than design)
 
 - [ ] Create a local cluster with `kind create cluster`
 - [ ] Turn each Compose service into a Deployment and a Service; move passwords into a Secret
@@ -139,6 +179,8 @@ Kubernetes with kind:
 - [ ] Write down what got simpler and what got harder than Compose + nginx
 
 ## Cost guardrails
+
+Nothing in the plan needs a cloud account any more. If one is opened anyway:
 
 - [ ] Billing alert (say, $5) on any cloud account the day you open it
 - [ ] Skip managed Kafka, NAT gateways and managed Redis

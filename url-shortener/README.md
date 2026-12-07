@@ -12,7 +12,7 @@ Solid boxes run today. Dashed boxes arrive in later weekends; the label says whe
 ```mermaid
 flowchart TB
   client([Client<br/>browser or k6])
-  cdn["Cloudflare<br/>DNS, TLS, edge cache<br/>(Weekend 3)"]:::later
+  cdn["Edge proxy, in place of a CDN<br/>TLS, edge cache, rate limit<br/>(Weekend 3)"]:::later
   lb["nginx load balancer<br/>:8080"]
 
   subgraph apps ["App instances (any language)"]
@@ -504,8 +504,8 @@ readers waited 1.4 s. With the limiter, the flood stored 59 links both times (30
 
 **A 429 isn't free.** Each refused request still costs the app a request and a Redis
 call: 77% CPU at 3,000 refusals/s. A bigger flood would saturate the apps even with
-every request refused, which is why real systems also limit at the edge (nginx, a CDN
-like Cloudflare in Weekend 3), before the app.
+every request refused, which is why real systems also limit at the edge (nginx, a CDN;
+Weekend 3 adds a local edge proxy to measure it), before the app.
 
 Checked on the way:
 

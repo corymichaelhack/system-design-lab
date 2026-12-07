@@ -184,8 +184,8 @@ Full tables: the Results section of the [README](../README.md#results).
   the app instances' clocks don't matter.
 - **The client is the last `X-Forwarded-For` entry.** Our nginx appends the address it
   saw; everything before that came from the client. Trusting exactly one proxy hop is
-  the rule. With Cloudflare in front (Weekend 3), nginx must trust Cloudflare's ranges
-  and take the client from Cloudflare's header instead.
+  the rule. With an edge proxy or CDN in front (Weekend 3), nginx must trust only the
+  edge's addresses and take the client from the edge's header instead.
 - **Fail open when Redis is down.** A broken limiter shouldn't stop all writes. The
   price: no limit during a Redis outage. The `unavailable` metric makes that visible.
 - **Limit before parsing.** Invalid requests count too; a refused one costs one Redis
@@ -224,7 +224,7 @@ Full tables: the Results section of the [README](../README.md#results).
   the apps run out of CPU at ~6,000. In the same VM it would also compete with the apps
   for CPU, which the 1.8x runs showed raises the cost of every request, so every earlier
   number would need rerunning. Revisit when an implementation can pass 8,000 req/s;
-  Weekend 3's test of the deployed version already runs k6 on another machine.
+  the honest fix then is k6 on a separate machine.
 - **`keepalive 32` stays.** 256 removed every reopened connection and saved no CPU.
   A bigger number would only be a setting nobody can explain.
 - **No request coalescing for hot keys.** Measured: an expiring key read 1,000 times/s
@@ -350,7 +350,9 @@ Full tables: the Results section of the [README](../README.md#results).
 
 ## Next: Weekend 3
 
-Deploy the Compose stack to a small VPS behind Cloudflare, add async click tracking (a
-Redis Stream and a worker that writes batched counts) and `GET /{code}/stats`, then load
-test the deployed version and compare it with these laptop numbers. That test runs k6
-on a different machine from the system. See [CHECKLIST.md](../CHECKLIST.md).
+All local, replanned for interview prep (no VPS, no Cloudflare account). Async click
+tracking (a Redis Stream and a worker that writes batched counts) and `GET /{code}/stats`,
+broken on purpose; an edge proxy in place of a CDN (edge caching against click counts,
+rate limiting at the edge, client IPs through two proxies, TLS); injected network latency
+with Toxiproxy; the whole stack on a small CPU and memory budget. Weekend 4 scales the
+data: code generation, sharding, failover. See [CHECKLIST.md](../CHECKLIST.md).
