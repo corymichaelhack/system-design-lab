@@ -188,11 +188,21 @@ Optional (more about the laptop than about design):
 Replaces the original optional Weekend 4. These are the URL-shortener interview staples the
 first three weekends didn't touch, most important first.
 
-- [ ] Code generation. Today: base62 of one Postgres sequence, so one primary hands out every
+- [x] Code generation. Today: base62 of one Postgres sequence, so one primary hands out every
   code and codes are guessable in order. Build and compare random codes with a collision retry,
   ID ranges handed to each instance in advance, and Snowflake-style IDs
+  - `CODE_STRATEGY=sequence|ranges|snowflake|random`; `./scripts/code-generation.sh` compares them
+  - 500 writes/s: ~1 ms each way. Counter calls for 15,000 links: 15,000, 15, 3, 0. A scanner
+    found a link with every guess for sequence and ranges, 13% for Snowflake (knowing its
+    layout), 0 for random. Snowflake codes are 10 characters
+  - Random collisions measured at exactly 1 / (1 − fill): 7 tries per code at 80–90% full.
+    7 characters: 0.03% of writes retry at a billion links. Recommended: random, 7 characters
+    (the default stays `sequence`, so earlier results stay comparable)
+  - Control panel: a "Codes" switch, counter calls/s on the Postgres primary, "Scan for links"
 - [ ] Shard the links table across 3 Postgres containers by code. Add a fourth: how many keys
   move with modulo hashing, and how many with consistent hashing?
+  - Make random codes the default here, and `code` the primary key: the table's id sequence is
+    the last counter left, and with random codes no shard needs a shared one
 - [ ] Failover: promote the replica when the primary dies. How long are writes down, and how
   many confirmed writes are lost with async replication?
 - [ ] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test

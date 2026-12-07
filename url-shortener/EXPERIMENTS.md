@@ -24,7 +24,7 @@ are in the [README's Results](README.md#results).
 
 Settings: `RATE`, `DURATION`, `FAULT_AT`, `FAULT_FOR`, `STEP` (seconds per row), the
 app's switches `CACHE_ENABLED`, `READ_REPLICA_ENABLED`, `RATE_LIMIT_ENABLED`, `DB_POOL`,
-`PUMA_THREADS`, `RUBY_REPLICAS`, the timeouts `REDIS_TIMEOUT` and `DB_STATEMENT_TIMEOUT`, Redis's memory limit `CACHE_MAXMEMORY` (3mb holds
+`PUMA_THREADS`, `RUBY_REPLICAS`, the timeouts `REDIS_TIMEOUT` and `DB_STATEMENT_TIMEOUT`, how codes are made `CODE_STRATEGY`, Redis's memory limit `CACHE_MAXMEMORY` (3mb holds
 ~8,500 of the 100,000 codes), and the traffic's shape: `HOT_SHARE` percent of reads go
 to the `HOT_KEYS` hottest codes (default 1% of them). For example:
 
@@ -118,6 +118,8 @@ stay in history: keeping a buggy path alive behind a switch costs more than a ch
 | Edge takedown | Does a link taken down at the origin stop redirecting at the edge? | Expire a cached link in Postgres, `DEL` its Redis key, request it at `:8081`; then `./scripts/edge-purge.sh CODE` | No: `X-Cache: HIT`, 302, while the origin said 404. After the purge: 404 | [The edge](README.md#the-edge-a-second-nginx-in-place-of-a-cdn) |
 | `slow-redis` | Redis is slow, not down: does the breaker notice? | `REDIS_TIMEOUT=0.5 ./scripts/experiment.sh slow-redis` (the old timeout), then `./scripts/experiment.sh slow-redis` | 0.5 s: no call failed, the breaker never opened, reads fell to 0; nginx marked all 3 instances down: 43,219 instant 502s, 27% errors. 50 ms: each breaker opened within ~5 s, the replica took the reads, 0 errors, p99 2.7 ms | [Slow dependencies](README.md#break-it-slow-dependencies) |
 | `lock-writes` | Do writes stuck on a lock take every thread, and stall reads the cache could answer? | `DB_STATEMENT_TIMEOUT=0 ./scripts/experiment.sh lock-writes` (no limit), then `./scripts/experiment.sh lock-writes` | No limit: all 15 threads held a stuck insert within a second, reads fell to 0 for 25 s, 15 writes saved after their clients got errors. 200 ms: the 597 writes got 503, reads untouched (p99 1.9 ms) | [Slow dependencies](README.md#break-it-slow-dependencies) |
+| Code generation | How do sequence, ranges, Snowflake and random codes compare? | `./scripts/code-generation.sh` (`WRITE_RATE`, `DURATION`; or name some strategies) | Writes ~1 ms with all four. Counter calls for 15,000 links: 15,000, 15, 3, 0. A scanner walked sequence and ranges codes (1,000 of 1,000 guesses); Snowflake 13% knowing the layout; random 0. Snowflake codes 10 characters | [Code generation](README.md#code-generation-four-ways-to-make-a-code) |
+| Random code collisions | How many tries does a random code take as the space fills? | `docker compose run --rm --no-deps -T -v ./scripts/code_collisions.rb:/code_collisions.rb:ro ruby ruby /code_collisions.rb 3 0.9` | Exactly 1 / (1 − fill): 1.05 tries at 0–10% full, 7.01 at 80–90% (math 6.93) | [Code generation](README.md#code-generation-four-ways-to-make-a-code) |
 
 ## Add an experiment
 

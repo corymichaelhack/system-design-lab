@@ -1,5 +1,5 @@
-require_relative "base62"
 require_relative "circuit_breaker"
+require_relative "code_generators"
 require_relative "link"
 require_relative "pg_pool"
 
@@ -9,11 +9,13 @@ require_relative "pg_pool"
 # Writes go to the primary. Lookups go to the read replica when there is one, and
 # to the primary when the replica doesn't have the link or can't be reached.
 class UrlStore
-  def initialize(primary:, replica: nil,
+  # codes: how a new link gets its code (CodeGenerators); base62 of a sequence by default.
+  def initialize(primary:, replica: nil, codes: SequenceCodes.new,
                  replica_breaker: CircuitBreaker.new(threshold: 3, cooldown: 5),
                  log: ->(message) { warn(message) })
     @primary = primary
     @replica = replica
+    @codes = codes
     @replica_breaker = replica_breaker
     @log = log
   end
@@ -24,17 +26,11 @@ class UrlStore
     pools.transform_values { |pool| { size: pool.size, available: pool.available } }
   end
 
-  # Steps 1-3 of "Code generation" in CONTRACT.md. Never retried: see PgPool#with.
+  # "Code generation" in CONTRACT.md. Never retried if the connection breaks: see
+  # PgPool#with. (RandomCodes tries another code after a collision, which is
+  # safe: the INSERT that collided stored nothing.)
   def create(long_url)
-    @primary.with do |conn|
-      id = conn.exec("SELECT nextval('urls_id_seq')").getvalue(0, 0).to_i
-      code = Base62.encode(id)
-      conn.exec_params(
-        "INSERT INTO urls (id, code, long_url) VALUES ($1, $2, $3)",
-        [id, code, long_url]
-      )
-      code
-    end
+    @primary.with { |conn| @codes.insert(conn, long_url) }
   end
 
   # Returns the long URL, or nil if the code is unknown or expired.

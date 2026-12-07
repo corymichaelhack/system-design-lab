@@ -29,7 +29,18 @@ class Shortener < Sinatra::Base
     # READ_REPLICA_ENABLED=false sends lookups to the primary, for comparisons.
     replica_url = ENV["DATABASE_REPLICA_URL"] if ENV.fetch("READ_REPLICA_ENABLED", "true") == "true"
     replica = replica_url && new_pool.call(replica_url, "replica")
-    store = UrlStore.new(primary: primary, replica: replica)
+    # How new links get their codes: sequence (the default), ranges, snowflake or
+    # random (CONTRACT.md, "Code generation"). CODE_LENGTH is for random codes.
+    strategy = ENV.fetch("CODE_STRATEGY", "sequence")
+    Metrics::CODE_COUNTER_CALLS.init_label_set(strategy: strategy)
+    Metrics::CODE_COLLISIONS.init_label_set(strategy: strategy)
+    codes = CodeGenerators.build(
+      strategy,
+      length: Integer(ENV.fetch("CODE_LENGTH", "7")),
+      on_counter: -> { Metrics::CODE_COUNTER_CALLS.increment(labels: { strategy: strategy }) },
+      on_collision: -> { Metrics::CODE_COLLISIONS.increment(labels: { strategy: strategy }) }
+    )
+    store = UrlStore.new(primary: primary, replica: replica, codes: codes)
 
     cache_enabled = ENV.fetch("CACHE_ENABLED", "true") == "true"
     rate_limit_enabled = ENV.fetch("RATE_LIMIT_ENABLED", "true") == "true"

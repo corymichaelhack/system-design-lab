@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The lab's control panel: the architecture as a diagram you can click.
 
-    python3 panel/server.py        # then open http://localhost:8090
+    python3 panel/server.py        # from url-shortener/; then open http://localhost:8090
     Ctrl-C                         # stops it and puts normal settings back
 
 Click a box to break that part (stop Redis, restart Postgres, kill an app
@@ -54,6 +54,7 @@ SWITCHES = {
     "RUBY_REPLICAS": ["3", "2", "1"],
     "RATE_LIMIT_ENABLED": ["false", "true"],
     "CACHE_MAXMEMORY": ["256mb", "3mb"],  # 3mb holds ~8,700 of the 100,000 codes
+    "CODE_STRATEGY": ["sequence", "random", "ranges", "snowflake"],  # CONTRACT.md, "Code generation"
 }
 RATES = [500, 1000, 2000, 3000, 5000]
 HOT_SHARES = [0, 90]
@@ -63,10 +64,11 @@ def log(message):
     print(f"{datetime.now():%H:%M:%S}  {message}", flush=True)
 
 
-def run(*command, timeout=180, env=None):
+def run(*command, timeout=180, env=None, stdin=None):
     """Runs one command from the url-shortener folder. Returns (ok, output)."""
     try:
-        done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=timeout, env=env)
+        done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=timeout, env=env,
+                              input=stdin)
     except subprocess.TimeoutExpired:
         return False, f"timed out after {timeout} s"
     output = (done.stdout + done.stderr).strip()
@@ -203,7 +205,24 @@ QUERIES = {
     "pool_wait": '1000 * histogram_quantile(0.99, sum by (le) (rate(db_pool_wait_seconds_bucket[10s])))',
     # Redis answers reads but refuses writes when it is out of memory.
     "refused": 'sum(rate(cache_writes_total{result="refused"}[10s]))',
+    # How new codes are made: round trips to a shared id counter, and random codes already taken.
+    "counter_calls": 'sum(rate(code_counter_calls_total[10s]))',
+    "collisions": 'sum(rate(code_collisions_total[10s]))',
 }
+
+# The newest links, from the replica. Not ORDER BY created_at: it has no index,
+# so that reads the whole table (~40 ms) on every poll. Each strategy's ids live
+# in their own range (sequence and random below 10^10, ranges from 10^10,
+# Snowflake from 10^15), so the newest of each range come from the primary-key
+# index in well under a millisecond.
+NEWEST_CODES = """
+SELECT code FROM (
+  (SELECT code, created_at FROM urls WHERE id < 10000000000 ORDER BY id DESC LIMIT 20)
+  UNION ALL (SELECT code, created_at FROM urls WHERE id >= 10000000000 AND id < 1000000000000000 ORDER BY id DESC LIMIT 20)
+  UNION ALL (SELECT code, created_at FROM urls WHERE id >= 1000000000000000 ORDER BY id DESC LIMIT 20)
+) newest WHERE created_at > now() - interval '1 minute' ORDER BY created_at DESC LIMIT 20
+"""
+CODE = re.compile(r"[0-9a-zA-Z]{1,16}")
 
 
 class Inside:
@@ -212,6 +231,7 @@ class Inside:
         self.history = deque(maxlen=HISTORY // 2)
         self.containers = {}  # service or container name -> details
         self.latest = {}
+        self.codes = []  # the newest links' codes, newest first
 
     def poll(self):
         containers = self.read_containers()
@@ -230,10 +250,14 @@ class Inside:
         numbers["keys"] = int(lines[0]) if lines and lines[0].isdigit() else None
         numbers["mem_used"] = int(memory["used_memory"]) if "used_memory" in memory else None
         numbers["mem_max"] = int(memory["maxmemory"]) if "maxmemory" in memory else None
+        ok, out = run("docker", "compose", "exec", "-T", "db-replica", "psql", "-U", "app", "-d", "shortener",
+                      "-Atc", NEWEST_CODES, timeout=5)
+        codes = [c for c in out.split() if CODE.fullmatch(c)] if ok else []
         numbers["t"] = int(time.time())
         with self.lock:
             self.containers = containers
             self.latest = numbers
+            self.codes = codes
             self.history.append(numbers)
 
     @staticmethod
@@ -262,7 +286,7 @@ class Inside:
     def snapshot(self):
         with self.lock:
             return {"containers": list(self.containers.values()), "latest": self.latest,
-                    "history": list(self.history)}
+                    "history": list(self.history), "codes": self.codes}
 
 
 def poll_forever(inside, stopping):
@@ -285,6 +309,7 @@ class Lab:
         self.k6 = None
         self.load = None  # {"rate": ..., "hot_share": ..., "since": ...}
         self.events = deque(maxlen=50)
+        self.inside = None  # set in main(): the scan reads the newest codes from it
 
     # Each action: (label, what to watch, function returning (ok, output)).
     def actions(self, target):
@@ -298,6 +323,9 @@ class Lab:
                  lambda: run("docker", "compose", "exec", "-T", "cache", "redis-cli", "FLUSHALL")),
             ],
             "db": [
+                ("scan", "Scan for links", "A scanner tries the next 5 numbers after each of the 20 newest codes. "
+                 "Sequence and ranges: most guesses find a link. Random: none. Snowflake: the result says.",
+                 self.scan),
                 ("restart", "Restart the primary", "Writes fail for a few seconds (503), then recover without restarting the apps.",
                  lambda: run("docker", "compose", "restart", "--no-deps", "db")),
                 ("stop", "Stop the primary", "Writes get 503 with Retry-After; reads carry on from the cache and replica.",
@@ -322,6 +350,12 @@ class Lab:
                  lambda: run("docker", "start", target)),
             ]
         return []
+
+    def scan(self):
+        """scripts/code_scan.rb in an app container, from the newest codes."""
+        codes = self.inside.snapshot()["codes"] if self.inside else []
+        return run("docker", "compose", "exec", "-T", "ruby", "ruby", "-", self.settings["CODE_STRATEGY"], *codes,
+                   stdin=(ROOT / "scripts" / "code_scan.rb").read_text(), timeout=30)
 
     def apply_settings(self, settings):
         self.settings = settings
@@ -356,7 +390,7 @@ class Lab:
             self.k6, self.load = None, None
         return self.load
 
-    def perform(self, label, function, watch=""):
+    def perform(self, label, function, watch="", show_output=False):
         """Runs one action in the background. False if another is still running."""
         with self.lock:
             if self.busy:
@@ -372,7 +406,7 @@ class Lab:
                 ok, output = False, str(e)
             took = time.time() - started
             self.events.appendleft({"t": int(started), "label": label, "ok": ok, "took": round(took, 1),
-                                    "output": output[-400:], "watch": watch})
+                                    "output": output[-400:], "watch": watch, "show_output": show_output})
             log(f"{label}: {'done' if ok else 'FAILED'} in {took:.1f} s{'' if ok else ' - ' + output[-200:]}")
             with self.lock:
                 self.busy = None
@@ -475,7 +509,8 @@ class Handler(BaseHTTPRequestHandler):
             _, label, watch, function = match[0]
             if target.startswith("url-shortener-ruby-"):
                 label = label.replace("this instance", f"app {target.rsplit('-', 1)[1]}")
-            started = lab.perform(label, function, watch)
+            # The scan's answer is its output; other actions show theirs only on failure.
+            started = lab.perform(label, function, watch, show_output=action == "scan")
         elif self.path == "/api/settings":
             settings = {key: str(body.get(key, lab.settings[key])) for key in SWITCHES}
             bad = [key for key, value in settings.items() if value not in SWITCHES[key]]
@@ -525,6 +560,7 @@ def main():
                          (poll_forever, (inside, stopping))):
         threading.Thread(target=target, args=args, daemon=True).start()
 
+    lab.inside = inside
     Handler.lab, Handler.traffic, Handler.inside = lab, traffic, inside
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     server.daemon_threads = True

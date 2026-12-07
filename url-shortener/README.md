@@ -124,10 +124,14 @@ url-shortener/
   scripts/edge-tls.sh     what a TLS handshake costs, with and without keep-alive
   scripts/tls_timing.rb   one request at a time to the edge, timed step by step (edge-tls.sh)
   scripts/experiment.sh  break-it experiments, one command each (EXPERIMENTS.md)
+  scripts/code-generation.sh  compares the ways to make codes (CODE_STRATEGY)
+  scripts/code_report.rb      what one strategy made: lengths, a scanner's hits (code-generation.sh)
+  scripts/code_collisions.rb  random codes filling their space: tries per code against the math
   scripts/timeline.py  what users saw and what happened inside, in 5 s rows
   load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
   load/abuse.js        k6 abuse test: normal reads plus one client flooding POST /shorten
   load/tls.js          k6 reads through the edge, HTTP or HTTPS, with or without keep-alive
+  load/writes.js       k6 writes only, at a fixed rate (code-generation.sh)
   load/warm.js         reads every code once, so experiments start from a warm cache
   EXPERIMENTS.md       every experiment: its question, how to rerun it, what we found
   panel/               the control panel: the architecture as a diagram you can click
@@ -191,14 +195,17 @@ so it uses the same base62 encoder as the app.
 ## Control panel
 
 ```sh
-python3 panel/server.py      # then open http://localhost:8090; Ctrl-C to stop
+python3 panel/server.py      # from url-shortener/; then open http://localhost:8090; Ctrl-C to stop
+# From the repo root: python3 url-shortener/panel/server.py
 ```
 
 The architecture as a diagram, with what users see updating every second. Start
 some load, then click a box: stop Redis, restart Postgres, kill an app instance.
 The design switches change the setup (cache off, a smaller DB pool, a 3 MB cache),
-and "Which codes" sends 90% of reads to 1% of the codes. Redis turns amber when it's
-up but refusing writes (out of memory). Every action is also
+and "Which codes" sends 90% of reads to 1% of the codes. "Codes" switches
+`CODE_STRATEGY`; click the Postgres primary for its newest codes and "Scan for
+links" ([code generation](#code-generation-four-ways-to-make-a-code)). Redis turns
+amber when it's up but refusing writes (out of memory). Every action is also
 marked on the Grafana dashboard. Ctrl-C stops the load and puts normal settings and
 every service back.
 
@@ -1029,3 +1036,99 @@ each run with the old setting and then the new one:
   the lock. More writes, or a longer timeout, could still crowd out reads. A cap on
   concurrent writes per instance (a semaphore, or separate thread pools) protects reads
   whatever the timeout.
+
+### Code generation: four ways to make a code
+
+Every code so far was base62 of one Postgres sequence. That's fine on one
+database, but every write asks that one primary for its id, which becomes the
+problem once links are sharded across databases. And anyone with one code can walk
+to the next. `CODE_STRATEGY` switches between four ways
+([CONTRACT.md](CONTRACT.md#code-generation)):
+
+`./scripts/code-generation.sh`: 500 writes/s for 30 s per strategy, through the
+load balancer, 3 instances:
+
+| `CODE_STRATEGY` | Round trips to a shared counter | Code length | Write p50 / p99 | Scanner's guesses that found a link | Ids lost |
+| --- | --- | --- | --- | --- | --- |
+| `sequence` | 15,000: one per link | 6 | 0.9 / 2.6 ms | 1,000 of 1,000 | 0 |
+| `ranges` | **15**: one per 1,000 | 6 | 1.0 / 2.2 ms | 1,000 of 1,000 | 5 |
+| `snowflake` | **3**: one per process | **10** | 0.9 / 2.2 ms | 0 of 1,000; **400 of 3,000** knowing the layout | 0 |
+| `random` | **0** | 7 | 1.0 / 2.0 ms | 0 of 1,000 | 0 |
+
+The scanner knows 200 real codes and tries the next 5 numbers after each.
+
+- **What differs is coordination, not speed.** Writes took ~1 ms at p50 with every
+  strategy; the sequence's extra round trip (~0.1 ms) disappears in that. What
+  differs is how often a write must ask one shared counter: for every link, every
+  1,000, once per process, or never. On one database that costs nothing. With links
+  sharded across databases, the counter is the one thing every shard still shares:
+  a single point of failure, and the hot spot for every write.
+- **Consecutive codes can be walked.** With 200 known codes, every one of the
+  scanner's 1,000 guesses found a link, with `sequence` and with `ranges`: a block
+  is consecutive too. Anyone can list every link, including ones meant to be
+  unlisted.
+- **Snowflake ids give away more than they seem to.** The simple scan found nothing,
+  but each id says when and on which worker it was made. A scanner that tries the
+  next 5 ms for each of the 3 workers it has seen, counter 0, found a link with 400
+  of 3,000 guesses (13%). The math agrees: each worker made 500 / 3 / 1,000 = 0.17
+  ids per ms, so a given worker and millisecond was used with probability
+  1 − e^−0.17 = 15%. The busier the service, the better the guesses. And the codes
+  are 10 characters, long for a short link. Snowflake is for ids that must sort by
+  time (posts, orders), not for codes people type.
+- **Ranges trade gaps for fewer calls:** 15 calls for 15,000 links. An instance that
+  stops loses what's left of its block: 5 ids here, where the blocks happened to be
+  nearly used up, and up to 999 per instance per stop. Ids are cheap, so that costs
+  nothing that matters. Codes from different instances are out of order.
+- **Random codes need no counter, only the unique index.** Each INSERT checks it
+  (`ON CONFLICT DO NOTHING`): 0 collisions in 15,000 7-character codes, as expected
+  with 15,000 of 3.5 trillion taken. In a database sharded by code, that check runs
+  on the shard that holds the code, so nothing is shared at all.
+
+**Try it in the [control panel](#control-panel).** Start the load (it writes 1 link
+per 100 reads), set "Codes", and Apply. The Postgres primary shows the calls to the
+shared id counter per second, with a chart under it. Click the primary for its
+newest codes, then "Scan for links": it tries the next 5 numbers after each of the
+20 newest. At 2,000 reads/s:
+
+| "Codes" | Counter calls/s | Newest codes | Scan |
+| --- | --- | --- | --- |
+| `sequence` | 19.8 | `102VeM 102VeL 102VeK` | 100 of 100 |
+| `ranges` | 0 (one call per 1,000) | `aUL5BJ aUL5BI aUL5BH` | 100 of 100 |
+| `snowflake` | 0 | `97NMFdK90s 97NMEZgAj6 97NMELmdRS` | 0 of 100; 0 of 300 knowing the layout |
+| `random` | 0 | `90zXvls JJ43teh 39ZYPoY` | 0 of 100 |
+
+The layout-aware scan found nothing here because the panel writes only 20 links/s:
+each worker used ~0.7% of its milliseconds, against 15% at 500 writes/s. The
+busier the service, the better the guesses. The switch is a setting: links keep
+the codes they were made with, and every kind still redirects after a switch back.
+
+**Collisions follow 1 / (1 − fill).** `scripts/code_collisions.rb` fills a scratch
+table with 3-character random codes (238,328 possible) to 90%:
+
+| Fill | Tries per code, measured | Math: 1 / (1 − fill), averaged |
+| --- | --- | --- |
+| 0–10% | 1.05 | 1.05 |
+| 20–30% | 1.34 | 1.34 |
+| 40–50% | 1.83 | 1.82 |
+| 60–70% | 2.87 | 2.88 |
+| 70–80% | 4.04 | 4.05 |
+| 80–90% | 7.01 | 6.93 |
+
+214,495 codes took 550,075 tries. For real lengths, a try collides with probability
+links stored / 62^length:
+
+| Length | Codes possible | At 1 billion links | At 10 billion | Links before even odds of a first collision |
+| --- | --- | --- | --- | --- |
+| 6 | 5.7 × 10^10 | 1.8% | 18% | 280,610 |
+| 7 | 3.5 × 10^12 | 0.03% | 0.28% | 2,209,524 |
+| 8 | 2.2 × 10^14 | 0.0005% | 0.005% | 17,397,806 |
+
+The first collision comes early (the birthday problem): two of 2.2 million
+7-character codes are likely to match. So codes cut from a hash of the URL, with no
+uniqueness check, will collide well before the space is full. A collision that
+costs one retry is harmless.
+
+**What I'd choose: random 7-character codes.** No shared counter, nothing to walk,
+and 0.03% of writes retry at a billion links. Ranges if codes must be as short as
+possible and being walkable is acceptable; Snowflake if ids must sort by time and
+length doesn't matter.

@@ -94,6 +94,8 @@ after a deploy would be invisible. Histogram buckets start at 0.25 ms:
 
 ## Code generation
 
+The default, `CODE_STRATEGY=sequence`:
+
 1. Reserve an id: `SELECT nextval('urls_id_seq')`.
 2. Encode it in base62, most significant digit first, with this alphabet:
    `0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ`
@@ -103,8 +105,19 @@ The sequence starts at 62^5 (916132832), so the first code is `100000` and every
 code is at least 6 characters. All implementations must produce the same code for
 the same id.
 
-Trade-off to remember: sequential ids make codes guessable. Random codes or a
-pre-generated key pool fix that at the cost of an extra read or more moving parts.
+`CODE_STRATEGY` switches to another way of making codes, to compare them
+(`./scripts/code-generation.sh`; results in the README). An implementation that
+offers one must make codes the same way:
+
+| `CODE_STRATEGY` | How | Round trips to a shared counter | Codes |
+| --- | --- | --- | --- |
+| `sequence` (default) | Steps 1-3 above | One per link | 6 characters for the first 56 billion; consecutive |
+| `ranges` | `SELECT nextval('url_id_blocks')` reserves ids N to N+999 (that sequence counts in thousands, from 10^10). Hand them out in order from memory, then reserve another block. Steps 2-3 | One per 1,000 links per instance | 6 characters; an instance that stops loses the rest of its block |
+| `snowflake` | id = (milliseconds since 2026-01-01T00:00:00Z) << 22 \| worker << 12 \| counter. The worker is `nextval('snowflake_workers') % 1024`, taken once per process on its first write. The counter starts at 0 each millisecond; after 4,096 ids in one, wait for the next. If the clock steps back up to 10 ms, wait until it passes the last id's time; further back, refuse (500). Steps 2-3 | One per process | 10 characters (11 from May 2032); ordered by time |
+| `random` | `CODE_LENGTH` (6-16, default 7) characters from the base62 alphabet, from a cryptographically secure generator. `INSERT INTO urls (code, long_url) VALUES ($1, $2) ON CONFLICT (code) DO NOTHING RETURNING id`; no row back means the code was taken: try another, up to 5 times in all, then answer 500 | None | `CODE_LENGTH` characters; no order to guess |
+
+The sequences for `ranges` and `snowflake` are in
+[db/init/005_code_generation.sql](db/init/005_code_generation.sql).
 
 ## Reading from the replica
 
@@ -283,6 +296,8 @@ still reaches the origin directly.
 | `DATABASE_REPLICA_URL` | `postgres://app:app@db-replica:5432/shortener` | Read replica connection |
 | `READ_REPLICA_ENABLED` | `true` | `false` sends lookups to the primary, for before/after load tests |
 | `REDIS_URL` | `redis://cache:6379` | Redis connection |
+| `CODE_STRATEGY` | `sequence` | How new links get their codes: `sequence`, `ranges`, `snowflake` or `random` (see [Code generation](#code-generation)) |
+| `CODE_LENGTH` | `7` | Characters in a random code (6-16); `random` only |
 | `REDIS_TIMEOUT` | `0.05` | Seconds a Redis call (connect, read or write) may take before it fails; both Redis connections |
 | `DB_STATEMENT_TIMEOUT` | `0.2` | Seconds a Postgres statement may run before Postgres cancels it and the app answers 503; `0` for no limit |
 | `BASE_URL` | `http://localhost:8080` | Prefix for `short_url` |
