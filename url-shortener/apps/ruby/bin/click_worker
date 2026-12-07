@@ -1,0 +1,132 @@
+#!/usr/bin/env ruby
+# The click worker: counts click events from the queue Redis into Postgres, one
+# batch at a time (ClickCounter). Runs as its own Compose service, click-worker:
+#
+#   docker compose logs -f click-worker
+#
+# Settings (environment):
+#   CLICKS_REDIS_URL   the queue Redis, e.g. redis://queue:6379
+#   DATABASE_URL       the primary; counts are writes
+#   CLICK_WORKER_NAME  its consumer name in the group; keep it the same across restarts,
+#                      so a restarted worker finds what it read but never acknowledged
+#   CLICK_BATCH        events per batch, at most (default 1000)
+#   CLICK_LINGER       seconds to wait after a batch that wasn't full, so batches grow
+#                      (default 0.5); the counts trail the clicks by about this much
+#   METRICS_PORT       where Prometheus scrapes /metrics (default 9394)
+#
+# Signals: TERM or INT finish the batch, then stop. USR1 is fault injection for the
+# crash-mid-batch experiment: the worker exits right after its next commit, before
+# acknowledging that batch. The restarted worker finds the batch still pending and,
+# from click_progress, knows it was counted: it acknowledges it without recounting.
+$stdout.sync = true
+$stderr.sync = true
+
+require "socket"
+require "redis-client"
+require "prometheus/client"
+require "prometheus/client/formats/text"
+require_relative "../lib/click_counter"
+require_relative "../lib/pg_pool"
+
+name = ENV.fetch("CLICK_WORKER_NAME", "counter-1")
+batch = Integer(ENV.fetch("CLICK_BATCH", "1000"))
+linger = Float(ENV.fetch("CLICK_LINGER", "0.5"))
+redis_config = RedisClient.config(url: ENV.fetch("CLICKS_REDIS_URL"),
+                                  connect_timeout: 1, read_timeout: 2, write_timeout: 2)
+
+# --- Metrics -----------------------------------------------------------------------
+registry = Prometheus::Client::Registry.new
+counted = registry.counter(:click_events_counted_total, docstring: "Click events added into Postgres")
+rows_written = registry.counter(:click_rows_written_total,
+                        docstring: "Rows upserted into click_counts; events counted / rows written = what batching saves")
+failures = registry.counter(:click_batch_failures_total,
+                            docstring: "Batches that failed; their events are read again and retried")
+batch_seconds = registry.histogram(:click_batch_seconds, docstring: "Time to write one batch to Postgres and acknowledge it",
+                                                         buckets: [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5])
+# How far behind the worker is (events waiting, the oldest one's age) is measured
+# outside it, by queue-exporter: a worker that reports its own backlog stops
+# reporting it when it dies, which is exactly when the backlog grows.
+
+Thread.new do
+  server = TCPServer.new("0.0.0.0", Integer(ENV.fetch("METRICS_PORT", "9394")))
+  loop do
+    client = server.accept
+    begin
+      while (line = client.gets) && line != "\r\n"; end # skip the request; every path gets the metrics
+      body = Prometheus::Client::Formats::Text.marshal(registry)
+      client.write("HTTP/1.1 200 OK\r\nContent-Type: #{Prometheus::Client::Formats::Text::CONTENT_TYPE}\r\n" \
+                   "Content-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
+    rescue StandardError => e
+      warn "click worker: metrics request failed (#{e.class}: #{e.message})"
+    ensure
+      client.close
+    end
+  end
+end
+
+# --- The loop ------------------------------------------------------------------------
+stopping = false
+%w[TERM INT].each { |signal| trap(signal) { stopping = true } } # finish the batch, then stop
+crash_after_commit = false
+trap("USR1") { crash_after_commit = true }
+
+# A run of full batches means the worker was behind. When it ends, log how big the
+# backlog was and how fast the worker got through it.
+backlog = { events: 0, batches: 0, started: nil }
+clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+
+counter = ClickCounter.new(
+  redis: redis_config.new_client,
+  db: PgPool.new(ENV.fetch("DATABASE_URL"), size: 1),
+  consumer: name, batch: batch, linger: linger,
+  on_commit: lambda do |events|
+    next unless crash_after_commit
+
+    warn "click worker: USR1: crashing after committing a batch of #{events} clicks, before acknowledging it"
+    # Exit now, running no cleanup, as a crash would. (Not SIGKILL to itself: the
+    # worker is PID 1 in its container, and Linux ignores that.)
+    Process.exit!(137)
+  end,
+  on_batch: lambda do |events:, rows:, seconds:|
+    counted.increment(by: events)
+    rows_written.increment(by: rows)
+    batch_seconds.observe(seconds)
+    if events >= batch
+      backlog[:started] ||= clock.call - seconds
+      backlog[:events] += events
+      backlog[:batches] += 1
+    else
+      if backlog[:batches] >= 10
+        took = clock.call - backlog[:started]
+        puts format("click worker: caught up: %<events>d events in %<batches>d batches, %<took>.2f s (%<rate>d events/s)",
+                    events: backlog[:events] + events, batches: backlog[:batches] + 1, took: took,
+                    rate: (backlog[:events] + events) / took)
+      end
+      backlog = { events: 0, batches: 0, started: nil }
+    end
+  end
+)
+
+begin
+  counter.setup
+rescue RedisClient::Error => e
+  warn "click worker: queue Redis not ready (#{e.message}); retrying"
+  sleep 1
+  retry unless stopping
+end
+puts "click worker #{name}: counting batches of up to #{batch} events, waiting #{linger} s after one that isn't full"
+
+failing = false
+until stopping
+  begin
+    counter.run_once
+    puts "click worker: batches succeed again" if failing
+    failing = false
+  rescue RedisClient::Error, PgPool::Unavailable, PG::Error => e
+    failures.increment
+    warn "click worker: batch failed (#{e.class}: #{e.message.lines.first&.strip}); retrying every second" unless failing
+    failing = true
+    sleep 1
+  end
+end
+puts "click worker: stopped"

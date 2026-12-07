@@ -29,6 +29,29 @@ Parse the body as JSON even if the `Content-Type` header is missing or different
 Why 302 and not 301: browsers cache a 301 forever, so repeat clicks would never
 reach us and click analytics would undercount.
 
+With `EDGE_CACHE_SECONDS` above 0, a 302 also carries
+`Cache-Control: public, max-age=0, s-maxage=N`, so the edge (see [The edge](#the-edge))
+may answer it for N seconds and browsers still ask every time. N is
+`EDGE_CACHE_SECONDS`, capped at how long the answer stays true: the time left until
+the link's `expires_at`, or for an answer from Redis, its key's remaining TTL (`PTTL`,
+sent in the same round trip as the `GET`; that TTL never outlives the link). Under 1
+second: no header. A redirect the edge answers never reaches the app, so its click
+isn't counted.
+
+Each 302 also records a click (see [Click tracking](#click-tracking)). Recording never
+changes the response: a click that can't be recorded is dropped, not an error.
+
+### `GET /{code}/stats`
+
+| Response | When |
+| --- | --- |
+| `200 OK`, body `{"code": "102Elw", "clicks": 3, "last_click_at": "2026-12-07T13:04:26.349Z"}` | The code exists and hasn't expired. Before its first click: `"clicks": 0, "last_click_at": null` |
+| `404 Not Found` | Unknown or expired code, or not a possible code |
+| `503 Service Unavailable`, as for `POST /shorten` | The database that must answer can't be reached |
+
+Read like a redirect: the replica first, the primary if the replica doesn't have the
+code yet. Never cached. The counts trail the real clicks by about one worker batch.
+
 ### `GET /healthz`
 
 `200 OK`, body `ok`. Used by Docker and nginx health checks.
@@ -55,14 +78,16 @@ Grafana dashboard covers all of them:
 | `db_pool_wait_seconds` | histogram | `pool` | Time a request waited for a free connection; buckets from 10 µs to 5 s |
 | `cache_lookups_total` | counter | `result` | Redis lookups for `GET /{code}`: `hit`, `negative_hit`, `miss`, or `unavailable` (Redis down, read from Postgres) |
 | `cache_writes_total` | counter | `result` | Cache fills after a miss: `stored`, `refused` (Redis answered with an error, usually out of memory), or `unavailable` (Redis didn't answer). Not counted when the lookup already found Redis down |
+| `clicks_total` | counter | `result` | Redirects recorded as click events: `queued`, `refused` (the queue Redis answered with an error, usually full), or `unavailable` (it didn't answer) |
 | `rate_limit_checks_total` | counter | `result` | Rate limit checks for `POST /shorten`: `allowed`, `limited` (answered 429), or `unavailable` (Redis down, not limiting) |
 
 `route` is the route pattern (`GET /:code`), never the real path: one label value
 per code would create a time series per link.
 
 At startup, create these series at 0: `http_requests_total` for `GET /:code` with
-`302`, `404`, `500`, `503` and `POST /shorten` with `201`, `400`, `429`, `500`, `503`,
-and `cache_lookups_total`, `cache_writes_total` and `rate_limit_checks_total` for every `result`. A series that first appears at 1 has no
+`302`, `404`, `500`, `503`, `GET /:code/stats` with `200`, `404`, `500`, `503` and
+`POST /shorten` with `201`, `400`, `429`, `500`, `503`, and `cache_lookups_total`,
+`cache_writes_total`, `clicks_total` and `rate_limit_checks_total` for every `result`. A series that first appears at 1 has no
 earlier sample, so `rate()` and `increase()` miss that first request: the first 503s
 after a deploy would be invisible. Histogram buckets start at 0.25 ms:
 `0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5`.
@@ -109,7 +134,13 @@ restarts. So:
    a retry would store the link twice. Answer 503 and let the client decide.
 4. **Connect timeout: 2 s.** Without one, a database host that doesn't answer holds
    the request for the operating system's TCP timeout, a minute or more.
-5. If the database still can't be reached, answer **503** with `Retry-After: 1`
+5. **Statement timeout: `DB_STATEMENT_TIMEOUT` (default 0.2 s).** Set it on the session
+   (`statement_timeout`), so Postgres cancels the statement itself and the connection
+   stays usable. Without one, a statement stuck behind a lock holds its connection and
+   its request thread for as long as the lock lasts. A cancelled statement is treated
+   like an unreachable database (rule 6), and never repeated: the next try would most
+   likely wait just as long.
+6. If the database still can't be reached, answer **503** with `Retry-After: 1`
    (not 500: the failure is temporary and not a bug in the app).
 
 ## Caching
@@ -126,7 +157,9 @@ share one cache:
   so floods of bad codes don't all reach Postgres.
 - **Write:** after inserting a link, `DEL` its key, clearing any cached "not found".
 - **Anything that changes or expires a link in Postgres must `DEL` its key**, or the
-  cache keeps serving the old answer until the TTL runs out. With a read replica,
+  cache keeps serving the old answer until the TTL runs out. With the edge caching
+  redirects, also purge it at the edge (`./scripts/edge-purge.sh CODE`), or it keeps
+  redirecting for up to `EDGE_CACHE_SECONDS`. With a read replica,
   delete the key only once the replica has the change: a read in between would copy
   the replica's old row straight back into the cache.
 - Redis runs as a cache: `maxmemory 256mb`, `allkeys-lru` eviction, no persistence.
@@ -134,6 +167,10 @@ share one cache:
   answer normally; never return a 500 because of the cache. After 3 failures in a row,
   skip Redis for 5 seconds (circuit breaker), then try again. Log when that starts and
   stops, not on every request.
+- **A slow call is a failed call.** Every Redis call (connect, read, write) gives up after
+  `REDIS_TIMEOUT` (default 0.05 s; Redis normally answers in under 1 ms). The breaker
+  counts only failures, so with a long timeout a slow Redis never trips it, and every
+  request waits.
 
 ## Rate limiting
 
@@ -142,7 +179,9 @@ every implementation so they share one limit:
 
 - **Client IP: the last address in `X-Forwarded-For`**, the one our nginx appends.
   Earlier entries were sent by the client and can be forged. With no header (a request
-  that didn't come through nginx), use the connection's address. Don't use a framework's
+  that didn't come through nginx), use the connection's address. Through the edge,
+  nginx appends the client the edge saw, not the edge itself: it trusts the edge's
+  `X-Forwarded-For` from the edge's address only (`set_real_ip_from 172.30.250.10`). Don't use a framework's
   "client IP" helper unless it's configured to trust exactly one proxy: Rack's skips
   private addresses, and here every real client arrives from Docker's `172.18.0.1`.
 - **Bucket:** key `ratelimit:shorten:{ip}`, a hash `{tokens, at}`. It holds up to
@@ -156,8 +195,85 @@ every implementation so they share one limit:
 - **Time comes from Redis** (`TIME` inside the script), so app clocks don't matter.
 - **The key expires** after `ceil(burst / rate)` seconds, when the bucket would be full
   again anyway, so Redis only holds recent clients.
+- **Through the edge, a flood is cut down first:** the edge passes at most 10 writes a
+  second per client IP ([The edge](#the-edge)), and this limit decides which of those
+  are stored.
 - **Redis down: allow the request (fail open)**, behind the same circuit breaker as the
   cache, and count it as `unavailable`. A Redis outage must not become a write outage.
+
+## Click tracking
+
+A redirect doesn't write to Postgres. It adds one event to a Redis Stream, and the
+click worker ([apps/ruby/bin/click_worker](apps/ruby/bin/click_worker)) adds the events
+up into Postgres in batches. Every implementation records clicks the same way, so they
+share one queue and one worker.
+
+- **Its own Redis, not the cache** (`CLICKS_REDIS_URL`, `redis://queue:6379`). The cache
+  evicts keys when full and keeps nothing on disk: right for cached links, wrong for
+  clicks. The queue Redis refuses new writes when full (`noeviction`) and logs every
+  write to disk once a second (`appendfsync everysec`): a clean restart loses nothing,
+  a crash at most about one second of clicks.
+- **The event:** after a 302, `XADD clicks * code {code}`. Nothing for 404s. The
+  stream entry's ID carries the click's time in milliseconds.
+- **Queue full or down: drop the click, still redirect,** and count it in
+  `clicks_total` as `refused` or `unavailable`. Only failures to reach Redis count
+  toward the circuit breaker (3 in a row, skip for 5 s); a refusal is a fast answer.
+- **The worker** reads up to 1,000 events as consumer `counter-1` of group `counter`,
+  adds them up per code, writes every code in one upsert into `click_counts` (codes
+  sorted, so two workers lock rows in the same order and can't deadlock), then
+  acknowledges and deletes the events in one command (`XACKDEL`).
+- **After a batch that isn't full, the worker waits** `CLICK_LINGER` seconds (0.5) so
+  the next one is bigger. Without the wait, a worker faster than the clicks reads them
+  one or two at a time and commits to Postgres almost once per click. A full batch
+  means a backlog, so it reads again right away. `GET /{code}/stats` trails the clicks
+  by about this long.
+- **Exactly once, for one consumer.** The upsert statement also records, in
+  `click_progress`, the ID of the last event this consumer counted: both are committed
+  or neither. Events read but not acknowledged stay pending for that consumer, and a
+  restarted worker reads them first. Those at or below the recorded ID were counted
+  before a crash between commit and `XACKDEL`: it acknowledges them without counting
+  them again, and logs how many. This relies on each consumer getting its events in ID
+  order. Moving events between consumers (`XAUTOCLAIM`) would need them checked
+  against the progress of the consumer that first read them.
+- **If the stream and group are gone** (a Redis with nothing on disk restarted), the
+  worker creates them again and logs that the clicks waiting on it are lost.
+- **The queue is measured from outside the worker** by `queue-exporter`
+  (redis_exporter, `--check-streams=clicks`): stream length, pending, the oldest
+  event's ID (its time in ms) and the worker's idle time. A worker that reported its
+  own backlog would stop reporting it when it died, which is when the backlog grows.
+- **Fault injection:** `USR1` makes the worker exit right after its next commit,
+  before acknowledging that batch (`./scripts/experiment.sh crash-mid-batch`).
+
+## The edge
+
+A second nginx in front of the origin's load balancer, standing in for a CDN:
+[edge/default.conf](edge/default.conf), on `:8081`, and over HTTPS on `:8443`. `:8080`
+still reaches the origin directly.
+
+- **Client IPs:** the edge appends the address that connected to it to
+  `X-Forwarded-For`. The origin's nginx believes that header only from the edge's fixed
+  address, so each client keeps its own rate limit and a forged header changes nothing.
+- **Caching:** the edge keeps what the origin allows (`s-maxage`, see
+  [`GET /{code}`](#get-code)), keyed by the path alone: `/abc?x=1` is `/abc`, so query
+  strings can't skip the cache. Concurrent misses for one entry send one request to the
+  origin (`proxy_cache_lock`); the others wait for its answer up to 20 ms
+  (`proxy_cache_lock_timeout`), then ask the origin themselves. `X-Cache` says `HIT`,
+  `MISS` or `EXPIRED`.
+- **Rate limit:** `POST /shorten` past 10 per second per client IP, after a burst of 50,
+  gets a 429 from the edge itself: `Retry-After: 1`, body
+  `{"error": "too many requests (edge), try again in 1 s"}`. Looser than
+  [the apps' limit](#rate-limiting) on purpose: it caps the load one address can put
+  on the origin, and the apps' limit stays the rule. Each edge node counts on its own.
+  Other requests aren't limited here. `RATE_LIMIT_ENABLED=false` turns it off with the
+  apps' limit.
+- **TLS:** `:8443` serves the same API over TLS 1.2 or 1.3, HTTP/1.1. The certificate is
+  self-signed for `localhost` (clients don't verify it), made by the one-shot
+  `edge-cert` service into the `edgetls` volume; `EDGE_TLS_KEY` picks its key. Sessions
+  can be resumed (TLS 1.3 tickets, a TLS 1.2 session cache). The edge talks to the
+  origin over plain HTTP. The edge's log says, per request, the TLS version, whether the
+  session was resumed, and the request's number on its connection.
+- **Purge:** `./scripts/edge-purge.sh CODE` deletes the entry's file, which nginx then
+  treats as a miss.
 
 ## Configuration
 
@@ -167,11 +283,17 @@ every implementation so they share one limit:
 | `DATABASE_REPLICA_URL` | `postgres://app:app@db-replica:5432/shortener` | Read replica connection |
 | `READ_REPLICA_ENABLED` | `true` | `false` sends lookups to the primary, for before/after load tests |
 | `REDIS_URL` | `redis://cache:6379` | Redis connection |
+| `REDIS_TIMEOUT` | `0.05` | Seconds a Redis call (connect, read or write) may take before it fails; both Redis connections |
+| `DB_STATEMENT_TIMEOUT` | `0.2` | Seconds a Postgres statement may run before Postgres cancels it and the app answers 503; `0` for no limit |
 | `BASE_URL` | `http://localhost:8080` | Prefix for `short_url` |
 | `PORT` | `8000` | Port the app listens on inside its container |
 | `CACHE_ENABLED` | `true` | `false` reads Postgres directly, for before/after load tests |
 | `CACHE_TTL` | `3600` | Seconds a cached link lives, before jitter |
 | `CACHE_NEGATIVE_TTL` | `30` | Seconds a cached "not found" lives |
-| `RATE_LIMIT_ENABLED` | `true` | `false` turns the limit off, for load tests (k6 sends everything from one IP) |
+| `RATE_LIMIT_ENABLED` | `true` | `false` turns the limit off, the apps' and the edge's, for load tests (k6 sends everything from one IP) |
 | `RATE_LIMIT_BURST` | `30` | Requests a client can make at once |
 | `RATE_LIMIT_PER_MINUTE` | `30` | Steady rate after the burst |
+| `CLICKS_ENABLED` | `true` | `false` records no clicks, for before/after load tests |
+| `CLICKS_REDIS_URL` | `redis://queue:6379` | The click queue's Redis; `redis://cache:6379` shares the cache's, for the one-Redis experiment |
+| `EDGE_CACHE_SECONDS` | `0` | Seconds the edge may keep a redirect (`s-maxage`); 0 sends no `Cache-Control` |
+| `EDGE_TLS_KEY` | `ecdsa` | The edge certificate's key: `ecdsa` (P-256) or `rsa` (2048 bits). A new value makes a new certificate and restarts the edge |

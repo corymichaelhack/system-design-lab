@@ -12,23 +12,24 @@ Solid boxes run today. Dashed boxes arrive in later weekends; the label says whe
 ```mermaid
 flowchart TB
   client([Client<br/>browser or k6])
-  cdn["Cloudflare<br/>DNS, TLS, edge cache<br/>(Weekend 3)"]:::later
-  lb["nginx load balancer<br/>:8080"]
+  cdn["Edge: nginx in place of a CDN<br/>:8081 HTTP, :8443 HTTPS<br/>caches redirects (s-maxage), limits writes"]
+  lb["nginx load balancer (origin)<br/>:8080"]
 
   subgraph apps ["App instances (any language)"]
     ruby["Ruby / Sinatra × 3<br/>1 vCPU, 512 MB each"]
     more["TypeScript, Go, Rust<br/>(later)"]:::later
   end
 
-  cache[("Redis<br/>cache-aside, 256 MB LRU<br/>rate-limit buckets")]
+  cache[("Redis: cache<br/>cache-aside, 256 MB LRU<br/>rate-limit buckets")]
   db[("Postgres primary<br/>urls table")]
   replica[("Postgres read replica<br/>streaming, read-only")]
-  stream[["Redis Stream<br/>click events<br/>(Weekend 3)"]]:::later
-  worker["Click worker<br/>batched counts<br/>(Weekend 3)"]:::later
+  queue[["Redis: queue<br/>clicks stream<br/>noeviction, AOF every 1 s"]]
+  worker["Click worker<br/>up to 1,000 events per batch,<br/>one upsert each"]
   metrics["Prometheus + Grafana<br/>:9090, :3000"]
 
-  client -.-> cdn -.-> lb
-  client -- "today" --> lb
+  client -- "through the edge" --> cdn
+  cdn -- "misses, with the client<br/>in X-Forwarded-For" --> lb
+  client -- "direct" --> lb
   lb --> apps
   apps -- "~4,000 reads/s<br/>GET /code" --> cache
   apps -- "cache misses" --> replica
@@ -36,8 +37,12 @@ flowchart TB
   apps -- "~40 writes/s<br/>POST /shorten" --> db
   apps -- "rate limit per IP<br/>POST /shorten" --> cache
   db -- "WAL streaming (async)" --> replica
-  apps -. "click event, async" .-> stream --> worker --> db
+  apps -- "XADD per redirect" --> queue
+  worker -- "XREADGROUP,<br/>XACKDEL" --> queue
+  worker -- "~4 commits/s<br/>click_counts" --> db
   metrics -- "scrapes /metrics" --> apps
+  metrics -- "scrapes /metrics" --> worker
+  metrics -- "scrapes, via exporter" --> queue
   metrics -- "scrapes, via exporters" --> db
   metrics -- "scrapes, via exporters" --> replica
 
@@ -68,7 +73,8 @@ Following a short link (cache-aside; the exact rules are in [CONTRACT.md](CONTRA
 sequenceDiagram
   participant C as Client
   participant A as App
-  participant R as Redis
+  participant R as Redis (cache)
+  participant Q as Redis (queue)
   participant RP as Postgres replica
   participant P as Postgres primary
   C->>A: GET /100000
@@ -85,8 +91,9 @@ sequenceDiagram
     end
     A->>R: SET url:100000 long_url EX ttl (unknown code: "" for 30 s)
   end
+  A->>Q: XADD clicks * code 100000 (full or down: drop the click)
   A-->>C: 302 Location: long_url
-  A--)R: XADD clicks (async, Weekend 3)
+  Note over Q,P: later, the click worker counts the event into Postgres
 ```
 
 ## Layout
@@ -101,16 +108,26 @@ url-shortener/
   db/replica/start.sh  first start of the read replica: copies the primary, then streams
   apps/                one folder per language, added step by step
     ruby/              Sinatra + Puma, 3 instances behind nginx (RUBY_REPLICAS)
+    ruby/bin/click_worker  counts clicks from the queue into Postgres, in batches
   nginx/nginx.conf     load balancer config: upstream pool, keepalive, timing log
+  edge/default.conf    the edge (in place of a CDN): cache, client IPs, TLS, write limit; runs on nginx/nginx.conf
+  edge/rate-limit/     the edge's write limit, on or off (RATE_LIMIT_ENABLED picks the file)
   monitoring/          Prometheus scrape config, Grafana datasource and dashboard
   scripts/smoke.sh     checks any running app against CONTRACT.md
   scripts/seed.sh      bulk-loads links and writes load/codes.json (git-ignored)
   scripts/ceiling.sh   runs the load test at rising rates, one table row per step
   scripts/cpu-per-request.sh  CPU each container spends per request at a fixed rate
+  scripts/click-batching.sh   how well the click worker batches: commits, rows, CPU
+  scripts/edge-cache.sh   what the edge cache saves the apps, and the clicks it hides
+  scripts/edge-purge.sh   removes codes from the edge cache (a takedown)
+  scripts/client-ip.sh    which client IP the apps see, direct and through the edge
+  scripts/edge-tls.sh     what a TLS handshake costs, with and without keep-alive
+  scripts/tls_timing.rb   one request at a time to the edge, timed step by step (edge-tls.sh)
   scripts/experiment.sh  break-it experiments, one command each (EXPERIMENTS.md)
   scripts/timeline.py  what users saw and what happened inside, in 5 s rows
   load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
   load/abuse.js        k6 abuse test: normal reads plus one client flooding POST /shorten
+  load/tls.js          k6 reads through the edge, HTTP or HTTPS, with or without keep-alive
   load/warm.js         reads every code once, so experiments start from a warm cache
   EXPERIMENTS.md       every experiment: its question, how to rerun it, what we found
   panel/               the control panel: the architecture as a diagram you can click
@@ -126,10 +143,13 @@ docker compose exec db psql -U app -d shortener -c '\d urls'
 
 | Port | What | Use it for |
 | --- | --- | --- |
-| 8080 | nginx | Everything: this is the public entry point, and what `short_url` points at |
+| 8080 | nginx (origin) | Everything: the main entry point, and what `short_url` points at |
+| 8081 | Edge (nginx, in place of a CDN) | The same API through the edge; `X-Cache` says whether the edge answered |
+| 8443 | Edge over HTTPS | The same, over TLS. Self-signed: `curl -k`, `./scripts/smoke.sh https://localhost:8443` |
 | 15432 | Postgres primary | `psql`, or a GUI client |
 | 15433 | Postgres read replica | Read-only queries; writes are refused |
-| 16379 | Redis | `redis-cli` |
+| 16379 | Redis: cache | `redis-cli -p 16379` |
+| 16380 | Redis: queue (clicks) | `redis-cli -p 16380 XLEN clicks` |
 | 3000 | Grafana | The "URL shortener" dashboard opens as the home page, no login |
 | 9090 | Prometheus | Raw metrics queries; Status → Targets shows what's being scraped |
 | 8090 | Control panel | Only while `python3 panel/server.py` runs: click a box to break it |
@@ -504,8 +524,8 @@ readers waited 1.4 s. With the limiter, the flood stored 59 links both times (30
 
 **A 429 isn't free.** Each refused request still costs the app a request and a Redis
 call: 77% CPU at 3,000 refusals/s. A bigger flood would saturate the apps even with
-every request refused, which is why real systems also limit at the edge (nginx, a CDN
-like Cloudflare in Weekend 3), before the app.
+every request refused, which is why real systems also limit at the edge (nginx, a CDN),
+before the app. Weekend 3 measured it: [rate limiting at the edge](#rate-limiting-at-the-edge).
 
 Checked on the way:
 
@@ -672,3 +692,340 @@ problem mustn't block every write). Its own metric already showed that
 timeline prints both totals when they aren't 0, the control panel turns Redis amber
 ("refusing writes") and shows its memory use against its limit, and Grafana has a
 "Cache writes after a miss" panel.
+
+### Click tracking: a queue, a worker, and batches that don't form by themselves
+
+Each redirect adds one event to a Redis Stream on its own Redis (`queue`), and the click
+worker adds the events up into Postgres: one upsert per batch of up to 1,000. The
+question: does the queue take the click writes off Postgres? 3,000 redirects/s for
+30 s, measured with `./scripts/click-batching.sh`:
+
+| | No wait (`CLICK_LINGER=0`) | Wait 0.5 s after a partial batch | The same, 90% of clicks on 10 links |
+| --- | --- | --- | --- |
+| Clicks queued / counted | 90,001 / 90,001 | 89,995 / 89,995 | 90,001 / 90,001 |
+| Batches (one Postgres commit each) | 52,230 | 116 | 118 |
+| Events per batch | 1.7 | 776 | 763 |
+| Rows upserted | 90,001 | 89,623 | 10,231 |
+| Worker CPU | 24% of a core, 112 µs per click | 2%, 10 µs | 2%, 9 µs |
+
+**At first it didn't.** The redirect no longer waited on Postgres, but Postgres still
+committed almost once per click: 52,230 times for 90,001 clicks. The worker is faster
+than the clicks. Each read blocks until an event arrives and returns what came in
+during the last half millisecond, about two events. A queue on its own only makes
+batches when the consumer falls behind.
+
+**The fix makes the batches form: wait a moment after a batch that isn't full**
+(`CLICK_LINGER`, Kafka's `linger.ms`). A full batch means a backlog, so the worker
+reads again right away. Commits fell from 52,230 to 116, and worker CPU fell 11×.
+The cost is freshness: `GET /{code}/stats` trails the clicks by up to half a second,
+and up to ~1,500 events (half a second of clicks) wait on the stream. That adds no
+risk of losing them. They're in the queue Redis, which writes them to disk every
+second either way.
+
+**Batching also merges clicks on the same link.** With 100,000 links picked evenly, a
+batch of 776 rarely has a link twice: 89,623 rows. When 90% of the clicks went to 10
+links, 90,001 clicks became 10,231 row updates. Without the queue, each of those 10
+rows would take ~270 updates a second, each waiting for the row lock held by the
+last. With batches, each takes about 4, one per batch. One viral link
+(`HOT_SHARE=90 HOT_KEYS=1`) is the same story: ~81,000 clicks on one link in 30 s
+became 118 updates to its row, not 2,700 a second.
+
+In the runs with the wait, Postgres committed about 2,165 times in all, and only 116
+of those were the worker's. Most of the rest were k6's 900 new links, two commits each
+(`nextval`, then `INSERT`).
+
+### Break it: the click pipeline
+
+2,000 redirects/s for 90 s, one fault at 30 s. Every run compares the clicks the apps
+queued with the clicks that reached Postgres, after the worker has emptied the stream.
+
+| Experiment | Down for | Clicks dropped at the door | Queued | Counted | Result |
+| --- | --- | --- | --- | --- | --- |
+| `kill-worker`: SIGKILL the worker | 30 s | 0 | 179,940 | 179,940 | Exact. Caught up on 64,349 events in 0.94 s |
+| `crash-mid-batch`: crash after a commit, before the ack | 10 s | 0 | 180,001 | 181,001 | **1,000 counted twice**: the batch it crashed on |
+| `crash-mid-batch`, after the fix (progress saved with the counts) | 10 s | 0 | 180,001 | 180,001 | Exact: the 1,000 were acknowledged, not recounted |
+| `crash-queue`: SIGKILL the queue Redis | 10 s | 30,052 | 149,949 | 149,949 | Exact: the AOF kept what was queued |
+| `crash-queue`, one Redis (`CLICKS_REDIS_URL=redis://cache:6379`) | 10 s | 30,156 | 149,845 | 149,738 | **107 lost**: what was waiting on the stream |
+
+Redirects never noticed: 0 errors in every run, and p99 at or under 10 ms in every 5 s
+row but two, both in `kill-worker`: 97 ms in the row of the kill, 14 ms later on
+(not investigated; the first `kill-worker` run had 23 ms in the row after its kill).
+
+**Killing the worker first made its queue metrics vanish.** The worker reported its
+own backlog, so the numbers stopped exactly when the backlog started growing. The
+queue is now measured from outside, by `queue-exporter` (redis_exporter), as consumer
+lag is in Kafka setups. With it, the second run showed the stream growing by 2,000
+events/s to 53,065, the oldest event reaching 27 s, and the worker's idle time (seconds
+since it last read) climbing alongside. That idle time is the one to alert on.
+
+**Catching up took under a second.** The worker logged `caught up: 64349 events in 65
+batches, 0.94 s (68202 events/s)`: 34 times the rate clicks arrive. Catch-up time is
+backlog ÷ (drain rate − arrival rate) = 64,349 ÷ 66,202 ≈ 0.97 s. A worker with
+1.2× headroom would take about 2.5 minutes to get over the same outage.
+
+**At least once, measured, then fixed.** `crash-mid-batch` makes the worker exit right
+after a commit (fault injection on `USR1`: a SIGKILL at a random moment almost always
+lands in the half-second wait, not in the millisecond between commit and ack). The
+restarted worker read its pending list first and counted that batch of 1,000 again.
+
+The fix stores how far the worker has counted next to the counts, as Kafka consumers
+that write to a database store their offsets in it. The statement that adds a batch
+into `click_counts` also writes the ID of its last event into `click_progress`, so both
+are committed or neither. A restarted worker loads that ID before reading its pending
+list. Events at or below it are acknowledged without being counted again. The worker
+logged `1000 events were counted before a crash but not acknowledged`, and the totals
+matched. A batch now takes 8.3 ms instead of 7.9 (one run each, so within noise).
+
+**A Redis crash loses what's on its way in, not what's queued.** While the queue
+Redis was down, the apps dropped clicks: 30,052 over ~15 s, because each app's
+circuit breaker waits 5 s between tries, so it kept dropping for a few seconds after
+Redis was back. Of the ~650 events on the stream at the crash, none were lost. A
+killed Redis process had already written them to the AOF file. `appendfsync everysec`
+only decides when the file is flushed to disk, which matters if the whole machine
+goes down, not just the process.
+
+**One Redis lost the queue with the cache.** The cache's Redis keeps nothing on disk,
+so a crash took the stream and its consumer group with it. Only 107 clicks were
+waiting at that moment; with the worker 30 s behind (as in `kill-worker`) it would
+have been ~53,000. The worker recreated the group without a word, so it now logs
+that clicks were lost. The cache also came back empty: hit rate 0, back to 55% by the
+end of the run.
+
+### The edge: a second nginx in place of a CDN
+
+The edge (`:8081`) passes requests to the origin's load balancer (`:8080`) and, when
+the app allows it, keeps redirects. Everything stays on the laptop: it's nginx, the
+same image as the load balancer.
+
+**First, adding it broke the rate limiter.** The apps take the client from the last
+`X-Forwarded-For` entry, which the load balancer writes from the address that
+connected to it. Through the edge, that's the edge, for everyone. `./scripts/client-ip.sh`,
+before and after the fix:
+
+| | Before | After |
+| --- | --- | --- |
+| Client IP the apps see, through the edge | `172.30.250.10` (the edge) | `172.30.250.1` (the client, as the edge saw it) |
+| The same with a forged `X-Forwarded-For: 6.6.6.6` | `172.30.250.10` | `172.30.250.1` |
+| Client B's one write, after client A's 35 | **429** (A used up the shared bucket) | 201 |
+
+The fix is in the load balancer: believe `X-Forwarded-For` only from the edge's fixed
+address (`set_real_ip_from 172.30.250.10`, `real_ip_recursive on`). From anyone else,
+the header could say anything. Behind a real CDN it's the same rule with the CDN's
+published address ranges, and the origin should refuse connections from anywhere else.
+
+**The hop costs as much CPU as the load balancer.** 3,000 req/s for 30 s, twice each
+way: about 75 µs of nginx CPU per request at each hop, and at most 0.1 ms more at p50. p99
+varied too much between runs (5 to 36 ms direct) to say more.
+
+**Caching redirects at the edge.** With `EDGE_CACHE_SECONDS=60`, each 302 carries
+`Cache-Control: public, max-age=0, s-maxage=60`: the edge may keep it for 60 s
+(`s-maxage` is for shared caches only), and browsers still ask the edge every time.
+`./scripts/edge-cache.sh`, 3,000 reads/s for 30 s through the edge, cache emptied first:
+
+| | Edge cache off | 60 s, every code equally likely | 60 s, 90% of reads to 1% of codes |
+| --- | --- | --- | --- |
+| Answered by the edge | 0% | 24.9% | 89.5% |
+| Redirects the apps served | 90,002 | 67,589 | 9,473 |
+| Apps' CPU | 38.8 s | 31.8 s | 5.8 s |
+| Edge CPU per redirect | 76 µs | 113 µs | 56 µs |
+| Read p50 / p99 | 0.9 / 7.8 ms | 0.9 / 9.9 ms | 0.3 / 1.5 ms |
+| **Clicks never counted** | 0 | **22,412** | **80,528** |
+
+- **Every redirect the edge answers is a click nobody counts**: exactly the edge's hits
+  in both runs. The more the edge helps, the less the analytics see. Real shorteners
+  count at the edge instead: from its logs (Cloudflare Logpush, Fastly log streaming) or
+  edge code that sends the event itself (Cloudflare Workers).
+- **With skewed traffic it does most of the work:** the apps' CPU fell 85% and p99 from
+  7.8 to 1.5 ms. With every code equally likely, only a quarter of reads hit, and the
+  edge's CPU per redirect rose by half. It writes each miss to a cache file, and most
+  are never read again. A cache with a low hit rate costs more than no cache.
+- **The TTL is capped at the link's expiry.** A link with 15 s left got `s-maxage=13`,
+  and the edge asked the origin again when it ran out: 404, as it should.
+- **A takedown needs a purge.** A link expired in Postgres and deleted from Redis still
+  redirected at the edge (`X-Cache: HIT`) while the origin said 404.
+  `./scripts/edge-purge.sh CODE` deletes the entry's cache file (open-source nginx has no
+  purge command), and the next request got the 404. The smoke test, run through a
+  caching edge, fails on exactly these two: clicks counted and an expired link's 404.
+- **The cache key is the path alone**, so `/abc?utm=x` hits the `/abc` entry. With the
+  query string in the key, random query strings would skip the cache and send every
+  request to the origin.
+- **Request coalescing cost half a second.** With `proxy_cache_lock`, a request that
+  arrives while another for the same code is at the origin waits for its answer. But
+  nginx doesn't wake it when the answer comes: it checks again every 500 ms. 50 requests
+  at once for one code: half took ~500 ms, though the origin answered in 1 ms and, with
+  the edge cache off, there was nothing to wait for. `proxy_cache_lock_timeout 20ms`
+  caps the wait: none over 100 ms, and with the cache on still 1 MISS and 49 HITs. Under
+  load, the slowest read went from 502 to 65 ms. 20 ms fits an origin 1 ms away. Behind
+  a real CDN, with the origin 100 ms away, waiters would give up before the answer came
+  and all go to the origin: the stampede the lock is for.
+
+#### Rate limiting at the edge
+
+The edge refuses `POST /shorten` past 10 per second per client IP (a burst of 50), with
+a 429 shaped like the app's ([edge/default.conf](edge/default.conf)). That's looser
+than the apps' limit (a burst of 30, then 30 a minute) on purpose. The edge only caps
+how hard one address can push the origin; the apps keep the exact rule. Each nginx
+counts on its own, so with several edge nodes a client could get the edge's limit once
+per node. The apps' count is in Redis, shared by every instance.
+`RATE_LIMIT_ENABLED=false` turns both off, for load tests: k6 is one address, and past
+~1,000 reads/s through the edge its writes (1 per 100 reads) passed 10/s and failed the
+load test until the switch covered the edge too ([edge/rate-limit/](edge/rate-limit/)).
+
+`write-flood`: 2,000 reads/s from normal users plus one client's flood of writes for
+60 s, straight to the origin (the apps' limiter only) and through the edge (both):
+
+| Flood | | Origin only | Through the edge |
+| --- | --- | --- | --- |
+| 3,000 writes/s | Flood requests that reached the apps | 179,926 | **650** |
+| | Links stored | 60 | 59 |
+| | Apps' CPU (busiest instance) | 2.64 cores (86–93%) | **1.15 cores** (35–44%) |
+| | Load balancer / edge CPU | 0.53 / – cores | 0.22 / 0.31 cores |
+| | Readers' p99 | 94 ms | **7.6 ms** |
+| 6,000 writes/s | Flood requests that reached the apps | 248,848 (k6 couldn't start 147,637 more) | 650 |
+| | Links stored | 60 | 59 |
+| | Apps' CPU | 2.78 cores (~100% each) | 1.46 cores |
+| | Readers' p99 | **1,797 ms**, ~1,400 reads/s of 2,000 | **11.8 ms** |
+
+- **650 is the edge's limit to the request:** a burst of 50, then 10/s for 60 s. The
+  apps stored 59 of them and refused 591, the same 59 links as without the edge.
+- **The apps' limiter alone stops the links, not the load.** At 6,000 writes/s it still
+  stored only 60, but refusing took every app to 100% CPU and readers waited 1.8 s: the
+  flood took the site down while being refused. Through the edge, readers didn't notice.
+- **A 429 costs ~620 µs of CPU at the origin, ~60 µs at the edge.** At the origin, ~510
+  in the app and ~110 in the load balancer: the 3,000 writes/s runs differ by 179,276
+  refusals, and by 92 s and 20 s of CPU. Each one goes through Ruby, Rack, a Redis round
+  trip and the metrics. At the edge: 10.8 s more than the same reads with no flood
+  (19.1 s against 8.3 s) for 179,351 refusals, a shared-memory lookup in C. That's an
+  upper bound: in the flood run the apps and load balancer also used 25–43% more CPU
+  for nearly the same work (next point).
+- **The same requests cost more CPU at 6,000 writes/s:** the apps served the same 650
+  flood requests and 120,000 reads, yet used 1.46 cores, not 1.15; the load balancer
+  rose by a similar share. k6, the edge and the stack share one laptop, and k6 sending
+  8,000 requests a second competes with them.
+- Weekend 2 measured 26 ms and 77% CPU for the 3,000 writes/s flood at the origin.
+  Since then every redirect also queues a click.
+
+#### TLS at the edge
+
+The edge also serves HTTPS on `:8443`, HTTP/1.1 like `:8081`, so the two differ only by
+TLS (1.2 or 1.3). Its certificate is self-signed, made by a one-shot `edge-cert` service
+into a Docker volume before the edge starts: nothing in the repo or on the host.
+`EDGE_TLS_KEY=rsa` makes an RSA 2048 key instead of the default ECDSA P-256 and
+restarts the edge. The smoke test passes over it (`./scripts/smoke.sh https://localhost:8443`).
+
+`./scripts/edge-tls.sh`: 1,000 requests per case, one at a time, from a container on
+the edge's network. The edge cache was off, so every request also went to
+the origin; only the connection differs:
+
+| Each request | Client waited (median) | Edge CPU per request |
+| --- | --- | --- |
+| HTTP, keep-alive | 0.51 ms | 66 µs |
+| HTTPS, keep-alive | 0.53 ms | 73 µs |
+| HTTP, new connection | 0.53 ms | 83 µs |
+| HTTPS, new connection, resumed session (either key) | 1.06 ms | 350–363 µs |
+| HTTPS, new connection, full handshake, ECDSA | 1.17 ms | **399 µs** |
+| HTTPS, new connection, full handshake, RSA | 1.57 ms | **819 µs** |
+
+- **With keep-alive, TLS is nearly free:** 7 µs of edge CPU and 0.02 ms per request,
+  encrypting a few hundred bytes. The cost is the handshake: ~316 µs of edge CPU with
+  ECDSA, ~736 µs with RSA (over a new plain connection). One core does ~13,700 requests a
+  second on open HTTPS connections, ~2,500 on new ones with ECDSA, ~1,200 with RSA.
+- **RSA costs the server 420 µs more per handshake:** the server signs every full
+  handshake with its private key, and an RSA 2048 signature is much slower than an
+  ECDSA P-256 one. ECDSA is the default here for that reason.
+- **Resuming a session saves 12% with ECDSA, 56% with RSA.** A resumed client skips the
+  certificate and its signature (1,000 of 1,000 resumed, and the edge's log agreed:
+  `resumed=r`). But TLS 1.3 still makes a fresh key exchange on every connection, so
+  with a cheap signature there's little left to skip.
+- **Under load the same holds.** k6 at 200 reads/s from the Mac: the edge used 0.028
+  cores with keep-alive, 0.097 with a new connection per request (ECDSA), 0.184 (RSA).
+  Clients waited 1.43, 3.04 and 3.55 ms at p50. k6 never resumes a session.
+- **Here a handshake costs only computing time; over a network it costs round trips.**
+  A new HTTPS connection waits 3 round trips for its first answer (TCP, TLS 1.3, the
+  request; TLS 1.2 adds one), keep-alive 1. At 50 ms each, that's 150 ms against 50.
+  That's why a CDN ends TLS close to the user, where round trips are short, and reuses
+  warm connections back to the origin (the edge keeps 32 here). Not measured: it needs
+  latency put on the network (CHECKLIST.md).
+- **nginx ends a keep-alive connection after 1,000 requests** (`keepalive_requests`).
+  Found when the timer's 1,001st request met a closed connection.
+- The client runs in a container because from the Mac, Docker Desktop's port proxy adds
+  its own connection setup, and the only Python here with modern TLS is x86_64, run
+  translated by Rosetta.
+
+### Break it: slow dependencies
+
+A dead dependency fails fast: a stopped Redis refuses connections at once, the breaker
+opens after 3 failures, and users saw 0 errors ([above](#break-it-stop-redis-mid-test)).
+A slow one doesn't fail at all. It holds the thread that called it. Two experiments,
+each run with the old setting and then the new one:
+
+- `slow-redis`: the cache's Redis runs an 80 ms Lua script over and over for 30 s, so
+  each call from the apps waits up to 80 ms for the script ahead of it.
+  `REDIS_TIMEOUT=0.5 ./scripts/experiment.sh slow-redis` (the old timeout), then
+  `./scripts/experiment.sh slow-redis` (50 ms, the new default).
+- `lock-writes`: a transaction holds `LOCK TABLE urls IN SHARE MODE` for 30 s, as a
+  migration or a forgotten transaction would. Inserts wait; reads don't.
+  `DB_STATEMENT_TIMEOUT=0 ./scripts/experiment.sh lock-writes` (no limit, as before),
+  then `./scripts/experiment.sh lock-writes` (200 ms, the new default).
+
+2,000 reads/s and 20 writes/s for 90 s; the fault from 30 s to about 60 s:
+
+| | Slow Redis, 0.5 s timeout | Slow Redis, 50 ms timeout | Write lock, no statement timeout | Write lock, 200 ms statement timeout |
+| --- | --- | --- | --- | --- |
+| Errors | 27% (43,265) | **0** | 25% (41,328) | 0.33%: the 597 writes during the lock got 503 |
+| Requests k6 couldn't start | 21,648 | 0 | 17,651 | 0 |
+| Read p99 over the run | 10,000 ms | **2.7 ms** | 10,000 ms | **1.9 ms** |
+| Successful reads/s during the fault | 426, 181, 92, then 0 for 15 s | 2,000 | 0 for 25 s | 2,000 |
+| Writes saved after their client got an error | 26 | 0 | 15 | 0 |
+| What the apps logged | Nothing | Breaker opened, then closed: once per instance | Nothing | 597 × "canceling statement due to statement timeout" |
+
+- **Slow is worse than dead.** With the same circuit breaker that made a stopped Redis
+  cost nothing, a slow Redis took down every read. No call failed, so the breaker never
+  opened. A breaker counts failures, and a slow call becomes a failure only when a
+  timeout says so.
+- **Little's law says how fast it goes wrong.** Threads busy = requests/s × seconds
+  each one holds a thread. Normally 2,000 reads/s × ~1 ms is about 2 of the 15 threads
+  (3 instances × 5). With each Redis call waiting ~40 ms on average, 2,000 × 0.04 = 80
+  threads; with 15, the apps could serve ~375 reads/s, and the rest queued. In the lock
+  run each stuck insert held its thread for the whole 30 s: at 20 writes/s all 15 were
+  taken in under a second, and the reads behind them waited too, although every one
+  was in the cache.
+- **Then the load balancer made it an outage.** Requests queued until nginx gave up on
+  them (`proxy_read_timeout 10s`) and retried 2,000 of the reads on another instance,
+  just as stuck. After one failure nginx takes an instance out for 10 s (`max_fails=1`,
+  `fail_timeout=10s`, its defaults). All three were slow for the same reason, so all three
+  went out, and nginx answered 43,219 requests with an instant 502, "no live upstreams".
+  Removing a sick instance helps when one is sick. When a shared dependency makes them
+  all sick, it removes the whole service. (Envoy caps the share it removes,
+  `max_ejection_percent`, for this reason.)
+- **The monitoring went blind at the same moment.** With every thread busy, Prometheus
+  couldn't scrape the apps ("apps up" in the timeline went from 3 to 1, then blank), so their panels went
+  empty when they mattered most. nginx's log still saw every request.
+- **The fix: set each timeout from the dependency's normal latency.** Redis answers in
+  well under 1 ms, so 0.5 s was 500 times normal: nothing ever failed. At 50 ms, calls
+  that waited longer failed, each instance's breaker opened within about 5 s, and the
+  replica served the reads (~1,900 tx/s, hit rate 0%). The trial calls every 5 s failed
+  and quietly re-opened it; the first one after Redis recovered closed it, and reads
+  were back on the cache 5–10 s after the slowdown ended. Read p99 during the fault was
+  18–29 ms (the replica, and one core busy running Redis's scripts); the worst read took
+  105 ms.
+- **A statement timeout turns a stuck write into a fast 503.** Postgres cancelled each
+  insert after 200 ms. It's set on the session (`statement_timeout`), so the server
+  cancels the statement and the connection stays usable; a timer in the app would leave
+  the statement running. 20 writes/s × 0.2 s is 4 threads busy on average, not all 15,
+  and reads didn't notice. The writes still failed, as they must while the table is
+  locked, but in 200 ms, with `Retry-After: 1`.
+- **Without the timeouts, writes were saved after their client was told they failed:**
+  26 with slow Redis, 15 with the lock. 15 is the number of threads: each held one
+  stuck insert, which went through when the lock was released, long after nginx had
+  answered with an error. A client that retried would get a second link. An idempotency
+  key (the client names each request, and the server stores the name with the link)
+  would make that retry safe; not built here.
+- **How to pick a timeout:** well above the dependency's slowest normal calls, so
+  healthy calls never fail, and well below what you can afford to hold a thread for:
+  threads busy = requests/s × timeout. Here: Redis 50 ms, Postgres 200 ms, against ~1 ms
+  normal for both.
+- **Not built: a bulkhead.** With the timeout, writes still held about 4 threads during
+  the lock. More writes, or a longer timeout, could still crowd out reads. A cap on
+  concurrent writes per instance (a semaphore, or separate thread pools) protects reads
+  whatever the timeout.

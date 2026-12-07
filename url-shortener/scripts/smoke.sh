@@ -4,7 +4,13 @@
 # This script is independent of k6; load.js measures performance and ceiling.sh sweeps rates.
 #
 #   ./scripts/smoke.sh                        # through nginx on :8080
+#   ./scripts/smoke.sh http://localhost:8081  # through the edge: passes with its cache off
+#   ./scripts/smoke.sh https://localhost:8443 # the same over TLS (self-signed: not verified)
 #   ./scripts/smoke.sh http://localhost:8002  # another implementation's direct port
+#
+# Through the edge with EDGE_CACHE_SECONDS above 0, two checks fail, by design: the edge
+# answers repeat redirects, so their clicks aren't counted, and it keeps redirecting a
+# link the check expires in Postgres until purged (README, The edge).
 #
 # Requires curl, Python 3 (JSON parsing), and Docker Compose. Run from url-shortener
 # with the stack up (docker compose up -d). The expiry check edits that stack's DB,
@@ -12,6 +18,8 @@
 set -uo pipefail
 
 BASE="${1:-http://localhost:8080}"
+# The edge's certificate is self-signed (edge-cert in docker-compose.yml): don't verify it.
+if [[ $BASE == https://* ]]; then curl() { command curl -k "$@"; }; fi
 pass=0
 fail=0
 
@@ -65,6 +73,11 @@ wait_for_replica() { # until the replica has replayed all the primary has writte
   return 1
 }
 shorten()   { curl -s -w '\n%{http_code}' -X POST "$BASE/shorten" -H 'Content-Type: application/json' -d "$1"; }
+clicks_of() { # clicks_of <code>: the clicks field of GET /{code}/stats, or the HTTP status if not 200
+  local body; body="$(curl -s -w '\n%{http_code}' "$BASE/$1/stats")"
+  [[ "$(tail -n1 <<<"$body")" == 200 ]] || { tail -n1 <<<"$body"; return; }
+  sed '$d' <<<"$body" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("clicks"))'
+}
 
 echo "Testing $BASE"
 
@@ -100,6 +113,17 @@ check "Location is the long URL" "https://example.com/a/long/path" \
   "$(curl -s -o /dev/null -w '%{redirect_url}' "$BASE/$code")"
 check "unknown code returns 404" 404 "$(status_of "$BASE/ZZZZZZZZ")"
 check "non-base62 code returns 404" 404 "$(status_of "$BASE/abc-def")"
+
+# Each redirect adds a click event; the click worker counts them a batch later, so
+# wait for the count (up to 10 s) instead of expecting it at once.
+echo "GET /{code}/stats"
+counted="$(shorten '{"url":"https://example.com/counted"}' | sed '$d' | json_string code)"
+check "new link has 0 clicks" 0 "$(clicks_of "$counted")"
+for _ in 1 2 3; do status_of "$BASE/$counted" >/dev/null; done
+for _ in $(seq 20); do [[ "$(clicks_of "$counted")" == 3 ]] && break; sleep 0.5; done
+check "3 redirects are counted as 3 clicks" 3 "$(clicks_of "$counted")"
+check "unknown code's stats return 404" 404 "$(status_of "$BASE/ZZZZZZZZ/stats")"
+check "non-base62 code's stats return 404" 404 "$(status_of "$BASE/abc-def/stats")"
 
 # Read-your-writes with a lagging replica. Pause the replica's replay so it falls
 # behind, create a link, and read it at once: the app must find it on the primary,

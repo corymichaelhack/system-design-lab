@@ -11,14 +11,29 @@ class PgPool
   # the connection. Temporary, so the app answers 503 rather than 500.
   class Unavailable < StandardError; end
 
-  # connect_timeout: without it, connecting to a host that doesn't answer waits
-  # for the operating system's TCP timeout, a minute or more.
+  # statement_timeout: seconds Postgres may spend on one statement before it
+  # cancels it, or nil for no limit. A statement stuck behind a lock otherwise
+  # holds its connection, and the Puma thread waiting on it, until the lock goes.
   # on_wait: called with the seconds each caller waited for a free connection, for
   # metrics. Near zero while the pool has spare connections; it grows when every
   # connection is in use and requests queue for one.
-  def initialize(url, size:, connect: ->(u) { PG.connect(u, connect_timeout: 2) }, on_wait: ->(_) {})
+  def initialize(url, size:, statement_timeout: nil,
+                 connect: ->(u) { PG.connect(u, **PgPool.settings(statement_timeout)) },
+                 on_wait: ->(_) {})
     @pool = ConnectionPool.new(size: size, timeout: 5) { connect.call(url) }
     @on_wait = on_wait
+  end
+
+  # What each new connection asks for.
+  # connect_timeout: without it, connecting to a host that doesn't answer waits
+  # for the operating system's TCP timeout, a minute or more.
+  # statement_timeout is a Postgres setting for the session, in milliseconds. The
+  # server cancels the statement itself, so the connection stays usable; a timer
+  # in Ruby would leave the statement running and the connection mid-reply.
+  def self.settings(statement_timeout)
+    settings = { connect_timeout: 2 }
+    settings[:options] = "-c statement_timeout=#{(statement_timeout * 1000).round}" if statement_timeout
+    settings
   end
 
   def size = @pool.size
@@ -38,6 +53,10 @@ class PgPool
         attempts += 1
         revive(conn)
         yield conn
+      rescue PG::QueryCanceled => e # statement_timeout: Postgres gave up waiting
+        # The database is too slow or blocked right now: temporary, like being down.
+        # No retry: the next try would most likely wait just as long.
+        raise Unavailable, e.message
       rescue PG::Error => e
         raise unless broken?(conn) # a bad query, not a broken connection
         retry if retry_once && attempts == 1

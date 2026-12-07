@@ -16,6 +16,7 @@
 # Measured: 3 instances at 5,000 req/s put Postgres at 77% CPU without the cache.
 require "redis-client"
 require_relative "circuit_breaker"
+require_relative "link"
 
 class CachedUrlStore
   KEY_PREFIX = "url:"
@@ -52,6 +53,9 @@ class CachedUrlStore
 
   def pool_stats = @store.pool_stats
 
+  # Never cached: counts change every second, so a cached copy would only be staler.
+  def stats(code) = @store.stats(code)
+
   def create(long_url)
     code = @store.create(long_url)
     # If this fails, a cached "not found" for the code can hide the new link for
@@ -61,16 +65,32 @@ class CachedUrlStore
   end
 
   # Returns the long URL, or nil if the code is unknown or expired.
-  def find(code)
-    cached = redis_call("GET", key(code))
-    if cached.is_a?(Failure)
+  def find(code) = read(code, with_ttl: false)&.long_url
+
+  # Returns a Link: the long URL and how many seconds that answer stays true, for
+  # the edge's TTL. On a hit, the cache entry's remaining TTL, which never outlives
+  # the link; that takes a PTTL in the same round trip as the GET. Or nil.
+  def resolve(code) = read(code, with_ttl: true)
+
+  private
+
+  def key(code) = "#{KEY_PREFIX}#{code}"
+
+  def read(code, with_ttl:)
+    reply = with_ttl ? redis_guard { @redis.pipelined { |p| p.call("GET", key(code)); p.call("PTTL", key(code)) } } \
+                     : redis_call("GET", key(code))
+    if reply.is_a?(Failure)
       @on_lookup.call(:unavailable)
-      return @store.lookup(code)&.fetch(:long_url)
+      return Link.from(@store.lookup(code), now: @clock.call)
     end
 
+    cached, ttl_ms = with_ttl ? reply : [reply, nil]
     if cached
       @on_lookup.call(cached == NOT_FOUND ? :negative_hit : :hit)
-      return cached == NOT_FOUND ? nil : cached
+      return nil if cached == NOT_FOUND
+
+      # PTTL is -1 for a key without a TTL and -2 for one that's gone: don't trust either.
+      return Link.new(long_url: cached, expires_in: ttl_ms && [ttl_ms, 0].max / 1000.0)
     end
 
     @on_lookup.call(:miss)
@@ -78,16 +98,11 @@ class CachedUrlStore
     if link
       ttl = ttl_for(link[:expires_at])
       fill(code, link[:long_url], ttl) if ttl.positive?
-      link[:long_url]
     else
       fill(code, NOT_FOUND, @negative_ttl)
-      nil
     end
+    Link.from(link, now: @clock.call)
   end
-
-  private
-
-  def key(code) = "#{KEY_PREFIX}#{code}"
 
   def fill(code, value, ttl)
     result = redis_call("SET", key(code), value, "EX", ttl)
@@ -97,10 +112,13 @@ class CachedUrlStore
   # Runs one Redis command. Returns its result, or a Failure: UNAVAILABLE if the
   # circuit is open or Redis didn't answer, REFUSED if Redis answered with an
   # error. Never raises for Redis errors.
-  def redis_call(*command)
+  def redis_call(*command) = redis_guard { @redis.call(*command) }
+
+  # The same for any Redis work in the block, e.g. a pipeline.
+  def redis_guard
     return UNAVAILABLE unless @breaker.allow?
 
-    result = @redis.call(*command)
+    result = yield
     @log.call("cache: Redis is back, circuit closed") if @breaker.success!
     result
   rescue RedisClient::Error => e

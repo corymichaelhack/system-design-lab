@@ -22,6 +22,7 @@ class FakeRedis
 
     case command
     when "GET" then @data[key]
+    when "PTTL" then @data.key?(key) ? @ttls.fetch(key, -0.001) * 1000 : -2 # -1 ms: no TTL; -2: no key
     when "DEL" then @ttls.delete(key); @data.delete(key) ? 1 : 0
     when "SET"
       raise RedisClient::OutOfMemoryError, "OOM command not allowed when used memory > 'maxmemory'." if full
@@ -31,6 +32,17 @@ class FakeRedis
       "OK"
     else raise "unexpected #{command}"
     end
+  end
+end
+
+class FakeRedis
+  # Runs the commands one by one and returns their results, as one round trip would.
+  def pipelined
+    commands = []
+    pipeline = Object.new
+    pipeline.define_singleton_method(:call) { |*command| commands << command }
+    yield pipeline
+    commands.map { |command| call(*command) }
   end
 end
 
@@ -56,6 +68,8 @@ class FakeStore
   end
 
   def pool_stats = { primary: { size: 5, available: 5 } }
+
+  def stats(code) = { clicks: 3, last_click_at: nil, code: code }
 end
 
 class CachedUrlStoreTest < Minitest::Test
@@ -114,6 +128,39 @@ class CachedUrlStoreTest < Minitest::Test
     assert_empty @writes, "no SET was sent, so there is no write to count"
   end
 
+  # resolve: the answer plus how long it stays true, so the app can cap how long the
+  # edge keeps a redirect. Never past the link's expiry.
+  def test_resolve_on_a_hit_gives_the_cache_entrys_remaining_life
+    cache = cached(known_link_store)
+    cache.find("abc123")
+    @redis.ttls["url:abc123"] = 42 # as if most of the hour had passed
+
+    assert_equal Link.new(long_url: "https://a.example", expires_in: 42.0), cache.resolve("abc123")
+  end
+
+  def test_resolve_on_a_miss_gives_the_links_own_expiry
+    store = FakeStore.new("abc123" => { long_url: "https://a.example", expires_at: NOW + 120 },
+                          "def456" => { long_url: "https://b.example", expires_at: nil })
+    cache = cached(store)
+
+    assert_equal 120.0, cache.resolve("abc123").expires_in
+    assert_equal Float::INFINITY, cache.resolve("def456").expires_in
+  end
+
+  def test_resolve_of_an_unknown_code_is_nil
+    cache = cached(FakeStore.new)
+
+    assert_nil cache.resolve("nope00")
+    assert_nil cache.resolve("nope00"), "the cached not-found, too"
+  end
+
+  def test_resolve_with_redis_down_gives_the_links_own_expiry
+    @redis.down = true
+    store = FakeStore.new("abc123" => { long_url: "https://a.example", expires_at: NOW + 120 })
+
+    assert_equal 120.0, cached(store).resolve("abc123").expires_in
+  end
+
   def test_unknown_codes_are_cached_briefly
     store = FakeStore.new
     cache = cached(store, negative_ttl: 30)
@@ -158,6 +205,13 @@ class CachedUrlStoreTest < Minitest::Test
     assert_equal 2, store.lookups, "nothing was cached, so both reads went to the database"
     assert_equal %i[miss miss], @results, "to the lookup metric this looks like ordinary misses"
     assert_equal %i[refused refused], @writes, "the write metric shows why"
+  end
+
+  def test_click_stats_are_never_cached
+    cache = cached(known_link_store)
+
+    2.times { assert_equal({ clicks: 3, last_click_at: nil, code: "abc123" }, cache.stats("abc123")) }
+    assert_equal 0, @redis.calls, "counts change every second; a cached copy would only be staler"
   end
 
   def test_pool_stats_come_from_the_database_store

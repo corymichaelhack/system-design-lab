@@ -117,6 +117,22 @@ class PgPoolTest < Minitest::Test
     assert_equal 0, @conn.resets
   end
 
+  def test_a_statement_postgres_cancelled_is_unavailable_without_a_retry
+    @conn.fail_next_query = PG::QueryCanceled.new("canceling statement due to statement timeout")
+
+    error = assert_raises(PgPool::Unavailable) { query(retry_once: true) }
+    assert_match "statement timeout", error.message
+    assert_equal 1, @runs # even a read doesn't retry
+    assert_equal 0, @conn.resets # the connection is fine: Postgres cancelled only the statement
+
+    assert_equal "result", query(retry_once: true)
+  end
+
+  def test_statement_timeout_goes_to_postgres_in_milliseconds
+    assert_equal({ connect_timeout: 2, options: "-c statement_timeout=200" }, PgPool.settings(0.2))
+    assert_equal({ connect_timeout: 2 }, PgPool.settings(nil)) # no limit
+  end
+
   def test_database_down_is_unavailable_after_one_retry
     @conn.close_from_server!
     @conn.server_down = true

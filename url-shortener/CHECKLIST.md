@@ -51,8 +51,8 @@ Record req/s, p99 latency and error rate after every change, in the README's Res
   - No result here comes near 8,000 req/s: the apps run out of CPU at ~6,000. And k6 in the
     same VM would compete with the apps for CPU, which raises the cost of every request (the
     1.8x finding), so every number so far would need rerunning to compare
-  - Revisit when an implementation can pass 8,000 req/s (Go, Rust). Weekend 3's load test of
-    the deployed version runs k6 on another machine, the real fix; Weekend 4 runs it as a Job
+  - Revisit when an implementation can pass 8,000 req/s (Go, Rust); the honest fix then is k6 on
+    a separate machine. The optional Kubernetes section runs k6 as a Job in the cluster
 - [x] Postgres read replica; send cache-miss reads to it
   - Cache off, 6,000 req/s: primary CPU 64% → 2%, replica 63%. Same ceiling: the app is still the limit
   - A "not found" on the replica is checked on the primary (read-your-writes); smoke.sh pauses replay to prove it
@@ -109,25 +109,122 @@ Break-it experiments: run each under load and write one line on what happened.
     uniformly from 100k; real traffic is skewed. Not measured near the ceiling, where a miss's
     3 round trips would cost more
 
-## Weekend 3: Ship it and write it up
+## Weekend 3: Click tracking, the edge and the network (all local)
 
-- [ ] Deploy the Compose stack to a small VPS or a free tier (check current limits first)
-- [ ] Cloudflare's free plan in front for DNS and TLS
-- [ ] Async click tracking: each redirect pushes to a Redis Stream; a worker writes batched counts to Postgres
-- [ ] `GET /{code}/stats` reads those counts
-- [ ] One load test against the deployed version, compared with laptop numbers
-- [ ] README: architecture diagram, back-of-envelope math, load-test table, what broke and why, what changes at 100x
-- [ ] Optional stretch: rebuild the core on Lambda + API Gateway + DynamoDB and compare
+Replanned December 7, 2026. The goal is interview prep, so everything runs on the laptop:
+each item of the original plan that needed real infrastructure (a VPS, Cloudflare, a load
+test over the internet) became a local stand-in that teaches the same lesson.
 
-## Optional Weekend 4: Terraform and Kubernetes
+Click tracking:
 
-Terraform:
+- [x] One Redis or two? The cache evicts any key when full and saves nothing to disk; a
+  queue of clicks must not lose them. Two: `queue` refuses writes when full and logs
+  them to disk every second; `CLICKS_REDIS_URL=redis://cache:6379` switches to one
+- [x] Async click tracking: each redirect pushes to a Redis Stream; a worker writes batched counts to Postgres
+- [x] Batches that form: a fast worker read 1.7 events per batch, so it waits 0.5 s after
+  a partial one (`CLICK_LINGER`): 52,230 commits → 116 for 90,000 clicks
+- [x] `GET /{code}/stats` reads those counts
+- [x] Kill the worker under load. Do redirects notice? How far does it fall behind, and how fast does it catch up?
+  No; 27 s and 53,065 events behind after 30 s; caught up in 0.94 s
+- [x] Measure the queue from outside the worker (`queue-exporter`): its own metrics died with it
+- [x] Restart Redis under load. How many clicks are lost? Queue Redis killed for 10 s: 30,052
+  dropped at the door, 0 of the queued. One Redis: also the 107 waiting on the stream
+- [x] Crash the worker halfway through a batch. Are clicks counted twice? Yes, that batch: 1,000
+- [x] Exactly once: save the last counted stream ID in the same statement as the counts,
+  and skip what's at or below it on recovery. `crash-mid-batch` again: 0 counted twice
+- [x] One viral link: what does batching save? ~81,000 clicks in 30 s became 118 updates to its row
 
-- [ ] Define the VPS and the Cloudflare DNS record in Terraform
+The edge (stands in for Cloudflare):
+
+- [x] An edge proxy container in front of nginx: nginx again (the only local image), on :8081.
+  Costs ~75 µs of CPU per request, as much as the load balancer
+- [x] Cache redirects at the edge: how much load does it take off the apps, and how many clicks go uncounted?
+  Hot traffic: 89.5% answered at the edge, apps' CPU −85%, and every one of those clicks uncounted
+- [x] Takedowns: a link expired at the origin kept redirecting at the edge until purged (`edge-purge.sh`)
+- [x] Rate-limit at the edge and rerun `write-flood`: what does it save the apps compared with their own limiter?
+  3,000 writes/s: 650 of 180,000 reached the apps, apps' CPU 2.64 → 1.15 cores, readers' p99
+  94 → 8 ms. 6,000 writes/s: the apps' limiter alone held the links to 60 but readers' p99 was
+  1.8 s; through the edge, 12 ms
+- [x] Request coalescing (`proxy_cache_lock`) made a request wait 500 ms whenever another for the
+  same code was in flight, even with the edge cache off. `proxy_cache_lock_timeout 20ms`: max 502 → 65 ms
+- [x] Baseline for the edge's cost per refusal: the same reads through the edge with no flood
+  (`ABUSE_RATE=1`). ~60 µs a refusal at the edge, ~620 µs at the origin. (Twice the Mac slept
+  mid-run on battery; `experiment.sh` now warns when a run took too long)
+- [x] Load tests through the edge failed past ~1,000 reads/s: k6's writes passed the edge's
+  10/s. `RATE_LIMIT_ENABLED=false` now turns off the edge's limit with the apps'
+- [x] Client IPs through two proxies: the apps trust only the edge's header. Before the fix every
+  client was the edge, and one client's flood got another client 429
+- [x] TLS at the edge with a self-signed certificate: what does a handshake cost, with and without keep-alive?
+  Keep-alive: 7 µs of edge CPU per request. A full handshake: ~316 µs with ECDSA, ~736 µs with RSA;
+  resuming saves 12% and 56%. Over a network the round trips cost more: 3 against 1
+
+Slow dependencies (in place of Toxiproxy, which needs an image that isn't local). A dead
+dependency fails fast and trips its breaker; a slow one holds threads. Little's law: threads
+busy = requests/s × seconds each one waits.
+
+- [x] Slow Redis: each call waits up to 80 ms (`slow-redis`). With the old 0.5 s timeout no call
+  fails, so the breaker never opens. What does a 50 ms timeout (`REDIS_TIMEOUT`) change?
+  - 0.5 s: reads fell to 0, then nginx marked all 3 instances down (one timeout each) and
+    answered 43,219 requests with an instant 502. 27% errors; a stopped Redis cost 0
+  - 50 ms: each breaker opened within ~5 s, the replica took the reads: 0 errors, p99 2.7 ms
+- [x] Writes blocked by a lock on `urls` (`lock-writes`). With no statement timeout, do stuck
+  writes take every Puma thread and stall reads the cache could answer? What does a 200 ms
+  `statement_timeout` (`DB_STATEMENT_TIMEOUT`) change?
+  - No limit: yes. All 15 threads held an insert within a second; reads fell to 0 for 25 s;
+    15 writes were saved after their clients got errors
+  - 200 ms: the 597 writes during the lock got 503; reads untouched, p99 1.9 ms
+  - Not built: a bulkhead (a cap on concurrent writes per instance), so reads keep their
+    threads whatever the timeouts are
+
+Optional (more about the laptop than about design):
+
+- [ ] Latency between k6 and nginx: how much of p99 is the network? The TLS round trips
+  above already make the point
+- [ ] The whole stack capped at 2 CPUs and 2 GB: what fails first? Weekend 2 already found
+  the limit (the apps' CPU) and the cost of sharing cores
+
+## Weekend 4: Scale the data (all local)
+
+Replaces the original optional Weekend 4. These are the URL-shortener interview staples the
+first three weekends didn't touch, most important first.
+
+- [ ] Code generation. Today: base62 of one Postgres sequence, so one primary hands out every
+  code and codes are guessable in order. Build and compare random codes with a collision retry,
+  ID ranges handed to each instance in advance, and Snowflake-style IDs
+- [ ] Shard the links table across 3 Postgres containers by code. Add a fourth: how many keys
+  move with modulo hashing, and how many with consistent hashing?
+- [ ] Failover: promote the replica when the primary dies. How long are writes down, and how
+  many confirmed writes are lost with async replication?
+- [ ] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test
+  tables, what broke and why, what changes at 100x
+
+Smaller versions are enough:
+
+- [ ] Hot shard: one code's key lives on one Redis node, so sharding doesn't spread its reads.
+  A short demo with the local Redis image (3 nodes, 90% of reads to 1% of codes), or on paper
+- [ ] The serverless version (Lambda + API Gateway + DynamoDB) compared on paper: cold starts,
+  scaling by concurrency, hot partitions. Local emulators don't reproduce any of these
+
+Optional: Terraform, to learn the tool (it adds little system design):
+
+- [ ] Install Terraform, or OpenTofu (its open-source fork, same language)
+- [ ] Create the Postgres shards with the Docker provider, shard count as a variable: plan,
+  apply, change the count, destroy
+- [ ] Change a shard's container by hand and watch `terraform plan` find the drift
 - [x] Keep state out of the repo (`*.tfstate*` and `.terraform/` are in `.gitignore`)
-- [ ] Practice the full loop: `terraform apply`, then `terraform destroy`
 
-Kubernetes with kind:
+## Beyond the URL shortener
+
+Interviews ask other problems. The same building blocks answer most of them; practice using
+them without a lab.
+
+- [ ] Sketch 3 or 4 other problems on paper, each with requirements, the math, an API, a
+  data model, a diagram and the bottleneck at 10x: a news feed (fan-out on write or on read),
+  chat (connections, delivery, ordering), typeahead (a trie or prefix index, caching) or a web
+  crawler (a frontier, politeness, dedup)
+- [ ] Practise the URL shortener walkthrough out loud in 35-40 minutes, then one of the sketches
+
+## Optional: Kubernetes with kind (local; more operations than design, not needed for interviews)
 
 - [ ] Create a local cluster with `kind create cluster`
 - [ ] Turn each Compose service into a Deployment and a Service; move passwords into a Secret
@@ -139,6 +236,8 @@ Kubernetes with kind:
 - [ ] Write down what got simpler and what got harder than Compose + nginx
 
 ## Cost guardrails
+
+Nothing in the plan needs a cloud account any more. If one is opened anyway:
 
 - [ ] Billing alert (say, $5) on any cloud account the day you open it
 - [ ] Skip managed Kafka, NAT gateways and managed Redis

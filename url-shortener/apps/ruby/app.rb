@@ -1,10 +1,12 @@
 require "sinatra/base"
 require "json"
+require "time"
 require "uri"
 require "redis-client"
 require_relative "lib/url_store"
 require_relative "lib/cached_url_store"
 require_relative "lib/rate_limiter"
+require_relative "lib/click_recorder"
 require_relative "lib/metrics"
 
 class Shortener < Sinatra::Base
@@ -13,8 +15,14 @@ class Shortener < Sinatra::Base
 
   configure do
     pool_size = Integer(ENV.fetch("DB_POOL", "5"))
+    # Seconds a query may run before Postgres cancels it and the app answers 503;
+    # 0 for no limit. Queries here take about 1 ms, so 0.2 s means something is
+    # wrong, such as a lock. Without it, a blocked write holds its Puma thread for
+    # as long as the lock lasts.
+    statement_timeout = Float(ENV.fetch("DB_STATEMENT_TIMEOUT", "0.2"))
+    statement_timeout = nil unless statement_timeout.positive?
     new_pool = lambda do |url, name|
-      PgPool.new(url, size: pool_size,
+      PgPool.new(url, size: pool_size, statement_timeout: statement_timeout,
                       on_wait: ->(seconds) { Metrics::POOL_WAIT.observe(seconds, labels: { pool: name }) })
     end
     primary = new_pool.call(ENV.fetch("DATABASE_URL"), "primary")
@@ -25,12 +33,17 @@ class Shortener < Sinatra::Base
 
     cache_enabled = ENV.fetch("CACHE_ENABLED", "true") == "true"
     rate_limit_enabled = ENV.fetch("RATE_LIMIT_ENABLED", "true") == "true"
+    # Seconds a Redis call may take before it fails. Redis answers in well under
+    # 1 ms, so 50 ms means it's in trouble. Only a failure trips the circuit breaker
+    # (CachedUrlStore, RateLimiter): with a long timeout, a slow Redis never fails,
+    # and every request waits on it.
+    redis_timeout = Float(ENV.fetch("REDIS_TIMEOUT", "0.05"))
     # One Redis pool for the cache and the rate limiter. A request uses one at a
     # time, so one connection per Puma thread is enough.
     if cache_enabled || rate_limit_enabled
       redis = RedisClient.config(
         url: ENV.fetch("REDIS_URL"),
-        connect_timeout: 0.5, read_timeout: 0.5, write_timeout: 0.5
+        connect_timeout: redis_timeout, read_timeout: redis_timeout, write_timeout: redis_timeout
       ).new_pool(size: Integer(ENV.fetch("PUMA_THREADS", "5")), timeout: 1)
     end
 
@@ -58,8 +71,26 @@ class Shortener < Sinatra::Base
       set :rate_limiter, nil
     end
 
+    # Click events go to their own Redis, the queue (see ClickRecorder). Pointing
+    # CLICKS_REDIS_URL at the cache shows what sharing one Redis costs; and
+    # CLICKS_ENABLED=false turns recording off, for before/after comparisons.
+    if ENV.fetch("CLICKS_ENABLED", "true") == "true"
+      queue = RedisClient.config(
+        url: ENV.fetch("CLICKS_REDIS_URL"),
+        connect_timeout: redis_timeout, read_timeout: redis_timeout, write_timeout: redis_timeout
+      ).new_pool(size: Integer(ENV.fetch("PUMA_THREADS", "5")), timeout: 1)
+      set :clicks, ClickRecorder.new(
+        redis: queue,
+        on_record: ->(result) { Metrics::CLICKS.increment(labels: { result: result.to_s }) }
+      )
+    else
+      set :clicks, nil
+    end
+
     set :store, store
     set :base_url, ENV.fetch("BASE_URL", "http://localhost:8080")
+    # Seconds the edge (a CDN) may keep a redirect; 0: the edge doesn't keep it.
+    set :edge_cache_seconds, Integer(ENV.fetch("EDGE_CACHE_SECONDS", "0"))
   end
 
   # Order matters: Sinatra tries routes top to bottom, so /healthz must come
@@ -99,11 +130,37 @@ class Shortener < Sinatra::Base
     # Anything that can't be a code is a 404 without a database round trip.
     halt 404 unless CODE_FORMAT.match?(code)
 
-    long_url = settings.store.find(code)
+    edge_seconds = 0
+    if settings.edge_cache_seconds.positive?
+      link = settings.store.resolve(code)
+      long_url = link&.long_url
+      # Never past the link's expiry, or the edge would redirect an expired link.
+      edge_seconds = [settings.edge_cache_seconds, link.expires_in].min.floor if link
+    else
+      long_url = settings.store.find(code)
+    end
     halt 404 unless long_url
 
+    settings.clicks&.record(code) # one Redis write; never fails the redirect
+    # s-maxage is for shared caches (the edge) only; max-age=0 keeps browsers asking
+    # the edge every time. A redirect the edge answers never reaches us, so its click
+    # isn't counted: the trade the edge cache makes.
+    cache_control :public, max_age: 0, s_maxage: edge_seconds if edge_seconds.positive?
     # 302, not 301: browsers cache a 301 forever and we'd lose click counts.
     redirect long_url, 302
+  end
+
+  # Click counts, as of the click worker's last batch. "/:code" above doesn't match
+  # this path: a named parameter never matches a "/".
+  get "/:code/stats" do
+    code = params[:code]
+    halt 404 unless CODE_FORMAT.match?(code)
+
+    stats = settings.store.stats(code)
+    halt 404 unless stats
+
+    content_type :json
+    { code: code, clicks: stats[:clicks], last_click_at: stats[:last_click_at]&.utc&.iso8601(3) }.to_json
   end
 
   # The database is down or restarting. 503, not 500: the failure is temporary and

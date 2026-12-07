@@ -64,6 +64,73 @@ services:
       timeout: 3s
       retries: 10
 
+  # The click queue: a Redis Stream of click events (CONTRACT.md, Click tracking).
+  # Configured as a small database, not a cache: when full it refuses new writes
+  # instead of evicting old ones (noeviction), and it logs every write to disk once
+  # a second (AOF), so a clean restart loses nothing and a crash at most ~1 s of
+  # clicks. QUEUE_MAXMEMORY makes it small for the full-queue experiment.
+  queue:
+    image: redis:8
+    command: ["redis-server", "--maxmemory", "${QUEUE_MAXMEMORY:-256mb}", "--maxmemory-policy", "noeviction",
+              "--appendonly", "yes", "--appendfsync", "everysec", "--save", ""]
+    volumes:
+      - queuedata:/data
+    ports:
+      - "127.0.0.1:16380:6379"   # localhost only
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Measures the click queue from outside the worker: events waiting, the oldest
+  # one's age, pending, and how long the worker has been idle. The worker can't
+  # report these itself: when it dies, its metrics go with it. Follows
+  # CLICKS_REDIS_URL, so in the one-Redis setup it watches the cache's Redis.
+  queue-exporter:
+    image: oliver006/redis_exporter:v1.67.0
+    command: ["--redis.addr=${CLICKS_REDIS_URL:-redis://queue:6379}", "--check-streams=clicks"]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      queue:
+        condition: service_healthy
+
+  # Counts click events from the queue into Postgres in batches (bin/click_worker).
+  # Built from today's code even when RUBY_SRC points the apps at an old commit,
+  # which has no worker. Metrics for Prometheus on :9394.
+  click-worker:
+    build: ./apps/ruby
+    command: ["bundle", "exec", "ruby", "bin/click_worker"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-shortener}
+      CLICKS_REDIS_URL: ${CLICKS_REDIS_URL:-redis://queue:6379}
+      CLICK_WORKER_NAME: counter-1   # the same after every restart: see bin/click_worker
+      CLICK_BATCH: ${CLICK_BATCH:-1000}
+      CLICK_LINGER: ${CLICK_LINGER:-0.5}
+    cpus: 1
+    mem_limit: 256m
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      db:
+        condition: service_healthy
+      queue:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "ruby", "-rsocket", "-e", "TCPSocket.new('127.0.0.1', 9394).close"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   # --- Implementations: one service per language, all matching CONTRACT.md ---
 
   ruby:
@@ -83,6 +150,11 @@ services:
       # pool experiment, e.g. DB_POOL=2 docker compose up -d ruby
       PUMA_THREADS: ${PUMA_THREADS:-5}
       DB_POOL: ${DB_POOL:-5}
+      # How long a call to a dependency may take before the app gives up on it, in
+      # seconds. REDIS_TIMEOUT=0.5 and DB_STATEMENT_TIMEOUT=0 (no limit) are the old
+      # values, for the slow-redis and lock-writes experiments.
+      REDIS_TIMEOUT: ${REDIS_TIMEOUT:-0.05}
+      DB_STATEMENT_TIMEOUT: ${DB_STATEMENT_TIMEOUT:-0.2}
       # Cache-aside settings. CACHE_ENABLED=false docker compose up -d ruby turns it off.
       CACHE_ENABLED: ${CACHE_ENABLED:-true}
       CACHE_TTL: ${CACHE_TTL:-3600}
@@ -91,8 +163,14 @@ services:
       # at RATE_LIMIT_PER_MINUTE. Load tests need RATE_LIMIT_ENABLED=false: k6 sends
       # every write from one IP, so a real limit refuses almost all of them.
       RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      EDGE_CACHE_SECONDS: ${EDGE_CACHE_SECONDS:-0}   # how long the edge may keep a redirect
       RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-30}
       RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-30}
+      # Each redirect adds a click event to the queue Redis. CLICKS_REDIS_URL=redis://cache:6379
+      # puts them on the cache instead (the one-Redis experiment); CLICKS_ENABLED=false
+      # records none, for before/after comparisons.
+      CLICKS_ENABLED: ${CLICKS_ENABLED:-true}
+      CLICKS_REDIS_URL: ${CLICKS_REDIS_URL:-redis://queue:6379}
     # No host port: several instances can't all bind the same port on your Mac,
     # so every request goes through nginx, as real traffic would. To reach one
     # instance directly: docker compose exec ruby ruby -rnet/http -e 'puts Net::HTTP.get(URI("http://localhost:8000/healthz"))'
@@ -121,6 +199,8 @@ services:
         condition: service_healthy
       cache:
         condition: service_healthy
+      queue:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "ruby", "-rnet/http", "-e", "exit Net::HTTP.get_response(URI('http://localhost:8000/healthz')).code == '200'"]
       interval: 5s
@@ -136,10 +216,12 @@ services:
     volumes:
       # Mount the folder, not the file: editors save by replacing the file, and a
       # single-file mount stays attached to the old, deleted copy.
-      # After editing, run: docker compose exec lb nginx -s reload
+      # After editing, check and reload:
+      #   docker compose exec lb nginx -t -c /etc/nginx/lab/nginx.conf && docker compose exec lb nginx -s reload
       - ./nginx:/etc/nginx/lab:ro
     # Use our main config (connection limits) instead of the image's.
     command: ["nginx", "-c", "/etc/nginx/lab/nginx.conf", "-g", "daemon off;"]
+    networks: [default, edge]   # edge: where the edge proxy reaches it
     depends_on:
       ruby:
         condition: service_healthy
@@ -147,6 +229,66 @@ services:
       # 127.0.0.1, not localhost: in Alpine, localhost resolves to IPv6 ::1 first,
       # and nginx here listens on IPv4 only.
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Makes the edge's self-signed TLS certificate into the edgetls volume, then exits,
+  # before the edge starts (a one-shot, like a Kubernetes init container). Nothing is
+  # written to the repo or the host. EDGE_TLS_KEY picks the key: ecdsa (P-256, the
+  # default) or rsa (2048 bits); a new value makes a new certificate and restarts the
+  # edge. The Postgres image only because it's already here and has openssl; no
+  # Postgres runs.
+  edge-cert:
+    image: postgres:17
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        cd /tls
+        [ "$$(cat key-type 2>/dev/null)" = "$$EDGE_TLS_KEY" ] && exit 0
+        case "$$EDGE_TLS_KEY" in
+          ecdsa) key="ec -pkeyopt ec_paramgen_curve:P-256" ;;
+          rsa)   key="rsa:2048" ;;
+          *) echo "EDGE_TLS_KEY must be ecdsa or rsa, not '$$EDGE_TLS_KEY'" >&2; exit 1 ;;
+        esac
+        openssl req -x509 -newkey $$key -nodes -days 365 -subj /CN=localhost \
+          -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -keyout edge.key -out edge.crt 2>/dev/null
+        echo "$$EDGE_TLS_KEY" > key-type
+        echo "made a self-signed $$EDGE_TLS_KEY certificate for localhost"
+    environment:
+      EDGE_TLS_KEY: ${EDGE_TLS_KEY:-ecdsa}
+    volumes:
+      - edgetls:/tls
+    network_mode: none
+
+  # The edge: stands in for a CDN in front of lb, the origin (edge/default.conf).
+  # Clients that go through it use :8081 (HTTP) or :8443 (HTTPS); :8080 still
+  # reaches the origin directly.
+  edge:
+    image: nginx:1.30-alpine
+    ports:
+      - "127.0.0.1:8081:80"
+      - "127.0.0.1:8443:443"
+    volumes:
+      - ./nginx:/etc/nginx/lab:ro         # the same main config as lb (connection limits)
+      - ./edge:/etc/nginx/lab/conf.d:ro   # its own site config in place of lb's
+      # Its rate limit on POST /shorten, on or off with the apps' (nginx can't read
+      # environment variables, so the variable picks which file is mounted).
+      - ./edge/rate-limit/${RATE_LIMIT_ENABLED:-true}.conf:/etc/nginx/edge-rate-limit.conf:ro
+      - edgetls:/etc/nginx/tls:ro         # the certificate and key edge-cert made
+    command: ["nginx", "-c", "/etc/nginx/lab/nginx.conf", "-g", "daemon off;"]
+    networks:
+      edge:
+        ipv4_address: 172.30.250.10   # fixed, so the origin can trust exactly this address
+    depends_on:
+      lb:
+        condition: service_healthy
+      edge-cert:
+        condition: service_completed_successfully
+        restart: true   # a new certificate (EDGE_TLS_KEY changed) restarts the edge to load it
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/edge/healthz"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -197,7 +339,17 @@ services:
     depends_on:
       - prometheus
 
+networks:
+  # Between the edge and the origin's load balancer only. A fixed subnet, so the
+  # edge can have a fixed address.
+  edge:
+    ipam:
+      config:
+        - subnet: 172.30.250.0/24
+
 volumes:
   pgdata:
   pgreplica:
+  queuedata:
   promdata:
+  edgetls:     # the edge's TLS certificate and key (edge-cert)
