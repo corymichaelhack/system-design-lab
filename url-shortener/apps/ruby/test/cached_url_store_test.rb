@@ -2,16 +2,18 @@ require "minitest/autorun"
 require_relative "../lib/cached_url_store"
 
 # A stand-in for Redis that records each key's TTL. Set `down = true` to make every
-# call fail the way redis-client does when it can't connect.
+# call fail the way redis-client does when it can't connect, or `full = true` to
+# refuse every SET the way Redis does when it hits maxmemory and can't evict enough.
 class FakeRedis
   attr_reader :data, :ttls, :calls
-  attr_accessor :down
+  attr_accessor :down, :full
 
   def initialize
     @data = {}
     @ttls = {}
     @calls = 0
     @down = false
+    @full = false
   end
 
   def call(command, key, *args)
@@ -22,6 +24,8 @@ class FakeRedis
     when "GET" then @data[key]
     when "DEL" then @ttls.delete(key); @data.delete(key) ? 1 : 0
     when "SET"
+      raise RedisClient::OutOfMemoryError, "OOM command not allowed when used memory > 'maxmemory'." if full
+
       @data[key] = args[0]
       @ttls[key] = args[2] # SET key value EX ttl
       "OK"
@@ -60,6 +64,7 @@ class CachedUrlStoreTest < Minitest::Test
   def setup
     @redis = FakeRedis.new
     @results = []
+    @writes = []
     @logs = []
     @now = 0.0 # the circuit breaker's monotonic clock, in seconds
   end
@@ -69,7 +74,8 @@ class CachedUrlStoreTest < Minitest::Test
     CachedUrlStore.new(store, redis: @redis, ttl: ttl, negative_ttl: negative_ttl,
                        breaker: breaker, log: ->(message) { @logs << message },
                        clock: -> { NOW }, random: Random.new(1),
-                       on_lookup: ->(result) { @results << result })
+                       on_lookup: ->(result) { @results << result },
+                       on_write: ->(result) { @writes << result })
   end
 
   def known_link_store
@@ -105,6 +111,7 @@ class CachedUrlStoreTest < Minitest::Test
 
     assert_equal "https://a.example", cached(store).find("abc123")
     refute @redis.data.key?("url:abc123")
+    assert_empty @writes, "no SET was sent, so there is no write to count"
   end
 
   def test_unknown_codes_are_cached_briefly
@@ -129,6 +136,30 @@ class CachedUrlStoreTest < Minitest::Test
     assert_equal "https://new.example", cache.find("100000")
   end
 
+  def test_each_miss_reports_whether_its_cache_write_was_stored
+    cache = cached(known_link_store)
+
+    cache.find("abc123") # miss: caches the link
+    cache.find("abc123") # hit: nothing to write
+    cache.find("nope00") # miss: caches "not found"
+
+    assert_equal %i[stored stored], @writes
+  end
+
+  # --- Redis full: it answers, but refuses writes ------------------------------
+
+  def test_a_full_redis_refuses_writes_and_the_refusal_is_reported
+    @redis.full = true
+    store = known_link_store
+    cache = cached(store)
+
+    assert_equal "https://a.example", cache.find("abc123")
+    assert_equal "https://a.example", cache.find("abc123")
+    assert_equal 2, store.lookups, "nothing was cached, so both reads went to the database"
+    assert_equal %i[miss miss], @results, "to the lookup metric this looks like ordinary misses"
+    assert_equal %i[refused refused], @writes, "the write metric shows why"
+  end
+
   def test_pool_stats_come_from_the_database_store
     assert_equal({ primary: { size: 5, available: 5 } }, cached(FakeStore.new).pool_stats)
   end
@@ -142,6 +173,19 @@ class CachedUrlStoreTest < Minitest::Test
     assert_equal "https://a.example", cache.find("abc123")
     assert_nil cache.find("nope00")
     assert_equal %i[unavailable unavailable], @results
+    assert_empty @writes, "with Redis down there's no point trying to fill it"
+  end
+
+  def test_a_write_that_fails_after_a_good_read_reports_unavailable
+    @redis.define_singleton_method(:call) do |command, *args|
+      raise RedisClient::ReadTimeoutError, "Waited 1.0 seconds" if command == "SET"
+
+      super(command, *args)
+    end
+    cached(known_link_store).find("abc123")
+
+    assert_equal %i[miss], @results
+    assert_equal %i[unavailable], @writes
   end
 
   def test_create_succeeds_when_redis_is_down

@@ -176,7 +176,8 @@ python3 panel/server.py      # then open http://localhost:8090; Ctrl-C to stop
 The architecture as a diagram, with what users see updating every second. Start
 some load, then click a box: stop Redis, restart Postgres, kill an app instance.
 The design switches change the setup (cache off, a smaller DB pool, a 3 MB cache),
-and "Which codes" sends 90% of reads to 1% of the codes. Every action is also
+and "Which codes" sends 90% of reads to 1% of the codes. Redis turns amber when it's
+up but refusing writes (out of memory). Every action is also
 marked on the Grafana dashboard. Ctrl-C stops the load and puts normal settings and
 every service back.
 
@@ -598,4 +599,24 @@ key, stayed over the limit, and refused 77,713 writes with "OOM" errors: a 0% hi
 hot keys or not. The app hid it. A failed cache write is ignored on purpose, and reads
 kept working, so the circuit breaker never opened; the metrics just showed misses. A
 Redis that *starts* at 3 MB sizes its bookkeeping for what fits: 0 refused writes.
-Counting refused cache writes is on the checklist.
+
+**Now it's counted: `cache_writes_total`.** Each miss reports whether its answer got
+into the cache: `stored`, `refused` (Redis answered with an error) or `unavailable`.
+Rerun of the live shrink to 3 MB, at 1,000 reads/s for 20 s:
+
+| What | Count |
+| --- | --- |
+| Cache writes refused (`cache_writes_total{result="refused"}`) | 19,982 |
+| OOM replies, by Redis's own count (`INFO errorstats`) | 20,000 |
+| The other OOM replies: the rate limiter's, its script being the only other write (its breaker soon stopped calling) | 18 |
+| Writes the rate limiter let through without limiting | all 200 |
+| Errors users saw / p99 | 0 / 1 ms |
+
+Users saw nothing; from outside, only the replica's jump from ~0 to ~1,000 tx/s gave
+it away. And **a full Redis switched the rate limiter off.** Its token-bucket script
+writes, so Redis refused it too, and the limiter fails open by design (a Redis
+problem mustn't block every write). Its own metric already showed that
+(`rate_limit_checks_total{result="unavailable"}`); the cache's didn't, until now. The
+timeline prints both totals when they aren't 0, the control panel turns Redis amber
+("refusing writes") and shows its memory use against its limit, and Grafana has a
+"Cache writes after a miss" panel.

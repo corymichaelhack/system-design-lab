@@ -24,7 +24,7 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | Load test | [load/load.js](../load/load.js) | 100 reads per write at a fixed arrival rate, with p99 and error thresholds |
 | Ceiling sweep | [scripts/ceiling.sh](../scripts/ceiling.sh) | Runs the load test at rising rates; samples CPU per container |
 | App metrics | [apps/ruby/lib/metrics.rb](../apps/ruby/lib/metrics.rb) | `/metrics`: requests, latency, CPU, DB pool, labeled by route pattern |
-| Monitoring | [monitoring/](../monitoring/) | Prometheus scrape config, Grafana datasource and 13-panel dashboard (one exporter per Postgres server, replication lag, DB pool waits); faults marked as annotations |
+| Monitoring | [monitoring/](../monitoring/) | Prometheus scrape config, Grafana datasource and 14-panel dashboard (one exporter per Postgres server, replication lag, DB pool waits, refused cache writes); faults marked as annotations |
 | Cache-aside | [apps/ruby/lib/cached_url_store.rb](../apps/ruby/lib/cached_url_store.rb) | Wraps the Postgres store: TTL with jitter, capped at expiry; negative caching; `DEL` on create |
 | Circuit breaker | [apps/ruby/lib/circuit_breaker.rb](../apps/ruby/lib/circuit_breaker.rb) | Skips Redis for 5 s after 3 failures in a row, so an outage costs no timeouts |
 | Read replica | [db/replica/start.sh](../db/replica/start.sh), [db/init/002_replication.sh](../db/init/002_replication.sh) | Copies the primary on first start, then streams; a `replicator` role that can't read tables |
@@ -38,6 +38,7 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | Full warm-up | [load/warm.js](../load/warm.js) | Reads every code once, so every run starts from the same warm cache |
 | Experiment index | [EXPERIMENTS.md](../EXPERIMENTS.md) | Each experiment's question, rerun command, result, and the old commits to rerun "before the fix" |
 | Pool wait metric | [apps/ruby/lib/pg_pool.rb](../apps/ruby/lib/pg_pool.rb) | `db_pool_wait_seconds`: how long each request waited for a free database connection |
+| Cache write metric | [apps/ruby/lib/cached_url_store.rb](../apps/ruby/lib/cached_url_store.rb) | `cache_writes_total`: did each miss's answer get into the cache (stored, refused, unavailable)? Shown by the timeline, the panel and Grafana |
 | Hot-key traffic | [load/load.js](../load/load.js) | `HOT_SHARE` percent of reads to the `HOT_KEYS` hottest codes |
 | Control panel | [panel/](../panel/) | The architecture as a diagram: click a box to stop, start, empty or kill it; live charts from nginx's log and Prometheus |
 | Cache rules | [CONTRACT.md](../CONTRACT.md#caching) | Key format and TTLs, shared by every language so they share one cache |
@@ -81,6 +82,7 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | One connection's ceiling | ~1,520 queries/s per instance, so ~0.66 ms held per query (Little's law) |
 | 3 MB cache (~8,500 of 100k codes), uniform vs. 90% to 1% of codes | Hit rate 8% vs. 91%; replica ~1,800 vs. ~190 tx/s |
 | One key at 1,000 reads/s, expired every 100 ms | 317 misses for 300 expiries: ~1 query each, p99 1.4 ms |
+| Redis shrunk to 3 MB while running, 1,000 reads/s for 20 s | 19,982 refused cache writes (Redis counted 20,000 OOM replies; 18 were the rate limiter's); 0 errors, p99 1 ms; all 200 writes unlimited |
 
 Full tables: the Results section of the [README](../README.md#results).
 
@@ -208,6 +210,11 @@ Full tables: the Results section of the [README](../README.md#results).
 - **A small cache from the start, not a cache shrunk mid-run.** Shrinking a live Redis
   refused every write (see What broke). `CACHE_MAXMEMORY=3mb` starts small, and the
   runner counts the keys it really holds instead of assuming.
+- **Count refused writes; leave the circuit breaker alone.** A refused write still counts
+  as a breaker failure, but the next successful read resets the count, so the cache's
+  breaker stayed closed and hits kept being served. The limiter's breaker opened, since
+  every limiter call writes. Both fail open either way, so changing the breaker would
+  change behavior for no measured gain. The fix was to make the failure visible.
 - **No request coalescing for hot keys.** Measured: an expiring key read 1,000 times/s
   cost one extra query. Coalescing would add code for a problem this system doesn't have.
 - **A control panel next to the runner, not instead of it.** The panel is for poking at
@@ -250,6 +257,7 @@ Full tables: the Results section of the [README](../README.md#results).
 | Shrinking Redis to "10% of the keys" gave a 0% hit rate, hot keys too | Redis counts its own bookkeeping against `maxmemory`, and it doesn't shrink as keys go: Redis evicted everything and refused 77,713 writes (OOM) | Check what a limit really counts. And our metrics hid it: failed cache writes are ignored, so it looked like misses |
 | I predicted a pool of 1 would "start to queue" at 5,000 reads/s | It collapsed: one connection can serve ~1,520 queries/s per instance, and each needed 1,667 | Past 100% utilization a queue never drains; do the Little's-law arithmetic with a measured hold time |
 | Users waited 1.8 s, but the pool's wait metric said ~47 ms | Threads stuck on the pool stopped Puma accepting; requests queued in the socket, outside the app | Measure latency at the edge too; a queue moves to wherever nobody is looking |
+| A full Redis switched the rate limiter off, silently for the cache | The limiter's script writes, so Redis refused it (OOM), and the limiter fails open by design | Failing open means any Redis error turns the protection off: alert on the limiter's `unavailable`, not only on Redis being down |
 | Stopping the panel didn't put settings back | I signalled the wrapper shell, not Python; and a background process starts with Ctrl-C ignored | Install the signal handler explicitly; check which process you're signalling |
 
 ## Interview questions this weekend answers
@@ -320,10 +328,13 @@ Full tables: the Results section of the [README](../README.md#results).
   a stampede when a hot key expires (measured: ~1 extra query here, because a refill
   takes 1 ms; it matters when the refill is slow) and a hot shard in a cluster. Fixes:
   request coalescing, refreshing early, a copy in each app's memory.
+- *How would you notice a cache that's failing quietly?* Count the writes, not only the
+  reads. A full Redis still answers every GET, so the hit rate just falls, and that looks
+  like cold keys. `cache_writes_total{result="refused"}` showed 19,982 refusals that
+  users and the lookup metrics never saw.
 
 ## Next
 
-1. Count refused cache writes (`cache_writes_total`), so a full Redis shows in the metrics.
-2. Find why 3 instances give 1.8x: raise nginx's upstream `keepalive`, compare CPU per request.
-3. Run k6 inside the Docker network to get past the macOS connection limit.
-4. Wrap up: finish this journal, merge `weekend-2` into `main`.
+1. Find why 3 instances give 1.8x: raise nginx's upstream `keepalive`, compare CPU per request.
+2. Run k6 inside the Docker network to get past the macOS connection limit.
+3. Wrap up: finish this journal, merge `weekend-2` into `main`.

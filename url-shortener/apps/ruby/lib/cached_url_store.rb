@@ -20,16 +20,23 @@ require_relative "circuit_breaker"
 class CachedUrlStore
   KEY_PREFIX = "url:"
   NOT_FOUND = "" # stored for unknown codes; no real long URL is empty
-  UNAVAILABLE = Object.new.freeze # returned by redis_call when Redis wasn't usable
+
+  # What redis_call returns instead of a result when Redis wasn't usable.
+  Failure = Data.define(:reason)
+  UNAVAILABLE = Failure.new(:unavailable) # circuit open, or Redis unreachable or too slow
+  REFUSED = Failure.new(:refused) # Redis answered with an error, e.g. out of memory
 
   # redis:     anything with `call(command, *args)`, e.g. a RedisClient pool
   # ttl:       seconds to keep a found link (with ±10% jitter)
   # breaker:   decides when to skip Redis (see CircuitBreaker)
   # on_lookup: called with :hit, :negative_hit, :miss or :unavailable, for metrics
+  # on_write:  called after each miss with :stored, :refused or :unavailable: did
+  #            the answer get into the cache? A full Redis still answers GETs, so
+  #            without this its refusals look like ordinary misses.
   # log:       called with a line when the circuit opens or closes
   def initialize(store, redis:, ttl:, negative_ttl:,
                  breaker: CircuitBreaker.new(threshold: 3, cooldown: 5),
-                 on_lookup: ->(_) {}, log: ->(message) { warn(message) },
+                 on_lookup: ->(_) {}, on_write: ->(_) {}, log: ->(message) { warn(message) },
                  clock: -> { Time.now }, random: Random.new)
     @store = store
     @redis = redis
@@ -37,6 +44,7 @@ class CachedUrlStore
     @negative_ttl = negative_ttl
     @breaker = breaker
     @on_lookup = on_lookup
+    @on_write = on_write
     @log = log
     @clock = clock
     @random = random
@@ -55,7 +63,7 @@ class CachedUrlStore
   # Returns the long URL, or nil if the code is unknown or expired.
   def find(code)
     cached = redis_call("GET", key(code))
-    if cached.equal?(UNAVAILABLE)
+    if cached.is_a?(Failure)
       @on_lookup.call(:unavailable)
       return @store.lookup(code)&.fetch(:long_url)
     end
@@ -69,10 +77,10 @@ class CachedUrlStore
     link = @store.lookup(code)
     if link
       ttl = ttl_for(link[:expires_at])
-      redis_call("SET", key(code), link[:long_url], "EX", ttl) if ttl.positive?
+      fill(code, link[:long_url], ttl) if ttl.positive?
       link[:long_url]
     else
-      redis_call("SET", key(code), NOT_FOUND, "EX", @negative_ttl)
+      fill(code, NOT_FOUND, @negative_ttl)
       nil
     end
   end
@@ -81,8 +89,14 @@ class CachedUrlStore
 
   def key(code) = "#{KEY_PREFIX}#{code}"
 
-  # Runs one Redis command. Returns its result, or UNAVAILABLE if the circuit is
-  # open or the command failed. Never raises for Redis errors.
+  def fill(code, value, ttl)
+    result = redis_call("SET", key(code), value, "EX", ttl)
+    @on_write.call(result.is_a?(Failure) ? result.reason : :stored)
+  end
+
+  # Runs one Redis command. Returns its result, or a Failure: UNAVAILABLE if the
+  # circuit is open or Redis didn't answer, REFUSED if Redis answered with an
+  # error. Never raises for Redis errors.
   def redis_call(*command)
     return UNAVAILABLE unless @breaker.allow?
 
@@ -93,7 +107,7 @@ class CachedUrlStore
     if @breaker.failure!
       @log.call("cache: Redis unavailable (#{e.class}: #{e.message}); using Postgres only, retrying in a few seconds")
     end
-    UNAVAILABLE
+    e.is_a?(RedisClient::CommandError) ? REFUSED : UNAVAILABLE
   end
 
   # Jitter spreads expiries out: links cached in the same second (say, right after

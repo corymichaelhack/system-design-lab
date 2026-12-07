@@ -54,6 +54,7 @@ Grafana dashboard covers all of them:
 | `db_pool_in_use` | gauge | `pool` | Connections checked out right now |
 | `db_pool_wait_seconds` | histogram | `pool` | Time a request waited for a free connection; buckets from 10 µs to 5 s |
 | `cache_lookups_total` | counter | `result` | Redis lookups for `GET /{code}`: `hit`, `negative_hit`, `miss`, or `unavailable` (Redis down, read from Postgres) |
+| `cache_writes_total` | counter | `result` | Cache fills after a miss: `stored`, `refused` (Redis answered with an error, usually out of memory), or `unavailable` (Redis didn't answer). Not counted when the lookup already found Redis down |
 | `rate_limit_checks_total` | counter | `result` | Rate limit checks for `POST /shorten`: `allowed`, `limited` (answered 429), or `unavailable` (Redis down, not limiting) |
 
 `route` is the route pattern (`GET /:code`), never the real path: one label value
@@ -61,7 +62,7 @@ per code would create a time series per link.
 
 At startup, create these series at 0: `http_requests_total` for `GET /:code` with
 `302`, `404`, `500`, `503` and `POST /shorten` with `201`, `400`, `429`, `500`, `503`,
-and `cache_lookups_total` and `rate_limit_checks_total` for every `result`. A series that first appears at 1 has no
+and `cache_lookups_total`, `cache_writes_total` and `rate_limit_checks_total` for every `result`. A series that first appears at 1 has no
 earlier sample, so `rate()` and `increase()` miss that first request: the first 503s
 after a deploy would be invisible. Histogram buckets start at 0.25 ms:
 `0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5`.

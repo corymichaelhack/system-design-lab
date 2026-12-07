@@ -123,6 +123,14 @@ for i, row in enumerate(rows):
 
 print(f"\nTotals: {totals['read_err']} read errors, {totals['write_err']} write errors, "
       f"{totals['limited']} rate-limited (429), {totals['retried']} retried by nginx on another instance.")
+# Redis can answer every read and still refuse writes (out of memory). Those reads then
+# look like ordinary misses, and the rate limiter, whose script writes, stops limiting.
+refused = sum(per_row('cache_writes_total{result="refused"}').values())
+if refused:
+    print(f"Redis refused {refused:,.0f} cache writes (out of memory?): those misses were never cached.")
+unlimited = sum(per_row('rate_limit_checks_total{result="unavailable"}').values())
+if unlimited:
+    print(f"The rate limiter couldn't use Redis for {unlimited:,.0f} writes, so it didn't limit them.")
 print("reads/s and writes/s are successful requests per second; the other request columns are counts per row.")
 print("p99 is nginx's total time for every request in the row: what clients waited.")
 print("pool wait ms is the p99 wait for a free database connection, from the apps' histogram.")

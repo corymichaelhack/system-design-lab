@@ -87,8 +87,12 @@ Break-it experiments: run each under load and write one line on what happened.
     our metrics only showed misses
 - [x] Control panel: the architecture as a clickable diagram with live charts
   (`python3 panel/server.py`, http://localhost:8090)
-- [ ] Count refused cache writes (`cache_writes_total`), so a full or failing Redis shows
+- [x] Count refused cache writes (`cache_writes_total`), so a full or failing Redis shows
   in the metrics instead of looking like misses
+  - Live shrink to 3 MB at 1,000 reads/s: 19,982 refused, matching Redis's own OOM count
+    (20,000, the other 18 from the rate limiter). Users saw 0 errors, p99 1 ms
+  - A full Redis also switched the rate limiter off (its script writes; it fails open):
+    all 200 writes went through unlimited
 - [x] Flush Redis under load (cold cache). How long until p99 recovers?
   - Measured with the Redis restart above (it comes back empty), at 2,000 req/s: p99 never moved
     (under 1 ms in the app). Hit rate refills slowly, ~32% after 30 s, because k6 picks codes

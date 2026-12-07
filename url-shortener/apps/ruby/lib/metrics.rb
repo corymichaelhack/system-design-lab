@@ -29,6 +29,11 @@ module Metrics
     docstring: "Redis lookups for GET /:code: hit, negative_hit (cached 'not found') or miss",
     labels: [:result]
   )
+  CACHE_WRITES = REGISTRY.counter(
+    :cache_writes_total,
+    docstring: "Redis writes after a miss: stored, refused (Redis answered with an error, e.g. out of memory) or unavailable (Redis down)",
+    labels: [:result]
+  )
   RATE_LIMIT_CHECKS = REGISTRY.counter(
     :rate_limit_checks_total,
     docstring: "Rate limit checks for POST /shorten: allowed, limited, or unavailable (Redis down, not limiting)",
@@ -54,6 +59,7 @@ module Metrics
     statuses.each { |status| REQUESTS.init_label_set(route: route, status: status) }
   end
   %w[hit negative_hit miss unavailable].each { |result| CACHE_LOOKUPS.init_label_set(result: result) }
+  %w[stored refused unavailable].each { |result| CACHE_WRITES.init_label_set(result: result) }
   %w[allowed limited unavailable].each { |result| RATE_LIMIT_CHECKS.init_label_set(result: result) }
 
   # Records every request under its route PATTERN ("GET /:code"), never its real

@@ -53,7 +53,8 @@ Every experiment below was last run end to end with this script on December 6, 2
   requests nginx retried on another instance, p99), next to what happened inside,
   from Prometheus (cache hit rate, exact cache misses, transactions per second on each
   Postgres server, app instances up, the busiest instance's CPU, the p99 wait for a
-  database connection).
+  database connection). Below the totals it says when Redis refused cache writes or
+  the rate limiter couldn't use Redis, which the columns alone don't show.
 - **The control panel** (`python3 panel/server.py`, then http://localhost:8090): the
   architecture as a diagram. Click Redis, a Postgres server or an app instance to stop,
   start, empty or kill it, with live charts of what users see. The same faults as here,

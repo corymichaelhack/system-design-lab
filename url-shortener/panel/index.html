@@ -201,6 +201,12 @@ function recent(seconds) {
   return { n: t.length, reads: sum('reads'), writes: sum('writes'), errors: sum('errors'), limited: sum('limited'),
            retried: sum('retried'), p99: Math.max(0, ...t.map((b) => b.p99 || 0)), apps: t.map((b) => b.apps) };
 }
+// Redis can be up and still refuse every write (out of memory). Reads then look like
+// ordinary misses, so say it on the box.
+function cacheStatus(c, offInDesign) {
+  const st = status(c, offInDesign);
+  return st.text === 'up' && latest().refused >= 0.5 ? { cls: '', text: 'refusing writes', color: 'var(--warning)' } : st;
+}
 function status(c, offInDesign) {
   if (!c) return { cls: 'down', text: 'gone', color: 'var(--critical)' };
   if (c.state !== 'running') return { cls: 'down', text: 'down', color: 'var(--critical)' };
@@ -271,7 +277,7 @@ function drawDiagram() {
   if (list.length) svg('path', { d: `M580,${(slots[0] ?? 20) + 40} L580,320`, class: 'edge' }, edges);
 
   const hit = L.hit, prim = L.primary_tx, repl = L.replica_tx; // Prometheus, every few seconds
-  const cacheSt = status(service('cache'), cacheOff);
+  const cacheSt = cacheStatus(service('cache'), cacheOff);
   edge(edges, 'M580,60 L630,60', cacheOff ? 0 : total);
   node(nodes, 'cache', 630, 20, 180, 80, `Redis${s.CACHE_MAXMEMORY !== '256mb' ? ` (${s.CACHE_MAXMEMORY})` : ''}`,
        cacheOff ? 'off in the design' : `${fmt(L.keys)} keys · hit ${hit == null ? '–' : fmt(hit, 1) + '%'}`, cacheSt);
@@ -299,14 +305,15 @@ function drawInspector() {
     app: app && [['CPU', app.cpu == null ? '–' : `${fmt(app.cpu)}% of its 1 vCPU`], ['Container', app.name],
                  ['Address', app.ip || '–']],
     cache: [['Keys', fmt(L.keys)], ['Hit rate', L.hit == null ? '–' : `${fmt(L.hit, 1)}%`],
-            ['Memory limit', state.settings.CACHE_MAXMEMORY === '256mb' ? '256 MB: room for every code' : `${state.settings.CACHE_MAXMEMORY}: room for a fraction of the codes`]],
+            ['Refused writes', L.refused == null ? '–' : `${fmt(L.refused)}/s`],
+            ['Memory', L.mem_max == null ? '–' : `${fmt(L.mem_used / 1048576, 1)} MB used of ${fmt(L.mem_max / 1048576, 1)} MB`]],
     db: [['Transactions', `${fmt(L.primary_tx)}/s`], ['Pool wait, p99', L.pool_wait == null ? '–' : `${fmt(L.pool_wait, 2)} ms`]],
     'db-replica': [['Transactions', `${fmt(L.replica_tx)}/s`], ['Pool wait, p99', L.pool_wait == null ? '–' : `${fmt(L.pool_wait, 2)} ms`]],
   }[key] || [];
 
   const target = app ? app.name : selected;
   const actions = state.actions[target] || [];
-  const st = c ? status(c) : null;
+  const st = c ? (key === 'cache' ? cacheStatus(c) : status(c)) : null;
   box.innerHTML = '';
   const h = document.createElement('h3');
   h.textContent = app ? `App instance ${app.name.split('-').pop()}` : title;

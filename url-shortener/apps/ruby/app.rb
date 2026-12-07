@@ -41,7 +41,8 @@ class Shortener < Sinatra::Base
         redis: redis,
         ttl: Integer(ENV.fetch("CACHE_TTL", "3600")),
         negative_ttl: Integer(ENV.fetch("CACHE_NEGATIVE_TTL", "30")),
-        on_lookup: ->(result) { Metrics::CACHE_LOOKUPS.increment(labels: { result: result.to_s }) }
+        on_lookup: ->(result) { Metrics::CACHE_LOOKUPS.increment(labels: { result: result.to_s }) },
+        on_write: ->(result) { Metrics::CACHE_WRITES.increment(labels: { result: result.to_s }) }
       )
     end
 

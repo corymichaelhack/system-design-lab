@@ -201,6 +201,8 @@ QUERIES = {
     "primary_tx": 'sum(rate(pg_stat_database_xact_commit{datname="shortener",role="primary"}[10s]))',
     "replica_tx": 'sum(rate(pg_stat_database_xact_commit{datname="shortener",role="replica"}[10s]))',
     "pool_wait": '1000 * histogram_quantile(0.99, sum by (le) (rate(db_pool_wait_seconds_bucket[10s])))',
+    # Redis answers reads but refuses writes when it is out of memory.
+    "refused": 'sum(rate(cache_writes_total{result="refused"}[10s]))',
 }
 
 
@@ -219,8 +221,15 @@ class Inside:
         for c in containers.values():
             if c["service"] == "ruby":
                 c["cpu"] = cpu_by_ip.get(c.get("ip"))
-        ok, keys = run("docker", "compose", "exec", "-T", "cache", "redis-cli", "DBSIZE", timeout=5)
-        numbers["keys"] = int(keys) if ok and keys.isdigit() else None
+        # Redis's own numbers, not the panel's setting: a limit changed by hand
+        # (CONFIG SET maxmemory) shows here too.
+        ok, out = run("docker", "compose", "exec", "-T", "cache", "sh", "-c",
+                      "redis-cli DBSIZE && redis-cli INFO memory", timeout=5)
+        lines = out.splitlines() if ok else []
+        memory = dict(line.strip().split(":", 1) for line in lines[1:] if ":" in line)
+        numbers["keys"] = int(lines[0]) if lines and lines[0].isdigit() else None
+        numbers["mem_used"] = int(memory["used_memory"]) if "used_memory" in memory else None
+        numbers["mem_max"] = int(memory["maxmemory"]) if "maxmemory" in memory else None
         numbers["t"] = int(time.time())
         with self.lock:
             self.containers = containers
