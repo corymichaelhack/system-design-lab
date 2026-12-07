@@ -28,3 +28,4 @@ url-shortener/load/results/experiments/
 url-shortener/load/results/panel-k6.txt
 url-shortener/load/results/cpu/
 url-shortener/load/results/code-generation/
+__pycache__/
