@@ -25,6 +25,8 @@ GEM
     prism (2.1.0-x86_64-darwin)
     prism (2.1.0-x86_64-linux-gnu)
     prism (2.1.0-x86_64-linux-musl)
+    prometheus-client (5.0.0)
+      base64
     puma (7.2.4)
       nio4r (~> 2.0)
     rack (3.2.9)
@@ -37,6 +39,8 @@ GEM
       rack (>= 3.0.0)
     rackup (2.3.1)
       rack (>= 3)
+    redis-client (0.31.0)
+      connection_pool
     sinatra (4.2.2)
       logger (>= 1.6.0)
       mustermann (~> 3.0)
@@ -61,8 +65,10 @@ DEPENDENCIES
   connection_pool (~> 2.5)
   minitest
   pg (~> 1.6)
+  prometheus-client (~> 5.0)
   puma (~> 7.0)
   rackup
+  redis-client (~> 0.31)
   sinatra (~> 4.1)
 
 CHECKSUMS
@@ -88,11 +94,13 @@ CHECKSUMS
   prism (2.1.0-x86_64-darwin) sha256=6c645d8e6afc742956c7518220ce5106367727c4d9980ac9ab386d55004ddab4
   prism (2.1.0-x86_64-linux-gnu) sha256=b2b647afce09551e650b8bb3e2fc91d7d73d392a09534ca307ec0d619c33bfd4
   prism (2.1.0-x86_64-linux-musl) sha256=249f45981726923e259b927902246219fa25ad10a76f43849c9aee1a3d3ec5b8
+  prometheus-client (5.0.0) sha256=18cdb3c26964bc4847e64729900cb0d3ecf5d8d51cd8b10e7d5fbf983e1b053f
   puma (7.2.4) sha256=abba6fb5d44354bb8dd904b34eb8f4071c23fffe3a9983dc49fd601a8e680ca3
   rack (3.2.9) sha256=8235c1d08f0c461bedcff4413bbeba888173e5b09e1332ae951c98f0ee460dcc
   rack-protection (4.2.2) sha256=0e75764dae462c4041544452ce568bb1f1ced556b791cd32ac479d0781065a99
   rack-session (2.1.2) sha256=595434f8c0c3473ae7d7ac56ecda6cc6dfd9d37c0b2b5255330aa1576967ffe8
   rackup (2.3.1) sha256=6c79c26753778e90983761d677a48937ee3192b3ffef6bc963c0950f94688868
+  redis-client (0.31.0) sha256=6820cb2a21e6795a823141f50fd25e655de2b8dc8ff833b43509a27b0263fd75
   sinatra (4.2.2) sha256=3a0e63c600eb65d7ad6fa0d597a9533f2870d1862cc63ab7b0f7f0ad449ad42f
   tilt (2.10.0) sha256=b8c832e193e7e1c70a05d1c7154702499982d383c510c89d53127be468bba4f7
 

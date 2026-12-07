@@ -9,8 +9,9 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-app}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
       POSTGRES_DB: ${POSTGRES_DB:-shortener}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator}   # for db/init/002_replication.sh
     ports:
-      - "15432:5432"   # host port 15432 avoids clashing with a local Postgres
+      - "127.0.0.1:15432:5432"   # localhost only; avoids clashing with a local Postgres
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./db/init:/docker-entrypoint-initdb.d:ro   # runs only on the first start
@@ -20,10 +21,43 @@ services:
       timeout: 3s
       retries: 10
 
+  # Read replica: a read-only copy of db, kept up to date by streaming replication.
+  # The app sends GET /{code} lookups here and writes to db. The first start copies
+  # the primary (db/replica/start.sh). To rebuild it, stop it and delete its
+  # pgreplica volume; the next start copies the primary again.
+  db-replica:
+    image: postgres:17
+    user: postgres   # the image's data folder belongs to postgres; no root needed
+    entrypoint: ["/replica/start.sh"]
+    environment:
+      PRIMARY_HOST: db
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator}
+    ports:
+      - "127.0.0.1:15433:5432"   # localhost only
+    volumes:
+      - pgreplica:/var/lib/postgresql/data
+      - ./db/replica:/replica:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      # Healthy = answering queries AND still a replica (in recovery), not a promoted copy.
+      test: ["CMD-SHELL", "psql -U ${POSTGRES_USER:-app} -d ${POSTGRES_DB:-shortener} -Atc 'SELECT pg_is_in_recovery()' | grep -qx t"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 60s   # the first start copies the whole database
+
   cache:
     image: redis:8
+    # Configured as a cache, not a database: a memory cap, evict the least
+    # recently used keys when full, and no snapshots to disk (a lost cache refills
+    # from Postgres). CACHE_MAXMEMORY=3mb makes a cache too small for every code,
+    # for the hot-keys experiment (EXPERIMENTS.md).
+    command: ["redis-server", "--maxmemory", "${CACHE_MAXMEMORY:-256mb}", "--maxmemory-policy", "allkeys-lru",
+              "--save", "", "--appendonly", "no"]
     ports:
-      - "16379:6379"
+      - "127.0.0.1:16379:6379"   # localhost only
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -33,20 +67,59 @@ services:
   # --- Implementations: one service per language, all matching CONTRACT.md ---
 
   ruby:
-    build: ./apps/ruby
+    # RUBY_SRC builds the app from another folder, e.g. an old commit checked out
+    # with `git worktree`, to rerun an experiment on code from before a fix
+    # (EXPERIMENTS.md). Infrastructure and settings stay as they are now.
+    build: ${RUBY_SRC:-./apps/ruby}
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-shortener}
+      DATABASE_REPLICA_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db-replica:5432/${POSTGRES_DB:-shortener}
+      # READ_REPLICA_ENABLED=false docker compose up -d ruby sends reads to the primary.
+      READ_REPLICA_ENABLED: ${READ_REPLICA_ENABLED:-true}
       REDIS_URL: redis://cache:6379
       BASE_URL: http://localhost:8080
       PORT: "8000"
-    ports:
-      - "8001:8000"   # direct access, bypassing nginx, for debugging
+      # Threads per instance and DB connections per instance. Override for the
+      # pool experiment, e.g. DB_POOL=2 docker compose up -d ruby
+      PUMA_THREADS: ${PUMA_THREADS:-5}
+      DB_POOL: ${DB_POOL:-5}
+      # Cache-aside settings. CACHE_ENABLED=false docker compose up -d ruby turns it off.
+      CACHE_ENABLED: ${CACHE_ENABLED:-true}
+      CACHE_TTL: ${CACHE_TTL:-3600}
+      CACHE_NEGATIVE_TTL: ${CACHE_NEGATIVE_TTL:-30}
+      # Per-client-IP limit on POST /shorten: a burst of RATE_LIMIT_BURST, refilled
+      # at RATE_LIMIT_PER_MINUTE. Load tests need RATE_LIMIT_ENABLED=false: k6 sends
+      # every write from one IP, so a real limit refuses almost all of them.
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-30}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-30}
+    # No host port: several instances can't all bind the same port on your Mac,
+    # so every request goes through nginx, as real traffic would. To reach one
+    # instance directly: docker compose exec ruby ruby -rnet/http -e 'puts Net::HTTP.get(URI("http://localhost:8000/healthz"))'
+    #
+    # How many instances run. Set here (not with --scale) so a plain
+    # `docker compose up -d` never silently drops back to one.
+    # One instance, for comparisons: RUBY_REPLICAS=1 docker compose up -d
+    deploy:
+      replicas: ${RUBY_REPLICAS:-3}
     # Each instance gets the resources of a small cloud server (about one
     # 1-vCPU task), so running more instances behaves like adding servers.
     cpus: 1
     mem_limit: 512m
+    # The app needs writable temporary files, but no changes to its code or gems.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       db:
+        condition: service_healthy
+      db-replica:
+        condition: service_healthy
+      cache:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "ruby", "-rnet/http", "-e", "exit Net::HTTP.get_response(URI('http://localhost:8000/healthz')).code == '200'"]
@@ -59,9 +132,14 @@ services:
   lb:
     image: nginx:1.30-alpine
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     volumes:
-      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      # Mount the folder, not the file: editors save by replacing the file, and a
+      # single-file mount stays attached to the old, deleted copy.
+      # After editing, run: docker compose exec lb nginx -s reload
+      - ./nginx:/etc/nginx/lab:ro
+    # Use our main config (connection limits) instead of the image's.
+    command: ["nginx", "-c", "/etc/nginx/lab/nginx.conf", "-g", "daemon off;"]
     depends_on:
       ruby:
         condition: service_healthy
@@ -73,5 +151,53 @@ services:
       timeout: 3s
       retries: 10
 
+  # --- Monitoring: Prometheus collects metrics, Grafana draws them ---
+
+  prometheus:
+    image: prom/prometheus:v3.15.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d   # local lab: a week of history is plenty
+      - --web.enable-lifecycle             # reload config with: curl -X POST localhost:9090/-/reload
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring:/etc/prometheus:ro   # folder mount, for the same reason as nginx
+      - promdata:/prometheus
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.20.1
+    environment:
+      DATA_SOURCE_NAME: postgresql://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-shortener}?sslmode=disable
+    depends_on:
+      db:
+        condition: service_healthy
+
+  postgres-exporter-replica:
+    image: prometheuscommunity/postgres-exporter:v0.20.1
+    environment:
+      DATA_SOURCE_NAME: postgresql://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db-replica:5432/${POSTGRES_DB:-shortener}?sslmode=disable
+    depends_on:
+      db-replica:
+        condition: service_healthy
+
+  grafana:
+    image: grafana/grafana:13.2.7
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      # Local lab only: open Grafana without a login. Never do this on a public server.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/url-shortener.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+
 volumes:
   pgdata:
+  pgreplica:
+  promdata:

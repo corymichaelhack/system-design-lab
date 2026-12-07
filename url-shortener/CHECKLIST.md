@@ -32,21 +32,82 @@ Goal: `POST /shorten` returns a code and `GET /{code}` redirects, all running in
 
 Record req/s, p99 latency and error rate after every change, in the README's Results section.
 
-- [ ] Install k6 (`brew install k6`) and write `load/load.js` (100 reads per write)
-- [ ] Add Prometheus + Grafana: request rate, p95/p99 latency, error rate, cache hit rate, DB connections
-- [ ] Baseline: 1 app instance, no cache
-- [ ] Cache-aside on `GET`: Redis first, Postgres on a miss, write back with a TTL; cache unknown codes briefly too
-- [ ] Scale out: drop the app's direct host port, then `docker compose up --scale ruby=3` (nginx picks up new instances by itself)
-- [ ] Postgres read replica; send cache-miss reads to it
-- [ ] Rate-limit `POST /shorten` per IP with a Redis counter (read the client IP from `X-Forwarded-For`)
+- [x] Install k6 (`brew install k6`) and write `load/load.js` (100 reads per write)
+- [x] Baseline: 1 app instance, no cache. Ceiling about 3,300 reads/s, limited by the app's CPU (README Results)
+  - Changed from the plan: measured with k6 alone, before Prometheus + Grafana
+- [x] Add Prometheus + Grafana: request rate, p95/p99 latency, error rate, DB connections (dashboard on :3000)
+  - Cache hit rate panels added with the cache
+- [x] Cache-aside on `GET`: Redis first, Postgres on a miss, write back with a TTL; cache unknown codes briefly too
+  - Postgres CPU at 5,000 req/s: 77% → 6%. Ceiling unchanged: the app's CPU is still the limit (README Results)
+- [x] Scale out to 3 instances (`RUBY_REPLICAS`, default 3). Ceiling about 6,000 reads/s, 1.8x one instance (README Results)
+  - Needed nginx `worker_connections` raised from 1024 to 8192 first
+- [x] Find why 3 instances give 1.8x, not 3x: raise nginx upstream `keepalive` and compare CPU per request
+  - Competition for the Mac's cores. Busy loops that touch nothing a request uses raised
+    Ruby's CPU per request from 273 to 366 µs (4 loops) and 605 µs (8); 3 instances at
+    6,000 req/s: 456–466 µs. The same load split over 3 instances: only +10%
+  - Not churn: `keepalive 256` removed every reopened connection; 471 µs, no change.
+    Kept at 32. `scripts/cpu-per-request.sh` reruns it (README Results)
+- [ ] Deferred: run k6 inside the Docker network, past the macOS listen-queue limit (~8,000 req/s)
+  - No result here comes near 8,000 req/s: the apps run out of CPU at ~6,000. And k6 in the
+    same VM would compete with the apps for CPU, which raises the cost of every request (the
+    1.8x finding), so every number so far would need rerunning to compare
+  - Revisit when an implementation can pass 8,000 req/s (Go, Rust). Weekend 3's load test of
+    the deployed version runs k6 on another machine, the real fix; Weekend 4 runs it as a Job
+- [x] Postgres read replica; send cache-miss reads to it
+  - Cache off, 6,000 req/s: primary CPU 64% → 2%, replica 63%. Same ceiling: the app is still the limit
+  - A "not found" on the replica is checked on the primary (read-your-writes); smoke.sh pauses replay to prove it
+- [x] Rate-limit `POST /shorten` per IP with a Redis counter (read the client IP from `X-Forwarded-For`)
+  - Token bucket in a Lua script (atomic): burst 30, then 30/min; 429 with `Retry-After`; fails open
+  - The client is the LAST `X-Forwarded-For` entry; Rack's `request.ip` returned a forged one
+  - A 3,000 writes/s flood: 170,644 junk links and readers' p99 1.4 s without it; 59 links
+    and p99 26 ms with it (README Results)
 
 Break-it experiments: run each under load and write one line on what happened.
 
-- [ ] Stop Redis mid-test. Does the app fall back to Postgres or fall over?
-- [ ] Kill one app instance mid-test. How many requests fail, and for how long?
-- [ ] Shrink the DB connection pool to 5 (`DB_POOL`). Where does latency climb?
-- [ ] Send 90% of reads to 1% of codes (hot keys). What happens to hit rate?
-- [ ] Flush Redis under load (cold cache). How long until p99 recovers?
+- [x] Stop Redis mid-test. Does the app fall back to Postgres or fall over?
+  - Fell over: 100% read 500s, p99 2.9 s, and 479 writes reported as failed but saved.
+    Added a fallback to Postgres with a circuit breaker: 0% errors, p99 1.8 ms (README Results)
+- [x] Restart Postgres mid-test (`docker compose restart db`). Does Ruby recover without restarting?
+  - Before: no. Primary restart: ~1,200 writes failed until the apps restarted. Replica
+    restart (cache off): ~119,000 reads failed until the apps restarted. Never recovered.
+  - After (pools reconnect, reads retry once, replica falls back to the primary): 3
+    writes got 503 during a restart, 206 during a 10 s stop; first success 55-63 ms after
+    Postgres was ready; replica outages cost 0 requests (README Results)
+  - `/healthz` stayed 200 throughout, on purpose: it's a liveness check, and cached reads
+    kept working with both databases down
+- [x] Kill one app instance mid-test. How many requests fail, and for how long?
+  - None, at 2,000, 5,000 or 6,000 reads/s: nginx retried the few that hit the dead instance
+  - At 6,000 the two survivors overloaded (87% each before): p99 1.3 s until it came back.
+    N+1: each of 3 instances must stay under ~67% at peak (README Results)
+  - Compose doesn't restart a killed container; Kubernetes does (Weekend 4)
+- [x] Shrink the DB connection pool to 2, below Puma's 5 threads (`DB_POOL=2 docker compose up -d ruby`). Where does latency climb?
+  - Cache off, 5,000 reads/s: 5 connections p99 24 ms; 2 connections p99 54 ms (pool wait
+    p99 ~8 ms); 1 connection collapsed: p99 1.8 s, 23,277 requests k6 couldn't start
+  - 1 connection at 4,000 reads/s was fine (p99 26 ms). Little's law: one connection serves
+    ~1,520 queries/s (each held ~0.66 ms); past that, the queue grows without limit
+  - New metric `db_pool_wait_seconds`. Users waited 1.8 s while the pool wait p99 was
+    ~47 ms: the queue had moved in front of Puma, where no app metric sees it
+- [x] Send 90% of reads to 1% of codes (hot keys). What happens to hit rate?
+  - With room for every code: nothing, ~100% either way
+  - With a 3 MB cache (8,500 of 100,000 codes): 8% hit rate for uniform reads, 91% for
+    hot keys; replica 1,800 → 190 tx/s. Skew is why a small cache works
+  - A key read 1,000 times/s, expired every 100 ms: ~1 extra query per expiry, no
+    stampede, because refilling takes ~1 ms (README Results)
+  - First attempt shrank Redis live and Redis refused every write (77,713 OOM errors);
+    our metrics only showed misses
+- [x] Control panel: the architecture as a clickable diagram with live charts
+  (`python3 panel/server.py`, http://localhost:8090)
+- [x] Count refused cache writes (`cache_writes_total`), so a full or failing Redis shows
+  in the metrics instead of looking like misses
+  - Live shrink to 3 MB at 1,000 reads/s: 19,982 refused, matching Redis's own OOM count
+    (20,000, the other 18 from the rate limiter). Users saw 0 errors, p99 1 ms
+  - A full Redis also switched the rate limiter off (its script writes; it fails open):
+    all 200 writes went through unlimited
+- [x] Flush Redis under load (cold cache). How long until p99 recovers?
+  - Measured with the Redis restart above (it comes back empty), at 2,000 req/s: p99 never moved
+    (under 1 ms in the app). Hit rate refills slowly, ~32% after 30 s, because k6 picks codes
+    uniformly from 100k; real traffic is skewed. Not measured near the ceiling, where a miss's
+    3 round trips would cost more
 
 ## Weekend 3: Ship it and write it up
 
@@ -74,6 +135,7 @@ Kubernetes with kind:
 - [ ] Install metrics-server (`--kubelet-insecure-tls` on kind), then a HorizontalPodAutoscaler for the app
 - [ ] Run k6 inside the cluster as a Job
 - [ ] Delete app pods mid-test and compare recovery with Weekend 2's killed instance
+- [ ] Rolling update of the app with no 502s (Compose replaces every instance at once: ~5 s of 502s in Weekend 2)
 - [ ] Write down what got simpler and what got harder than Compose + nginx
 
 ## Cost guardrails

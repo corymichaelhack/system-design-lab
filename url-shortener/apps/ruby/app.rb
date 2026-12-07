@@ -1,22 +1,74 @@
 require "sinatra/base"
 require "json"
 require "uri"
+require "redis-client"
 require_relative "lib/url_store"
+require_relative "lib/cached_url_store"
+require_relative "lib/rate_limiter"
+require_relative "lib/metrics"
 
 class Shortener < Sinatra::Base
   MAX_URL_LENGTH = 2048
   CODE_FORMAT = /\A[0-9a-zA-Z]{1,16}\z/ # base62, and fits the VARCHAR(16) column
 
   configure do
-    set :store, UrlStore.new(
-      database_url: ENV.fetch("DATABASE_URL"),
-      pool_size: Integer(ENV.fetch("DB_POOL", "5"))
-    )
+    pool_size = Integer(ENV.fetch("DB_POOL", "5"))
+    new_pool = lambda do |url, name|
+      PgPool.new(url, size: pool_size,
+                      on_wait: ->(seconds) { Metrics::POOL_WAIT.observe(seconds, labels: { pool: name }) })
+    end
+    primary = new_pool.call(ENV.fetch("DATABASE_URL"), "primary")
+    # READ_REPLICA_ENABLED=false sends lookups to the primary, for comparisons.
+    replica_url = ENV["DATABASE_REPLICA_URL"] if ENV.fetch("READ_REPLICA_ENABLED", "true") == "true"
+    replica = replica_url && new_pool.call(replica_url, "replica")
+    store = UrlStore.new(primary: primary, replica: replica)
+
+    cache_enabled = ENV.fetch("CACHE_ENABLED", "true") == "true"
+    rate_limit_enabled = ENV.fetch("RATE_LIMIT_ENABLED", "true") == "true"
+    # One Redis pool for the cache and the rate limiter. A request uses one at a
+    # time, so one connection per Puma thread is enough.
+    if cache_enabled || rate_limit_enabled
+      redis = RedisClient.config(
+        url: ENV.fetch("REDIS_URL"),
+        connect_timeout: 0.5, read_timeout: 0.5, write_timeout: 0.5
+      ).new_pool(size: Integer(ENV.fetch("PUMA_THREADS", "5")), timeout: 1)
+    end
+
+    # CACHE_ENABLED=false runs straight against Postgres, for before/after comparisons.
+    if cache_enabled
+      store = CachedUrlStore.new(
+        store,
+        redis: redis,
+        ttl: Integer(ENV.fetch("CACHE_TTL", "3600")),
+        negative_ttl: Integer(ENV.fetch("CACHE_NEGATIVE_TTL", "30")),
+        on_lookup: ->(result) { Metrics::CACHE_LOOKUPS.increment(labels: { result: result.to_s }) },
+        on_write: ->(result) { Metrics::CACHE_WRITES.increment(labels: { result: result.to_s }) }
+      )
+    end
+
+    # RATE_LIMIT_ENABLED=false for load tests: k6 sends every write from one IP.
+    if rate_limit_enabled
+      set :rate_limiter, RateLimiter.new(
+        redis: redis,
+        burst: Integer(ENV.fetch("RATE_LIMIT_BURST", "30")),
+        per_minute: Integer(ENV.fetch("RATE_LIMIT_PER_MINUTE", "30")),
+        on_check: ->(result) { Metrics::RATE_LIMIT_CHECKS.increment(labels: { result: result.to_s }) }
+      )
+    else
+      set :rate_limiter, nil
+    end
+
+    set :store, store
     set :base_url, ENV.fetch("BASE_URL", "http://localhost:8080")
   end
 
   # Order matters: Sinatra tries routes top to bottom, so /healthz must come
   # before the catch-all /:code or it would be treated as a short code.
+  #
+  # Liveness only: "this process answers HTTP". It doesn't check Postgres or Redis
+  # on purpose. They are shared by every instance, so if they were in the check,
+  # one database restart would mark every instance unhealthy at once, even though
+  # cached reads still work. Database trouble shows up in metrics (503s) instead.
   get "/healthz" do
     content_type "text/plain"
     "ok"
@@ -24,6 +76,13 @@ class Shortener < Sinatra::Base
 
   post "/shorten" do
     content_type :json
+    # First, before reading the body: a refused request should cost almost nothing.
+    # Invalid requests count too, or garbage would be a free way to load the app.
+    if (limit = settings.rate_limiter&.check(client_ip)) && !limit.allowed
+      headers "Retry-After" => limit.retry_after.to_s
+      halt 429, { error: "too many requests, try again in #{limit.retry_after} s" }.to_json
+    end
+
     # Without a JSON Content-Type, Rack has already read the body while parsing
     # form params and left it at the end. Rewind so we always see the raw JSON.
     request.body.rewind
@@ -47,7 +106,28 @@ class Shortener < Sinatra::Base
     redirect long_url, 302
   end
 
+  # The database is down or restarting. 503, not 500: the failure is temporary and
+  # not our bug, and Retry-After tells clients when to try again.
+  error PgPool::Unavailable do
+    warn "db: unavailable, answered 503 (#{env['sinatra.error'].message.lines.first&.strip})"
+    content_type :json
+    headers "Retry-After" => "1"
+    status 503
+    { error: "database unavailable, try again" }.to_json
+  end
+
   private
+
+  # The client's IP as our nginx saw it: the LAST X-Forwarded-For entry, which
+  # nginx appends ($proxy_add_x_forwarded_for). Anything before it was sent by the
+  # client and can be made up, so keying the limit on it would let anyone dodge
+  # it. Rack's request.ip is no good here: it skips private addresses as "trusted
+  # proxies", and our real client address (Docker's 172.18.0.1) is private, so it
+  # returns the made-up one. REMOTE_ADDR is for requests that skip nginx.
+  def client_ip
+    forwarded = request.get_header("HTTP_X_FORWARDED_FOR").to_s.split(",").last&.strip
+    forwarded.nil? || forwarded.empty? ? request.get_header("REMOTE_ADDR") : forwarded
+  end
 
   # Returns the URL string, or { error: "..." } describing why it's invalid.
   def parse_long_url(raw_body)

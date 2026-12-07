@@ -21,3 +21,9 @@ vendor/bundle/
 # Load-test input and output (regenerate with scripts/seed.sh)
 *.k6.json
 codes.json
+
+# Experiment runs (scripts/experiment.sh) and the control panel's k6 output; the
+# README keeps the results worth keeping
+url-shortener/load/results/experiments/
+url-shortener/load/results/panel-k6.txt
+url-shortener/load/results/cpu/

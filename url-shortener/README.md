@@ -16,26 +16,30 @@ flowchart TB
   lb["nginx load balancer<br/>:8080"]
 
   subgraph apps ["App instances (any language)"]
-    ruby["Ruby / Sinatra<br/>1 vCPU, 512 MB"]
-    more["more Ruby replicas,<br/>TypeScript, Go, Rust<br/>(Weekend 2+)"]:::later
+    ruby["Ruby / Sinatra × 3<br/>1 vCPU, 512 MB each"]
+    more["TypeScript, Go, Rust<br/>(later)"]:::later
   end
 
-  cache[("Redis<br/>cache-aside, rate limit<br/>(Weekend 2)")]:::later
+  cache[("Redis<br/>cache-aside, 256 MB LRU<br/>rate-limit buckets")]
   db[("Postgres primary<br/>urls table")]
-  replica[("Postgres read replica<br/>(Weekend 2)")]:::later
+  replica[("Postgres read replica<br/>streaming, read-only")]
   stream[["Redis Stream<br/>click events<br/>(Weekend 3)"]]:::later
   worker["Click worker<br/>batched counts<br/>(Weekend 3)"]:::later
-  metrics["Prometheus + Grafana<br/>(Weekend 2)"]:::later
+  metrics["Prometheus + Grafana<br/>:9090, :3000"]
 
   client -.-> cdn -.-> lb
   client -- "today" --> lb
   lb --> apps
   apps -- "~4,000 reads/s<br/>GET /code" --> cache
-  cache -. "cache miss" .-> replica
+  apps -- "cache misses" --> replica
+  apps -- "not found on replica:<br/>check primary" --> db
   apps -- "~40 writes/s<br/>POST /shorten" --> db
-  db -. replication .-> replica
+  apps -- "rate limit per IP<br/>POST /shorten" --> cache
+  db -- "WAL streaming (async)" --> replica
   apps -. "click event, async" .-> stream --> worker --> db
-  metrics -. scrapes .-> apps
+  metrics -- "scrapes /metrics" --> apps
+  metrics -- "scrapes, via exporters" --> db
+  metrics -- "scrapes, via exporters" --> replica
 
   classDef later stroke-dasharray: 5 5
 ```
@@ -58,23 +62,28 @@ sequenceDiagram
   A-->>C: 201 {"code": "100000", "short_url": ".../100000"}
 ```
 
-Following a short link (cache-aside is the Weekend 2 change; today every read goes to Postgres):
+Following a short link (cache-aside; the exact rules are in [CONTRACT.md](CONTRACT.md#caching)):
 
 ```mermaid
 sequenceDiagram
   participant C as Client
   participant A as App
   participant R as Redis
-  participant P as Postgres
+  participant RP as Postgres replica
+  participant P as Postgres primary
   C->>A: GET /100000
   A->>A: not base62? → 404 with no DB call
-  A->>R: GET url:100000 (Weekend 2)
+  A->>R: GET url:100000
   alt cache hit
-    R-->>A: long_url
+    R-->>A: long_url (or "" = cached not-found → 404)
   else cache miss
-    A->>P: SELECT long_url WHERE code = $1 AND not expired
-    P-->>A: long_url (or nothing → 404)
-    A->>R: SET url:100000 long_url EX ttl
+    A->>RP: SELECT long_url WHERE code = $1 AND not expired
+    RP-->>A: long_url
+    opt not on the replica (it may be a few ms behind)
+      A->>P: same SELECT on the primary
+      P-->>A: long_url (or nothing → 404)
+    end
+    A->>R: SET url:100000 long_url EX ttl (unknown code: "" for 30 s)
   end
   A-->>C: 302 Location: long_url
   A--)R: XADD clicks (async, Weekend 3)
@@ -88,12 +97,23 @@ url-shortener/
   journal/             one write-up per weekend: what was built, decided and broken
   CONTRACT.md          the API every implementation must match
   docker-compose.yml   shared Postgres + Redis, plus one service per app
-  db/init/             schema, applied the first time the database starts
+  db/init/             schema and replication setup, applied the first time the database starts
+  db/replica/start.sh  first start of the read replica: copies the primary, then streams
   apps/                one folder per language, added step by step
-    ruby/              Sinatra + Puma, on host port 8001
+    ruby/              Sinatra + Puma, 3 instances behind nginx (RUBY_REPLICAS)
   nginx/nginx.conf     load balancer config: upstream pool, keepalive, timing log
+  monitoring/          Prometheus scrape config, Grafana datasource and dashboard
   scripts/smoke.sh     checks any running app against CONTRACT.md
   scripts/seed.sh      bulk-loads links and writes load/codes.json (git-ignored)
+  scripts/ceiling.sh   runs the load test at rising rates, one table row per step
+  scripts/cpu-per-request.sh  CPU each container spends per request at a fixed rate
+  scripts/experiment.sh  break-it experiments, one command each (EXPERIMENTS.md)
+  scripts/timeline.py  what users saw and what happened inside, in 5 s rows
+  load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
+  load/abuse.js        k6 abuse test: normal reads plus one client flooding POST /shorten
+  load/warm.js         reads every code once, so experiments start from a warm cache
+  EXPERIMENTS.md       every experiment: its question, how to rerun it, what we found
+  panel/               the control panel: the architecture as a diagram you can click
 ```
 
 ## Run the shared infrastructure
@@ -107,15 +127,32 @@ docker compose exec db psql -U app -d shortener -c '\d urls'
 | Port | What | Use it for |
 | --- | --- | --- |
 | 8080 | nginx | Everything: this is the public entry point, and what `short_url` points at |
-| 8001 | Ruby app, bypassing nginx | Debugging one implementation directly |
-| 15432 | Postgres | `psql`, or a GUI client |
+| 15432 | Postgres primary | `psql`, or a GUI client |
+| 15433 | Postgres read replica | Read-only queries; writes are refused |
 | 16379 | Redis | `redis-cli` |
+| 3000 | Grafana | The "URL shortener" dashboard opens as the home page, no login |
+| 9090 | Prometheus | Raw metrics queries; Status → Targets shows what's being scraped |
+| 8090 | Control panel | Only while `python3 panel/server.py` runs: click a box to break it |
 
 The odd host ports for Postgres and Redis avoid clashing with anything already
 running on your Mac.
 
-Check an implementation against the contract with `./scripts/smoke.sh http://localhost:8080`
-(through nginx) or `./scripts/smoke.sh` (straight to the Ruby app). Watch traffic,
+### Local security defaults
+
+All published ports bind to `127.0.0.1`, so you can use the lab from your own machine.
+Containers communicate with each other through Docker's internal network. The Ruby
+app runs as an unprivileged user (UID/GID 10001), with a read-only container filesystem,
+64 MB of writable temporary storage at `/tmp`, all Linux capabilities dropped, and
+privilege escalation through setuid executables disabled. Code and gems remain owned
+by root. Health checks and the seed script run as the same unprivileged user.
+
+This is a local learning setup with disposable data: `app:app` is an example database
+credential, and Grafana allows anonymous admin access on localhost. Before exposing
+the lab remotely, configure authentication, secrets, TLS and abuse controls for that
+deployment.
+
+Check an implementation against the contract with `./scripts/smoke.sh`
+(through nginx on localhost:8080). Watch traffic,
 including which instance served each request, with `docker compose logs -f lb`.
 
 To wipe the database and re-apply the schema: `docker compose down -v`, then `up -d` again.
@@ -131,6 +168,28 @@ an M-series Mac), not through `POST /shorten`, and writes their codes to
 `load/codes.json` for the load test to pick from. It runs inside the Ruby container
 so it uses the same base62 encoder as the app.
 
+## Control panel
+
+```sh
+python3 panel/server.py      # then open http://localhost:8090; Ctrl-C to stop
+```
+
+The architecture as a diagram, with what users see updating every second. Start
+some load, then click a box: stop Redis, restart Postgres, kill an app instance.
+The design switches change the setup (cache off, a smaller DB pool, a 3 MB cache),
+and "Which codes" sends 90% of reads to 1% of the codes. Redis turns amber when it's
+up but refusing writes (out of memory). Every action is also
+marked on the Grafana dashboard. Ctrl-C stops the load and puts normal settings and
+every service back.
+
+It's a small local server (Python standard library only) that runs a fixed list of
+Docker commands. It listens on 127.0.0.1 only, and it refuses requests from other
+web pages: every action needs a custom header, and the `Host` header must be its own.
+
+The panel is for exploring. For numbers you can compare, use
+[scripts/experiment.sh](scripts/experiment.sh) ([EXPERIMENTS.md](EXPERIMENTS.md)): it
+runs the same faults on a schedule, from the same warm start every time.
+
 ## Back-of-envelope numbers
 
 - 100M new links a month is about 40 writes/s.
@@ -139,4 +198,477 @@ so it uses the same base62 encoder as the app.
 
 ## Results
 
-_Fill in as you go: load-test numbers per implementation, and what broke and why._
+All runs: Apple M3 Pro (12 cores), Docker Desktop with 12 CPUs and 8 GB, k6 on the
+same Mac through nginx on :8080. Mix: 100 reads per write. Pass = read p99 under
+100 ms, write p99 under 200 ms, errors under 1%. Numbers compare one setup with
+another; they aren't absolute capacity.
+
+Current load tests also require every response-status check to pass. Run
+`./scripts/smoke.sh http://localhost:8080` first for the API contract checks.
+
+Every experiment below can be rerun with one command, on today's code or on the code
+from before a fix: see [EXPERIMENTS.md](EXPERIMENTS.md).
+
+Run it yourself: `k6 run -e RATE=1000 load/load.js`, or `./scripts/ceiling.sh` for the stepped table.
+k6 sends every request from one IP, so turn the rate limiter off first
+(`RATE_LIMIT_ENABLED=false docker compose up -d --wait ruby`, then wait ~6 s for nginx to
+find the new instances); `ceiling.sh` refuses to start while it's on.
+
+### Baseline: 1 Ruby instance (1 vCPU), no cache
+
+| Reads/s asked | Achieved req/s | p50 ms | p95 ms | p99 ms | Errors | Ruby CPU | Postgres CPU | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1,000 | 1,010 | 0.6 | 0.8 | 1.5 | 0% | 31% | 7% | Pass |
+| 2,000 | 2,020 | 0.5 | 0.7 | 2.6 | 0% | 45% | 9% | Pass |
+| 3,000 | 3,030 | 0.5 | 5.7 | 26.8 | 0% | 82% | 18% | Pass |
+| 3,250 | 3,283 | 0.6 | 16.0 | 44.9 | 0% | 90% | 18% | Pass |
+| 3,500 | 3,531 | 1.2 | 53.0 | 111.2 | 0% | 99% | 21% | Fail |
+| 4,000 | 3,840 | 353.2 | 624.4 | 867.2 | 0% | 100% | 24% | Fail |
+
+**Ceiling: about 3,300 reads/s.** The Ruby app's single core is the bottleneck;
+Postgres never passes 24% CPU. Past the ceiling, nothing errors: requests queue,
+so latency explodes (p50 goes from 0.6 ms to 353 ms) and k6 drops 3,301 requests it
+couldn't start on time.
+
+### Scale out: 3 Ruby instances (1 vCPU each), no cache
+
+| Reads/s asked | Achieved req/s | p50 ms | p95 ms | p99 ms | Errors | Ruby CPU (each) | Postgres CPU | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 3,000 | 3,030 | 0.7 | 1.7 | 9.7 | 0% | 42% | 21% | Pass |
+| 4,000 | 4,040 | 0.7 | 1.8 | 6.4 | 0% | 53% | 27% | Pass |
+| 5,000 | 5,050 | 0.9 | 5.6 | 30.0 | 0% | 83% | 56% | Pass |
+| 6,000 | 6,058 | 1.9 | 49.2 | 92.8 | 0% | 95% | 59% | Pass |
+| 8,000 | 6,399 | 1,108.1 | 1,539.6 | 1,655.6 | 0% | 104% | 77% | Fail |
+
+**Ceiling: about 6,000 reads/s, 1.8x the single instance, not 3x.** All three
+instances reach 100% CPU, and each request costs about twice the CPU it did with
+one instance (2,000 req/s per instance: 45% alone, ~95% here). Measured cause: the
+apps compete with everything else on this Mac for its cores; connection churn isn't
+it ([Why 3 instances gave 1.8x](#why-3-instances-gave-18x-not-3x)). Postgres is now
+at 59–77% CPU, so it's next in line.
+
+What broke on the way:
+
+- **nginx ran out of connections.** With the default `worker_connections 1024`, the
+  first run collapsed above 6,000 req/s: 46.9% errors at 8,000, and only 1,500 req/s
+  achieved at 10,000, less than one instance. nginx logged ~48,000
+  `worker_connections are not enough` alerts and returned 1,228 500s without reaching
+  the app. Slow responses made k6 open more connections, which made things slower.
+  Raised to 8,192 in [nginx/nginx.conf](nginx/nginx.conf); the table above is after the fix.
+- **Above ~8,000 req/s the test rig fails, not the system.** k6 gets
+  `connect: connection refused` before requests reach Docker: macOS queues at most 128
+  pending connections per listening socket (`kern.ipc.somaxconn`), and Docker
+  Desktop's port forwarder overflows it. Running k6 inside the Docker network
+  would avoid it, but no result here comes near 8,000 req/s, and k6 in the same VM
+  would compete with the apps for CPU ([Why 3 instances gave 1.8x](#why-3-instances-gave-18x-not-3x)).
+  Deferred until an implementation is fast enough to need it.
+
+### Why 3 instances gave 1.8x, not 3x
+
+With three instances each request cost about twice the CPU. Two suspects: nginx
+opening and closing connections to the apps (churn), or the apps competing with
+everything else for the Mac's cores. Each run below sends a fixed rate for 60 s and
+measures 30 s of it with [scripts/cpu-per-request.sh](scripts/cpu-per-request.sh):
+each container's CPU time divided by the requests nginx logged. Cache, replica and
+rate limiter off, as above. Busy loops are `while :; do :; done` in a container of
+their own: CPU load that touches nothing a request uses.
+
+| Run | Instances | Req/s | Busy loops | Ruby CPU per request | nginx | Postgres | Docker VM busy (of 12 cores) | Connections closed per s |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 1 | 2,000 | 0 | 273 µs | 63 µs | 57 µs | 1.5 | ~1 |
+| C | 3 | 2,000 | 0 | 299 µs | 59 µs | 58 µs | 1.7 | ~7 |
+| B | 3 | 6,000 | 0 | 456 µs (rerun: 466) | 104 µs | 101 µs | 5.7 | ~43 (rerun: ~91) |
+| E: B with `keepalive 256` | 3 | 6,000 | 0 | 471 µs | 100 µs | 109 µs | 5.9 | 0 |
+| D | 1 | 2,000 | 4 | 366 µs (rerun: 375) | 103 µs | 84 µs | 6.3 | 0 |
+| D, 8 loops | 1 | 1,450 of 2,000 asked | 8 | 605 µs | 124 µs | 180 µs | 9.9 | 0 |
+| A, repeated last | 1 | 2,000 | 0 | 273 µs | 54 µs | 57 µs | 1.6 | – |
+
+Connections closed per s: those in TIME_WAIT on either side, over the last ~60 s.
+
+- **Not the number of instances.** The same 2,000 req/s split over three instances
+  (C) costs 10% more per request than on one (A).
+- **Not connection churn.** At 6,000 req/s nginx closed 43–91 connections a second,
+  so under 2% of requests opened a new one. `keepalive 256` (E) removed all of it
+  and CPU per request didn't drop: 471 µs against 456 and 466. p99 at 6,000 varied
+  from 105 to 240 ms between identical runs, so it can't separate them either.
+  `keepalive` stays at 32.
+- **Competition for CPU.** Busy loops that never touch a request made every request
+  cost more: Ruby 273 → 366 → 605 µs with 0, 4 and 8 loops, nginx 63 → 103 → 124 µs.
+  With 4 loops the VM was as busy as in B, and nginx cost what it did in B. With 8,
+  one instance couldn't keep up with 2,000 req/s at all. The repeat of A at the end
+  matched the first run, so the Mac didn't drift.
+- **Likely mechanism, not measured.** Docker Desktop's 12 CPUs are threads that macOS
+  runs on this M3 Pro's 6 performance and 6 efficiency cores. The busier the Mac, the
+  more work lands on the slower cores, and every process shares the caches and memory
+  bandwidth, so the same request takes more CPU time. Seeing which core ran what
+  needs `powermetrics`, which needs root.
+- **Not separated:** B still costs more than D (456–466 vs. 366–375 µs) at about the
+  same VM load. In B each instance ran at ~93% of its core, and real neighbours
+  (nginx, Postgres, Docker's networking) use caches and memory where a busy loop
+  doesn't.
+
+**So what:** three instances give three times the throughput only when each has
+hardware of its own. Here they share one machine with the load generator, the load
+balancer and the database, so each request costs more as the machine gets busier.
+In the cloud the same thing is called a noisy neighbour: VMs sharing a host. The
+ceilings in this README compare setups on this Mac; they aren't capacity.
+
+### Cache-aside: 3 Ruby instances, cache off vs. on
+
+Both runs back to back in one session, each after a restart, a Redis flush and a
+30 s warm-up at 3,000 req/s. Hit rate during the runs: 99%+ (100k seeded codes,
+~16 MB in Redis). The host was busier than for the tables above, so the
+ceiling here is lower; compare the two halves with each other, not with older tables.
+
+| Reads/s asked | Cache | Achieved req/s | p50 ms | p95 ms | p99 ms | Errors | Ruby CPU (each) | Postgres CPU | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 3,000 | off | 3,030 | 0.9 | 3.0 | 10.8 | 0% | 48% | 31% | Pass |
+| 3,000 | on | 3,030 | 0.9 | 3.7 | 15.5 | 0% | 50% | 9% | Pass |
+| 4,000 | off | 4,040 | 1.3 | 9.7 | 35.9 | 0% | 78% | 53% | Pass |
+| 4,000 | on | 4,040 | 1.8 | 26.1 | 59.8 | 0% | 81% | 8% | Pass |
+| 5,000 | off | 5,028 | 10.6 | 117.6 | 162.1 | 0% | 98% | 77% | Fail |
+| 5,000 | on | 5,013 | 6.1 | 115.4 | 175.9 | 0% | 100% | 6% | Fail |
+
+**The cache took Postgres from 77% to 6% CPU, and the ceiling didn't move.** The app's
+CPU was the bottleneck before the cache and still is: a Redis `GET` costs Ruby about
+as much CPU as the Postgres `SELECT` it replaces. What the cache bought is headroom
+for the database, which no longer grows with read traffic. More app instances would
+now scale reads without Postgres becoming the limit.
+
+What broke on the way:
+
+- **The first sweep looked like the cache halved the ceiling** (p95 94 ms at 3,000,
+  37% errors at 6,000). It started with a 55% hit rate, where a miss costs three
+  round trips (`GET`, `SELECT`, `SET`), on a busy host: a cache-off rerun right after
+  also failed at 3,000. A fair A/B (same session, same warm-up) showed no difference.
+  The errors were k6 hitting the macOS connection limit once latency exploded.
+
+### Break it: stop Redis mid-test
+
+2,000 reads/s for 90 s; `docker compose stop cache` at 30 s, `docker compose start cache`
+at 60 s. Run twice: first with no fallback, then with a fallback to Postgres behind a
+circuit breaker ([circuit_breaker.rb](apps/ruby/lib/circuit_breaker.rb)).
+
+| | No fallback | Fallback + circuit breaker |
+| --- | --- | --- |
+| Reads while Redis was down | 100% 500s | 100% 302s, from Postgres |
+| Throughput while down | ~770 req/s of the 2,000 asked | 2,000 req/s |
+| Read p99 over the run | 2,929 ms | 1.8 ms |
+| Errors over the run | 16.1%; k6 dropped 35,920 requests | 0% |
+| Writes while down | 479 answered 500, **and all 479 were saved** | All 201 |
+| Log lines | ~23,000 stack traces | 2 per instance: circuit open, circuit closed |
+| Recovery after `start` | ~10 s, no app restart | ~10 s, no app restart |
+
+Without a fallback, a cache outage was a full outage. It was also slow: each failed
+request paid for a failed DNS lookup and a logged stack trace, so the instances fell
+behind and latency rose for everyone. The worst part was the writes: clients were told
+their link failed when it was saved, so a retry would create a duplicate.
+
+With the fallback, Postgres served all 2,000 reads/s alone. That is safe only because
+Postgres can take the whole read load (77% CPU at 5,000 req/s, measured above). When
+Redis came back it was empty (no persistence), so misses peaked at ~1,800/s and fell as
+the cache refilled.
+
+**Cold cache** (the same run, from the moment Redis came back empty; app-side numbers
+from Prometheus, 10 s windows):
+
+| Seconds after Redis started | App read p99 ms | Cache hits/s | Cache misses/s |
+| --- | --- | --- | --- |
+| 5 | 0.9 | 0 | 0 |
+| 10 | 0.8 | 17 | 625 |
+| 15 | 0.9 | 157 | 1,809 |
+| 20 | 1.0 | 323 | 1,677 |
+| 30 | 0.9 | 630 | 1,368 |
+
+At 2,000 req/s a cold cache cost nothing visible: Postgres took the misses and p99 stayed
+under 1 ms. The cache refilled slowly (~32% hits after 30 s) because k6 picks codes
+uniformly from 100,000, so each code is read about once every 50 s. Real traffic is
+skewed toward a few popular links, so a real cache would refill much faster. Near the
+ceiling a cold cache would hurt more: a miss costs three round trips (`GET`, `SELECT`,
+`SET`) against one for a hit. Not measured yet.
+
+### Read replica: 3 Ruby instances, cache off, replica off vs. on
+
+Cache off, so every read reaches Postgres and the replica's effect is visible. Back to
+back, each after a restart and a 30 s warm-up, on a quieter host than the cache runs.
+
+| Reads/s asked | Replica | Achieved req/s | p99 ms | Ruby CPU (each) | Primary CPU | Replica CPU | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 3,000 | off | 3,030 | 3.5 | 34% | 22% | 0% | Pass |
+| 3,000 | on | 3,030 | 2.8 | 30% | 1% | 19% | Pass |
+| 4,000 | off | 4,040 | 5.6 | 45% | 29% | 1% | Pass |
+| 4,000 | on | 4,040 | 6.1 | 44% | 1% | 27% | Pass* |
+| 5,000 | off | 5,050 | 19.0 | 68% | 43% | 1% | Pass |
+| 5,000 | on | 5,049 | 18.4 | 66% | 2% | 41% | Pass |
+| 6,000 | off | 6,059 | 76.7 | 96% | 64% | 1% | Pass |
+| 6,000 | on | 6,060 | 58.8 | 94% | 2% | 63% | Pass |
+
+\* The first attempt failed (p99 228 ms, 4,483 dropped) at only 57% Ruby CPU, while
+5,000 passed right after it. The rerun passed: host noise, not a limit.
+
+**The replica took the read load off the primary (64% → 2% CPU at 6,000 req/s) and
+did the same work itself (63%).** The primary now only handles writes. The ceiling is
+the same either way, ~6,000 req/s with all three app cores at ~95%: the app is still
+the bottleneck. With the cache on, the replica only sees cache misses (~1% of reads).
+
+What the replica is for, then: room for reads to grow without touching the primary,
+and a place for reads to go when the cache is cold or down. The cost is staleness:
+the replica applies changes a few milliseconds late (`pg_stat_replication` showed
+~24 ms of replay lag on an idle primary). A link read in that window would be missing,
+so a "not found" from the replica is checked on the primary before the app answers
+404 or caches it. `smoke.sh` proves this by pausing the replica's replay, creating a
+link and reading it at once.
+
+What broke on the way:
+
+- **Recreating the database broke every write until the apps restarted.** Setting up
+  replication needed `db` recreated. Afterwards `POST /shorten` returned 500 every
+  time (`PG::ConnectionBad`): the apps' pooled connections pointed at the old Postgres
+  process and nothing replaced them. `/healthz` still said 200, and reads looked fine
+  because 99% came from Redis. This is the "restart Postgres" experiment, found early;
+  measured and fixed in the next section.
+- **Every deploy is a short outage.** `docker compose up --build` replaces all three app
+  containers at once, so for ~5 s nginx found no upstream and returned 502s. A rolling
+  deploy (one instance at a time) avoids that; it comes with Kubernetes in Weekend 4.
+
+### Break it: restart Postgres mid-test
+
+2,000 reads/s plus 20 writes/s for 90 s, cache on unless noted. At 30 s, one Postgres
+server is restarted (`docker compose restart`, back in under a second) or stopped for
+10 s. "First success" is how long after `pg_isready` passed a request that needs that
+server succeeded again. Failures are counted from the app logs.
+
+| Server | Outage | Fix | Failed requests | First success after ready | `/healthz` |
+| --- | --- | --- | --- | --- | --- |
+| Primary | restart | before | ~1,200 writes (500), **until the apps restarted** | never | 200 |
+| Primary | restart | after | 3 writes (503), during the restart | 63 ms | 200 |
+| Primary | 10 s stop | after | 206 writes (503): 20/s × 10 s | 55 ms | 200 |
+| Replica, cache off | restart | before | ~119,000 reads (500), **until the apps restarted** | never | 200 |
+| Replica, cache off | restart | after | 0 of 181,802 | (reads went to the primary) | 200 |
+| Replica, cache off | 10 s stop | after | 0 of 181,802 | (reads went to the primary) | 200 |
+
+Reads never failed while the primary was down: Redis and the replica don't need it.
+
+**Why it broke.** Postgres closes every connection when it restarts. The connection
+pool didn't know: it kept handing out the dead connections, and each query failed with
+`PG::ConnectionBad` (`PQsocket() can't get socket descriptor`), forever.
+
+**The fix** ([pg_pool.rb](apps/ruby/lib/pg_pool.rb), rules in
+[CONTRACT.md](CONTRACT.md#database-connections)):
+
+- Before handing out a connection, check whether the server has closed it
+  (`check_socket`: reads what the server already sent, no round trip, ~0.4 µs) and
+  reconnect if so. After a clean restart, no request ever sees a dead connection.
+- If a connection breaks mid-query, reads reconnect and retry once. Writes never
+  retry: if the `INSERT` ran and only the reply was lost, a retry would save the link
+  twice. They answer 503 with `Retry-After: 1` instead of 500.
+- A replica that can't answer sends reads to the primary, behind the same circuit
+  breaker as Redis. Primary transactions went from ~45/s to ~2,000/s while the replica
+  was down and back to ~50/s after; each app logged one "unavailable" and one "back".
+
+**`/healthz` stays a liveness check, on purpose.** It said 200 through every outage,
+and that is right. With both databases stopped, a cached link still redirected (302)
+while writes got 503. A health check that included the database would have marked all
+three instances unhealthy at once: a write outage would become a full outage, and an
+orchestrator would restart apps that a restart can't fix.
+
+Found on the way:
+
+- **A failed reconnect hid the real error.** When `reset` fails (database still down),
+  `pg` marks the connection "finished", and then even `status` raises `connection is
+  closed`. The first fix asked `status` and lost both the read retry and the real
+  reason (`Connection refused`). Now it asks `finished?` first.
+- **Prometheus missed the first 503s.** A counter series that first appears at 1 has no
+  earlier sample, so `increase()` counted 0 of the 3 failed writes. The app now creates
+  the expected `route`/`status` series at 0 when it starts.
+- **k6 rounded 3 failures to "0.00%"** and still failed the run (the status-check
+  threshold allows none). Its summary now prints counts too: `0.00% (3 of 181,802)`.
+
+### Rate limiting: one client floods `POST /shorten`
+
+2,000 reads/s from normal users plus a flood of writes from one client for 60 s
+([load/abuse.js](load/abuse.js)), the rate limiter off, then on. The limit: a burst of
+30, then 30 per minute per client IP, in Redis ([CONTRACT.md](CONTRACT.md#rate-limiting)).
+
+| Flood | Limiter | Links stored | Readers' p99 | App CPU (each) | Primary CPU | Requests k6 couldn't start |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1,000 writes/s | off | 60,001 | 2.9 ms | 35–47% | 18% | 0 |
+| 1,000 writes/s | on | **59** | 2.0 ms | 35% | 0.1% | 0 |
+| 3,000 writes/s | off | 170,644 | **1,394 ms** | **100%** | 68% | 15,553 |
+| 3,000 writes/s | on | **59** | 26 ms | 77% | 1% | 0 |
+
+**At 1,000 writes/s the flood hurt nobody; it filled the database with junk:** 60,000
+links a minute. At 3,000 it took the site down for everyone: the apps hit 100% CPU and
+readers waited 1.4 s. With the limiter, the flood stored 59 links both times (30 burst
++ 0.5/s × 60 s, as designed) and the primary didn't notice.
+
+**A 429 isn't free.** Each refused request still costs the app a request and a Redis
+call: 77% CPU at 3,000 refusals/s. A bigger flood would saturate the apps even with
+every request refused, which is why real systems also limit at the edge (nginx, a CDN
+like Cloudflare in Weekend 3), before the app.
+
+Checked on the way:
+
+- **Exactly 30 of 200** concurrent `POST`s got through, spread over all three instances
+  by nginx (~70 each). A naive "GET the count, then INCR" limiter let 22 to 50 of 50
+  through a limit of 10, because every request read the count before any wrote it.
+- **A forged `X-Forwarded-For` doesn't escape the limit.** Rack's `request.ip` would have
+  returned the forged value: it skips private addresses as trusted proxies, and every
+  real client here arrives from Docker's `172.18.0.1`. The app reads the last entry, the
+  one nginx appended.
+- **Redis stopped:** 40 of 40 writes succeeded (fail open), the metric counted 40
+  `unavailable` checks, and each instance logged once when Redis went and once when it
+  came back.
+- **Every link costs 2 Postgres commits** (`nextval`, then the `INSERT`, each in its own
+  transaction): 1,000 writes/s showed ~1,930 commits/s on the primary.
+
+The flood's 290,866 junk links were deleted afterwards.
+
+### Break it: kill one app instance
+
+`./scripts/experiment.sh kill-app`: `docker kill` one of the three app instances at
+30 s, `docker start` it at 60 s, with a fully warm cache. Request numbers are from
+nginx's access log, so they include anything the apps never saw.
+
+| Reads/s | CPU per instance before | Failed requests | Retried by nginx | p99 while one was down | Busiest survivor |
+| --- | --- | --- | --- | --- | --- |
+| 2,000 | 20% | 0 | 3 | ~1 ms (unchanged) | 28% |
+| 5,000 | ~65% | 0 | 10 | ~42 ms (13–51 ms before) | ~95% |
+| 6,000 | 87% | 0 | 26 | **1,331 ms** (29–55 ms before); k6 couldn't start 21,752 requests | 96–110% |
+
+**No request failed, even when the survivors were overloaded.** nginx sent the few
+requests that hit the dying instance to another one (`proxy_next_upstream error
+timeout`), Docker's DNS dropped the dead container, and nginx picked that up within
+5 s.
+
+**Redundancy only helps if the survivors have room.** At 6,000 reads/s the three
+instances ran at 87% each. Two of them would need ~130%, so requests queued: p99 went
+from ~40 ms to 1.3 s and stayed there until the third instance came back. At 5,000
+they ran at ~65%, and two needed ~98%: just enough. To survive losing one of N
+instances, each must run below (N−1)/N at peak: 67% for three. This is N+1 capacity
+planning.
+
+**Compose doesn't bring a killed instance back.** Docker restart policies treat
+`docker kill` like an operator's stop and leave the container stopped; they only
+restart a process that crashes on its own. Bringing back instances that die for any
+reason is an orchestrator's job (Kubernetes, Weekend 4). The started instance served
+again within ~5–10 s.
+
+**Rerunning an old experiment reproduces it.** `stop-redis` on the code from before the
+fallback (`RUBY_SRC`, see [EXPERIMENTS.md](EXPERIMENTS.md#old-code-rerun-an-experiment-from-before-a-fix))
+gave 14.5% errors, p99 3.1 s and 38,564 requests k6 couldn't start, against 16.1%,
+2.9 s and 35,920 originally. On today's code: 0 errors, p99 1.6 ms.
+
+### Break it: a database pool smaller than the thread count
+
+Each instance runs 5 Puma threads, and `DB_POOL` sets how many of them can hold a
+Postgres connection at once. The cache is off, so every read needs a replica
+connection. The apps now report `db_pool_wait_seconds`: how long each request waited
+for a free connection.
+`DB_POOL=2 RATE=5000 DURATION=60 CACHE_ENABLED=false ./scripts/experiment.sh none`
+
+| Connections per instance | Reads/s | p99, what users waited | Pool wait p99 | Busiest app CPU | Requests k6 couldn't start |
+| --- | --- | --- | --- | --- | --- |
+| 5 (the default) | 5,000 | 24 ms | 0.08 ms | ~70% | 0 |
+| 2 | 5,000 | 54 ms | ~8 ms | ~72% | 0 |
+| 1 | 4,000 | 26 ms | ~6–10 ms | ~51% | 0 |
+| 1 | 5,000 | **1,823 ms** | ~47 ms | ~95% | 23,277 (4,561 req/s achieved) |
+
+**A pool smaller than the thread count is fine until queries arrive faster than the
+pool can serve them.** With one connection, the three instances topped out at 4,561
+req/s: about 1,520 queries/s each, so each query held its connection for about
+1/1,520 s = 0.66 ms. That's Little's law: connections busy = queries/s × time each one
+holds a connection. At 4,000 reads/s each instance needed 1,333 queries/s, so its one
+connection was busy about 88% of the time, and p99 stayed at 26 ms. At 5,000 it
+needed 1,667/s, more than one connection can serve, and the queue grew until k6 ran
+out of virtual users.
+
+**The cliff is sharp.** 88% busy was fine; just over 100% made p99 70× worse. Waits in
+a queue grow like ρ/(1−ρ) as utilization ρ approaches 1, and above 1 they never stop
+growing. Two connections had room (about one busy on average) but still doubled p99,
+because bursts queued.
+
+**The queue moved where the app can't see it.** Users waited 1.8 s, but the pool wait
+p99 was only ~47 ms. Once all 5 threads were waiting for the one connection, Puma
+stopped accepting requests, and they waited in the socket queue in front of it. No
+app metric sees that queue; nginx's log does.
+
+**CPU went up although the threads were mostly waiting** (70% → 95%). A likely reason,
+not measured: connection_pool 2.5.5 wakes every waiting thread each time a connection
+comes back (`ConditionVariable#broadcast`). One thread gets it, the others go back to
+sleep. At 4,000 reads/s, CPU per request was normal.
+
+**Sizing rule:** connections per instance ≥ peak queries/s per instance × time a query
+holds one, plus headroom. All the pools together must stay under Postgres's
+`max_connections` (100 by default). Here that's 3 instances × 2 pools × 5 = 30. At 100
+instances it would be 1,000, which is why large deployments put a pooler such as
+PgBouncer between the apps and Postgres.
+
+### Hot keys: 90% of reads to 1% of codes
+
+`HOT_SHARE=90` sends 90% of reads to the first 1,000 codes (1%); the other 10% pick
+from all 100,000.
+
+**With room for every code in the cache, hot keys change nothing:** the hit rate is
+~100% either way. The question gets interesting when the cache is too small for every
+code. `CACHE_MAXMEMORY=3mb` starts Redis with room for about 8,500 of them, at 2,000
+reads/s:
+
+| Reads | Hit rate | Replica tx/s | Busiest app CPU | p99 |
+| --- | --- | --- | --- | --- |
+| Every code equally likely | 8% | ~1,800 | 28% | 1.8 ms |
+| 90% to 1% of codes | 91% | ~190 | 21% | 1.3 ms |
+
+**The hit rate is the share of traffic that lands on keys the cache can hold:** about
+8.5% for uniform reads, and 90% + 10% × 8.5% ≈ 91% with hot keys. Same cache, same
+traffic, a tenth of the database reads. Real traffic is skewed (a few links get most of
+the clicks), which is why a cache much smaller than the data can absorb most reads.
+Size a cache from the working set, not the whole dataset.
+
+**One very hot key expiring:** `./scripts/experiment.sh expire-hot`. One code gets 50%
+of reads (1,000/s), and the script deletes its key every 100 ms for 30 s: 300
+expiries. They caused 317 misses, about **one Postgres query per expiry**; p99 stayed at
+1.4 ms.
+
+No stampede, because the extra queries per expiry ≈ requests/s on the key × time to
+refill it. Refilling here is one replica query and one Redis `SET`, about 1 ms, so
+1,000/s × 1 ms ≈ 1. A stampede needs a hot key *and* an expensive refill: 50,000
+requests/s on a key whose query takes 200 ms is 10,000 identical queries at once. The
+fixes, when it matters: request coalescing (one request refills, the others wait for
+its answer), refreshing before expiry, or a short-lived copy in each app's memory. Not
+built: nothing here needs them.
+
+**Hot shard:** one Redis handles on the order of 100,000 operations/s; we sent 2,000.
+In a Redis cluster each key lives on one node, so a viral key loads one node however
+many you add. The fixes are the same in-memory copy, or several copies of the key
+(`key#1` … `key#N`) read at random.
+
+**What broke first: shrinking Redis mid-run refused every write.** The first version of
+this experiment set Redis's memory limit to 10% of its data while it was running.
+Redis counts its own bookkeeping against the limit (8.5 MB of the 17.7 MB in use with
+100k keys), and that doesn't shrink as fast as keys are evicted. Redis evicted every
+key, stayed over the limit, and refused 77,713 writes with "OOM" errors: a 0% hit rate,
+hot keys or not. The app hid it. A failed cache write is ignored on purpose, and reads
+kept working, so the circuit breaker never opened; the metrics just showed misses. A
+Redis that *starts* at 3 MB sizes its bookkeeping for what fits: 0 refused writes.
+
+**Now it's counted: `cache_writes_total`.** Each miss reports whether its answer got
+into the cache: `stored`, `refused` (Redis answered with an error) or `unavailable`.
+Rerun of the live shrink to 3 MB, at 1,000 reads/s for 20 s:
+
+| What | Count |
+| --- | --- |
+| Cache writes refused (`cache_writes_total{result="refused"}`) | 19,982 |
+| OOM replies, by Redis's own count (`INFO errorstats`) | 20,000 |
+| The other OOM replies: the rate limiter's, its script being the only other write (its breaker soon stopped calling) | 18 |
+| Writes the rate limiter let through without limiting | all 200 |
+| Errors users saw / p99 | 0 / 1 ms |
+
+Users saw nothing; from outside, only the replica's jump from ~0 to ~1,000 tx/s gave
+it away. And **a full Redis switched the rate limiter off.** Its token-bucket script
+writes, so Redis refused it too, and the limiter fails open by design (a Redis
+problem mustn't block every write). Its own metric already showed that
+(`rate_limit_checks_total{result="unavailable"}`); the cache's didn't, until now. The
+timeline prints both totals when they aren't 0, the control panel turns Redis amber
+("refusing writes") and shows its memory use against its limit, and Grafana has a
+"Cache writes after a miss" panel.

@@ -1,0 +1,122 @@
+# Cache-aside in front of UrlStore: same `find` / `create` interface, so the
+# app doesn't know whether a cache is there.
+#
+#   find:   Redis first. Hit → done. Miss → Postgres, then store the answer in
+#           Redis with a TTL. Unknown codes are cached too, briefly.
+#   create: write to Postgres, then delete the code's key, so an earlier cached
+#           "not found" for that code can't hide the new link.
+#
+# Redis is optional: if it's down, reads and writes go straight to Postgres. The
+# Weekend 2 "stop Redis" experiment showed the alternative: every read a 500, and
+# writes that were saved but reported as failed. A circuit breaker stops trying
+# Redis for a few seconds after repeated failures, so a hung Redis can't add its
+# timeout to every request.
+#
+# Falling back is only safe while Postgres can take the full read load on its own.
+# Measured: 3 instances at 5,000 req/s put Postgres at 77% CPU without the cache.
+require "redis-client"
+require_relative "circuit_breaker"
+
+class CachedUrlStore
+  KEY_PREFIX = "url:"
+  NOT_FOUND = "" # stored for unknown codes; no real long URL is empty
+
+  # What redis_call returns instead of a result when Redis wasn't usable.
+  Failure = Data.define(:reason)
+  UNAVAILABLE = Failure.new(:unavailable) # circuit open, or Redis unreachable or too slow
+  REFUSED = Failure.new(:refused) # Redis answered with an error, e.g. out of memory
+
+  # redis:     anything with `call(command, *args)`, e.g. a RedisClient pool
+  # ttl:       seconds to keep a found link (with ±10% jitter)
+  # breaker:   decides when to skip Redis (see CircuitBreaker)
+  # on_lookup: called with :hit, :negative_hit, :miss or :unavailable, for metrics
+  # on_write:  called after each miss with :stored, :refused or :unavailable: did
+  #            the answer get into the cache? A full Redis still answers GETs, so
+  #            without this its refusals look like ordinary misses.
+  # log:       called with a line when the circuit opens or closes
+  def initialize(store, redis:, ttl:, negative_ttl:,
+                 breaker: CircuitBreaker.new(threshold: 3, cooldown: 5),
+                 on_lookup: ->(_) {}, on_write: ->(_) {}, log: ->(message) { warn(message) },
+                 clock: -> { Time.now }, random: Random.new)
+    @store = store
+    @redis = redis
+    @ttl = ttl
+    @negative_ttl = negative_ttl
+    @breaker = breaker
+    @on_lookup = on_lookup
+    @on_write = on_write
+    @log = log
+    @clock = clock
+    @random = random
+  end
+
+  def pool_stats = @store.pool_stats
+
+  def create(long_url)
+    code = @store.create(long_url)
+    # If this fails, a cached "not found" for the code can hide the new link for
+    # up to negative_ttl seconds. Better than a 500 for a link that was saved.
+    redis_call("DEL", key(code))
+    code
+  end
+
+  # Returns the long URL, or nil if the code is unknown or expired.
+  def find(code)
+    cached = redis_call("GET", key(code))
+    if cached.is_a?(Failure)
+      @on_lookup.call(:unavailable)
+      return @store.lookup(code)&.fetch(:long_url)
+    end
+
+    if cached
+      @on_lookup.call(cached == NOT_FOUND ? :negative_hit : :hit)
+      return cached == NOT_FOUND ? nil : cached
+    end
+
+    @on_lookup.call(:miss)
+    link = @store.lookup(code)
+    if link
+      ttl = ttl_for(link[:expires_at])
+      fill(code, link[:long_url], ttl) if ttl.positive?
+      link[:long_url]
+    else
+      fill(code, NOT_FOUND, @negative_ttl)
+      nil
+    end
+  end
+
+  private
+
+  def key(code) = "#{KEY_PREFIX}#{code}"
+
+  def fill(code, value, ttl)
+    result = redis_call("SET", key(code), value, "EX", ttl)
+    @on_write.call(result.is_a?(Failure) ? result.reason : :stored)
+  end
+
+  # Runs one Redis command. Returns its result, or a Failure: UNAVAILABLE if the
+  # circuit is open or Redis didn't answer, REFUSED if Redis answered with an
+  # error. Never raises for Redis errors.
+  def redis_call(*command)
+    return UNAVAILABLE unless @breaker.allow?
+
+    result = @redis.call(*command)
+    @log.call("cache: Redis is back, circuit closed") if @breaker.success!
+    result
+  rescue RedisClient::Error => e
+    if @breaker.failure!
+      @log.call("cache: Redis unavailable (#{e.class}: #{e.message}); using Postgres only, retrying in a few seconds")
+    end
+    e.is_a?(RedisClient::CommandError) ? REFUSED : UNAVAILABLE
+  end
+
+  # Jitter spreads expiries out: links cached in the same second (say, right after
+  # a restart) won't all expire, and all hit Postgres, in the same second later.
+  # A link with an expiry date is never cached past it.
+  def ttl_for(expires_at)
+    ttl = (@ttl * (0.9 + 0.2 * @random.rand)).round
+    return ttl unless expires_at
+
+    [ttl, (expires_at - @clock.call).floor].min
+  end
+end

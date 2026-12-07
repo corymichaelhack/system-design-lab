@@ -1,0 +1,9 @@
+# Loads every dashboard JSON file in /var/lib/grafana/dashboards on startup.
+apiVersion: 1
+providers:
+  - name: url-shortener
+    folder: URL shortener
+    type: file
+    allowUiUpdates: true   # you can edit in the UI; export to JSON to keep changes
+    options:
+      path: /var/lib/grafana/dashboards

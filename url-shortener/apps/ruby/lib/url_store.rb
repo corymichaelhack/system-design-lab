@@ -1,19 +1,31 @@
-require "pg"
-require "connection_pool"
 require_relative "base62"
+require_relative "circuit_breaker"
+require_relative "pg_pool"
 
-# All database access lives here. In Weekend 2 a cached store wraps this one
-# (cache-aside), and the app code doesn't have to change.
+# All database access lives here. CachedUrlStore wraps this one (cache-aside),
+# and the app code doesn't have to change.
+#
+# Writes go to the primary. Lookups go to the read replica when there is one, and
+# to the primary when the replica doesn't have the link or can't be reached.
 class UrlStore
-  def initialize(database_url:, pool_size:)
-    @pool = ConnectionPool.new(size: pool_size, timeout: 5) do
-      PG.connect(database_url)
-    end
+  def initialize(primary:, replica: nil,
+                 replica_breaker: CircuitBreaker.new(threshold: 3, cooldown: 5),
+                 log: ->(message) { warn(message) })
+    @primary = primary
+    @replica = replica
+    @replica_breaker = replica_breaker
+    @log = log
   end
 
-  # Steps 1-3 of "Code generation" in CONTRACT.md.
+  # For the db_pool_* metrics: { primary: { size:, available: }, replica: {...} }.
+  def pool_stats
+    pools = { primary: @primary, replica: @replica }.compact
+    pools.transform_values { |pool| { size: pool.size, available: pool.available } }
+  end
+
+  # Steps 1-3 of "Code generation" in CONTRACT.md. Never retried: see PgPool#with.
   def create(long_url)
-    @pool.with do |conn|
+    @primary.with do |conn|
       id = conn.exec("SELECT nextval('urls_id_seq')").getvalue(0, 0).to_i
       code = Base62.encode(id)
       conn.exec_params(
@@ -26,12 +38,51 @@ class UrlStore
 
   # Returns the long URL, or nil if the code is unknown or expired.
   def find(code)
-    @pool.with do |conn|
+    lookup(code)&.fetch(:long_url)
+  end
+
+  # Returns { long_url:, expires_at: } (expires_at a Time, or nil for never),
+  # or nil if the code is unknown or expired. The cache needs expires_at so it
+  # never keeps a link longer than the link lives.
+  #
+  # The replica applies the primary's changes a few milliseconds late ("replication
+  # lag"), so a link created a moment ago may not be there yet. A "not found" from
+  # the replica is therefore checked on the primary before anyone, the cache
+  # included, is told the code doesn't exist. Found links never need the primary.
+  def lookup(code)
+    found = lookup_on_replica(code) if @replica
+    found || lookup_on(@primary, code)
+  end
+
+  private
+
+  # nil if the replica doesn't have the code or can't answer; either way the
+  # primary decides. A replica that keeps failing is skipped for a few seconds
+  # (the same circuit breaker as Redis), so reads don't each wait on it.
+  def lookup_on_replica(code)
+    return nil unless @replica_breaker.allow?
+
+    found = lookup_on(@replica, code)
+    @log.call("db: replica is back, circuit closed") if @replica_breaker.success!
+    found
+  rescue PgPool::Unavailable, PG::Error => e
+    if @replica_breaker.failure!
+      @log.call("db: replica unavailable (#{e.message.lines.first&.strip}); " \
+                "reading from the primary, retrying in a few seconds")
+    end
+    nil
+  end
+
+  def lookup_on(pool, code)
+    pool.with(retry_once: true) do |conn| # a lookup is safe to repeat
       result = conn.exec_params(<<~SQL, [code])
-        SELECT long_url FROM urls
+        SELECT long_url, extract(epoch FROM expires_at)::float8 FROM urls
         WHERE code = $1 AND (expires_at IS NULL OR expires_at > now())
       SQL
-      result.ntuples.zero? ? nil : result.getvalue(0, 0)
+      next nil if result.ntuples.zero?
+
+      expires = result.getvalue(0, 1)
+      { long_url: result.getvalue(0, 0), expires_at: expires && Time.at(Float(expires)) }
     end
   end
 end

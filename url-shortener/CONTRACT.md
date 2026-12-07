@@ -15,6 +15,8 @@ Parse the body as JSON even if the `Content-Type` header is missing or different
 | --- | --- |
 | `201 Created`, body `{"code": "100000", "short_url": "http://localhost:8080/100000"}` | The URL is valid and was stored |
 | `400 Bad Request`, body `{"error": "<reason>"}` | Body isn't JSON, `url` is missing, isn't `http`/`https`, or is longer than 2048 characters |
+| `429 Too Many Requests`, header `Retry-After: <seconds>`, body `{"error": "<reason>"}` | This client used up its rate limit (see [Rate limiting](#rate-limiting)). Checked before anything else, so invalid requests count too |
+| `503 Service Unavailable`, header `Retry-After: 1`, body `{"error": "database unavailable, try again"}` | The primary can't be reached (see [Database connections](#database-connections)) |
 
 ### `GET /{code}`
 
@@ -22,6 +24,7 @@ Parse the body as JSON even if the `Content-Type` header is missing or different
 | --- | --- |
 | `302 Found`, header `Location: <long_url>` | The code exists and hasn't expired |
 | `404 Not Found` | Unknown or expired code |
+| `503 Service Unavailable`, as for `POST /shorten` | The link isn't in the cache, and the database that must answer can't be reached |
 
 Why 302 and not 301: browsers cache a 301 forever, so repeat clicks would never
 reach us and click analytics would undercount.
@@ -29,6 +32,40 @@ reach us and click analytics would undercount.
 ### `GET /healthz`
 
 `200 OK`, body `ok`. Used by Docker and nginx health checks.
+
+Liveness only: "this process answers HTTP". It must **not** check Postgres or Redis.
+Every instance shares them, so if they were in the check, one database restart would
+mark every instance unhealthy at the same moment, even though cached reads still work,
+and an orchestrator would restart or remove all of them. Database trouble shows up as
+503s in the metrics instead.
+
+### `GET /metrics`
+
+Prometheus text format, scraped by Prometheus over the Docker network. nginx blocks
+it from the outside (404 on :8080). Every implementation exposes these names, so one
+Grafana dashboard covers all of them:
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `http_requests_total` | counter | `route`, `status` | Requests handled |
+| `http_request_duration_seconds` | histogram | `route` | Time inside the app, request to response |
+| `process_cpu_seconds_total` | counter | – | CPU time used; `rate()` of it = cores busy |
+| `db_pool_size` | gauge | `pool` | Database connections in the pool; `pool` is `primary` or `replica` |
+| `db_pool_in_use` | gauge | `pool` | Connections checked out right now |
+| `db_pool_wait_seconds` | histogram | `pool` | Time a request waited for a free connection; buckets from 10 µs to 5 s |
+| `cache_lookups_total` | counter | `result` | Redis lookups for `GET /{code}`: `hit`, `negative_hit`, `miss`, or `unavailable` (Redis down, read from Postgres) |
+| `cache_writes_total` | counter | `result` | Cache fills after a miss: `stored`, `refused` (Redis answered with an error, usually out of memory), or `unavailable` (Redis didn't answer). Not counted when the lookup already found Redis down |
+| `rate_limit_checks_total` | counter | `result` | Rate limit checks for `POST /shorten`: `allowed`, `limited` (answered 429), or `unavailable` (Redis down, not limiting) |
+
+`route` is the route pattern (`GET /:code`), never the real path: one label value
+per code would create a time series per link.
+
+At startup, create these series at 0: `http_requests_total` for `GET /:code` with
+`302`, `404`, `500`, `503` and `POST /shorten` with `201`, `400`, `429`, `500`, `503`,
+and `cache_lookups_total`, `cache_writes_total` and `rate_limit_checks_total` for every `result`. A series that first appears at 1 has no
+earlier sample, so `rate()` and `increase()` miss that first request: the first 503s
+after a deploy would be invisible. Histogram buckets start at 0.25 ms:
+`0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5`.
 
 ## Code generation
 
@@ -44,11 +81,97 @@ the same id.
 Trade-off to remember: sequential ids make codes guessable. Random codes or a
 pre-generated key pool fix that at the cost of an extra read or more moving parts.
 
+## Reading from the replica
+
+- Writes (`POST /shorten`) go to the primary, `DATABASE_URL`.
+- Lookups for `GET /{code}` go to the read replica, `DATABASE_REPLICA_URL`, unless
+  `READ_REPLICA_ENABLED` is `false`.
+- **If the replica doesn't find the code, look it up on the primary before answering
+  404 or caching "not found".** The replica applies the primary's changes a few
+  milliseconds late, so a link created a moment ago may not be there yet
+  (read-your-writes). Found links never need the primary.
+- **If the replica can't be reached, read from the primary.** After 3 failures in a
+  row, skip the replica for 5 s, then try it again (a circuit breaker, as for Redis).
+  Log once when the circuit opens and once when it closes.
+
+## Database connections
+
+Postgres closes every connection when it restarts, and a pool doesn't notice by
+itself: it hands out the dead connections and every query fails until the app
+restarts. So:
+
+1. **Before using a pooled connection, check that the server hasn't closed it, and
+   reconnect if it has.** Use a check without a round trip (Ruby `pg`:
+   `check_socket`; most drivers have a similar "is the socket still open" check).
+2. **If a connection breaks during a read, reconnect and run the read once more.**
+   A lookup is safe to repeat.
+3. **Never repeat a write.** If the connection broke after Postgres ran the `INSERT`,
+   a retry would store the link twice. Answer 503 and let the client decide.
+4. **Connect timeout: 2 s.** Without one, a database host that doesn't answer holds
+   the request for the operating system's TCP timeout, a minute or more.
+5. If the database still can't be reached, answer **503** with `Retry-After: 1`
+   (not 500: the failure is temporary and not a bug in the app).
+
+## Caching
+
+Cache-aside in Redis for `GET /{code}`, the same in every implementation so they
+share one cache:
+
+- **Key** `url:{code}`, value the long URL. An empty string means "no such code".
+- **Read:** `GET` the key. Hit → answer from it. Miss → read Postgres, then
+  `SET key value EX ttl`.
+- **TTL** `CACHE_TTL` seconds (default 3600) ± 10% random jitter, capped at the time
+  left until the link's `expires_at`. A link with under 1 second left isn't cached.
+- **Unknown codes** are cached as `""` for `CACHE_NEGATIVE_TTL` seconds (default 30),
+  so floods of bad codes don't all reach Postgres.
+- **Write:** after inserting a link, `DEL` its key, clearing any cached "not found".
+- **Anything that changes or expires a link in Postgres must `DEL` its key**, or the
+  cache keeps serving the old answer until the TTL runs out. With a read replica,
+  delete the key only once the replica has the change: a read in between would copy
+  the replica's old row straight back into the cache.
+- Redis runs as a cache: `maxmemory 256mb`, `allkeys-lru` eviction, no persistence.
+- **Redis is optional.** If a Redis call fails, read from or write to Postgres alone and
+  answer normally; never return a 500 because of the cache. After 3 failures in a row,
+  skip Redis for 5 seconds (circuit breaker), then try again. Log when that starts and
+  stops, not on every request.
+
+## Rate limiting
+
+`POST /shorten` is limited per client IP with a token bucket in Redis, the same in
+every implementation so they share one limit:
+
+- **Client IP: the last address in `X-Forwarded-For`**, the one our nginx appends.
+  Earlier entries were sent by the client and can be forged. With no header (a request
+  that didn't come through nginx), use the connection's address. Don't use a framework's
+  "client IP" helper unless it's configured to trust exactly one proxy: Rack's skips
+  private addresses, and here every real client arrives from Docker's `172.18.0.1`.
+- **Bucket:** key `ratelimit:shorten:{ip}`, a hash `{tokens, at}`. It holds up to
+  `RATE_LIMIT_BURST` tokens and refills at `RATE_LIMIT_PER_MINUTE` / 60 per second.
+  Each request takes one; with less than one left, answer 429 with `Retry-After` set to
+  the whole seconds until the next token (at least 1).
+- **One atomic step:** read, refill, take and write back the bucket inside Redis, with
+  the Lua script in [apps/ruby/lib/token_bucket.lua](apps/ruby/lib/token_bucket.lua)
+  (`EVALSHA`; on `NOSCRIPT`, `EVAL`). As separate commands, concurrent requests would
+  each see the last token: 50 at once let up to 50 through a limit of 10.
+- **Time comes from Redis** (`TIME` inside the script), so app clocks don't matter.
+- **The key expires** after `ceil(burst / rate)` seconds, when the bucket would be full
+  again anyway, so Redis only holds recent clients.
+- **Redis down: allow the request (fail open)**, behind the same circuit breaker as the
+  cache, and count it as `unavailable`. A Redis outage must not become a write outage.
+
 ## Configuration
 
 | Variable | Example | Meaning |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgres://app:app@db:5432/shortener` | Postgres connection |
-| `REDIS_URL` | `redis://cache:6379` | Redis connection (used from Weekend 2) |
+| `DATABASE_REPLICA_URL` | `postgres://app:app@db-replica:5432/shortener` | Read replica connection |
+| `READ_REPLICA_ENABLED` | `true` | `false` sends lookups to the primary, for before/after load tests |
+| `REDIS_URL` | `redis://cache:6379` | Redis connection |
 | `BASE_URL` | `http://localhost:8080` | Prefix for `short_url` |
 | `PORT` | `8000` | Port the app listens on inside its container |
+| `CACHE_ENABLED` | `true` | `false` reads Postgres directly, for before/after load tests |
+| `CACHE_TTL` | `3600` | Seconds a cached link lives, before jitter |
+| `CACHE_NEGATIVE_TTL` | `30` | Seconds a cached "not found" lives |
+| `RATE_LIMIT_ENABLED` | `true` | `false` turns the limit off, for load tests (k6 sends everything from one IP) |
+| `RATE_LIMIT_BURST` | `30` | Requests a client can make at once |
+| `RATE_LIMIT_PER_MINUTE` | `30` | Steady rate after the burst |
