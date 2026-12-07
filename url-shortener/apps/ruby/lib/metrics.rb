@@ -29,8 +29,10 @@ module Metrics
     docstring: "Redis lookups for GET /:code: hit, negative_hit (cached 'not found') or miss",
     labels: [:result]
   )
-  POOL_SIZE = REGISTRY.gauge(:db_pool_size, docstring: "Database connections in the pool")
-  POOL_IN_USE = REGISTRY.gauge(:db_pool_in_use, docstring: "Database connections checked out right now")
+  POOL_SIZE = REGISTRY.gauge(:db_pool_size, docstring: "Database connections in the pool",
+                             labels: [:pool])
+  POOL_IN_USE = REGISTRY.gauge(:db_pool_in_use, docstring: "Database connections checked out right now",
+                               labels: [:pool])
 
   # Records every request under its route PATTERN ("GET /:code"), never its real
   # path: 100k codes as labels would create 100k time series and swamp Prometheus.
@@ -73,9 +75,10 @@ module Metrics
         @last_cpu = cpu
       end
 
-      stats = @pool_stats.call
-      POOL_SIZE.set(stats[:size])
-      POOL_IN_USE.set(stats[:size] - stats[:available])
+      @pool_stats.call.each do |pool, stats| # pool: :primary or :replica
+        POOL_SIZE.set(stats[:size], labels: { pool: pool.to_s })
+        POOL_IN_USE.set(stats[:size] - stats[:available], labels: { pool: pool.to_s })
+      end
     end
   end
 end

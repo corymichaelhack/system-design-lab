@@ -51,7 +51,7 @@ class FakeStore
     code
   end
 
-  def pool_stats = { size: 5, available: 5 }
+  def pool_stats = { primary: { size: 5, available: 5 } }
 end
 
 class CachedUrlStoreTest < Minitest::Test
@@ -130,7 +130,7 @@ class CachedUrlStoreTest < Minitest::Test
   end
 
   def test_pool_stats_come_from_the_database_store
-    assert_equal({ size: 5, available: 5 }, cached(FakeStore.new).pool_stats)
+    assert_equal({ primary: { size: 5, available: 5 } }, cached(FakeStore.new).pool_stats)
   end
 
   # --- Redis down: fall back to Postgres -------------------------------------

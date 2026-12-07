@@ -17,7 +17,11 @@ scrape_configs:
       - target_label: implementation
         replacement: ruby
 
-  # Postgres internals (connections, transactions) via postgres-exporter.
+  # Postgres internals (connections, transactions, replication lag) via one
+  # postgres-exporter per server. `role` tells the primary and the replica apart.
   - job_name: postgres
     static_configs:
       - targets: ["postgres-exporter:9187"]
+        labels: { role: primary }
+      - targets: ["postgres-exporter-replica:9187"]
+        labels: { role: replica }

@@ -22,7 +22,7 @@ flowchart TB
 
   cache[("Redis<br/>cache-aside, 256 MB LRU")]
   db[("Postgres primary<br/>urls table")]
-  replica[("Postgres read replica<br/>(Weekend 2)")]:::later
+  replica[("Postgres read replica<br/>streaming, read-only")]
   stream[["Redis Stream<br/>click events<br/>(Weekend 3)"]]:::later
   worker["Click worker<br/>batched counts<br/>(Weekend 3)"]:::later
   metrics["Prometheus + Grafana<br/>:9090, :3000"]
@@ -31,13 +31,14 @@ flowchart TB
   client -- "today" --> lb
   lb --> apps
   apps -- "~4,000 reads/s<br/>GET /code" --> cache
-  apps -- "cache misses" --> db
-  apps -. "cache misses (Weekend 2)" .-> replica
+  apps -- "cache misses" --> replica
+  apps -- "not found on replica:<br/>check primary" --> db
   apps -- "~40 writes/s<br/>POST /shorten" --> db
-  db -. replication .-> replica
+  db -- "WAL streaming (async)" --> replica
   apps -. "click event, async" .-> stream --> worker --> db
   metrics -- "scrapes /metrics" --> apps
-  metrics -- "scrapes, via exporter" --> db
+  metrics -- "scrapes, via exporters" --> db
+  metrics -- "scrapes, via exporters" --> replica
 
   classDef later stroke-dasharray: 5 5
 ```
@@ -67,15 +68,20 @@ sequenceDiagram
   participant C as Client
   participant A as App
   participant R as Redis
-  participant P as Postgres
+  participant RP as Postgres replica
+  participant P as Postgres primary
   C->>A: GET /100000
   A->>A: not base62? → 404 with no DB call
   A->>R: GET url:100000
   alt cache hit
     R-->>A: long_url (or "" = cached not-found → 404)
   else cache miss
-    A->>P: SELECT long_url WHERE code = $1 AND not expired
-    P-->>A: long_url (or nothing → 404)
+    A->>RP: SELECT long_url WHERE code = $1 AND not expired
+    RP-->>A: long_url
+    opt not on the replica (it may be a few ms behind)
+      A->>P: same SELECT on the primary
+      P-->>A: long_url (or nothing → 404)
+    end
     A->>R: SET url:100000 long_url EX ttl (unknown code: "" for 30 s)
   end
   A-->>C: 302 Location: long_url
@@ -90,7 +96,8 @@ url-shortener/
   journal/             one write-up per weekend: what was built, decided and broken
   CONTRACT.md          the API every implementation must match
   docker-compose.yml   shared Postgres + Redis, plus one service per app
-  db/init/             schema, applied the first time the database starts
+  db/init/             schema and replication setup, applied the first time the database starts
+  db/replica/start.sh  first start of the read replica: copies the primary, then streams
   apps/                one folder per language, added step by step
     ruby/              Sinatra + Puma, 3 instances behind nginx (RUBY_REPLICAS)
   nginx/nginx.conf     load balancer config: upstream pool, keepalive, timing log
@@ -112,7 +119,8 @@ docker compose exec db psql -U app -d shortener -c '\d urls'
 | Port | What | Use it for |
 | --- | --- | --- |
 | 8080 | nginx | Everything: this is the public entry point, and what `short_url` points at |
-| 15432 | Postgres | `psql`, or a GUI client |
+| 15432 | Postgres primary | `psql`, or a GUI client |
+| 15433 | Postgres read replica | Read-only queries; writes are refused |
 | 16379 | Redis | `redis-cli` |
 | 3000 | Grafana | The "URL shortener" dashboard opens as the home page, no login |
 | 9090 | Prometheus | Raw metrics queries; Status → Targets shows what's being scraped |
@@ -290,3 +298,46 @@ uniformly from 100,000, so each code is read about once every 50 s. Real traffic
 skewed toward a few popular links, so a real cache would refill much faster. Near the
 ceiling a cold cache would hurt more: a miss costs three round trips (`GET`, `SELECT`,
 `SET`) against one for a hit. Not measured yet.
+
+### Read replica: 3 Ruby instances, cache off, replica off vs. on
+
+Cache off, so every read reaches Postgres and the replica's effect is visible. Back to
+back, each after a restart and a 30 s warm-up, on a quieter host than the cache runs.
+
+| Reads/s asked | Replica | Achieved req/s | p99 ms | Ruby CPU (each) | Primary CPU | Replica CPU | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 3,000 | off | 3,030 | 3.5 | 34% | 22% | 0% | Pass |
+| 3,000 | on | 3,030 | 2.8 | 30% | 1% | 19% | Pass |
+| 4,000 | off | 4,040 | 5.6 | 45% | 29% | 1% | Pass |
+| 4,000 | on | 4,040 | 6.1 | 44% | 1% | 27% | Pass* |
+| 5,000 | off | 5,050 | 19.0 | 68% | 43% | 1% | Pass |
+| 5,000 | on | 5,049 | 18.4 | 66% | 2% | 41% | Pass |
+| 6,000 | off | 6,059 | 76.7 | 96% | 64% | 1% | Pass |
+| 6,000 | on | 6,060 | 58.8 | 94% | 2% | 63% | Pass |
+
+\* The first attempt failed (p99 228 ms, 4,483 dropped) at only 57% Ruby CPU, while
+5,000 passed right after it. The rerun passed: host noise, not a limit.
+
+**The replica took the read load off the primary (64% → 2% CPU at 6,000 req/s) and
+did the same work itself (63%).** The primary now only handles writes. The ceiling is
+the same either way, ~6,000 req/s with all three app cores at ~95%: the app is still
+the bottleneck. With the cache on, the replica only sees cache misses (~1% of reads).
+
+What the replica is for, then: room for reads to grow without touching the primary,
+and a place for reads to go when the cache is cold or down. The cost is staleness:
+the replica applies changes a few milliseconds late (`pg_stat_replication` showed
+~24 ms of replay lag on an idle primary). A link read in that window would be missing,
+so a "not found" from the replica is checked on the primary before the app answers
+404 or caches it. `smoke.sh` proves this by pausing the replica's replay, creating a
+link and reading it at once.
+
+What broke on the way:
+
+- **Recreating the database broke every write until the apps restarted.** Setting up
+  replication needed `db` recreated. Afterwards `POST /shorten` returned 500 every
+  time (`PG::ConnectionBad`): the apps' pooled connections pointed at the old Postgres
+  process and nothing replaced them. `/healthz` still said 200, and reads looked fine
+  because 99% came from Redis. This is the "restart Postgres" experiment, found early.
+- **Every deploy is a short outage.** `docker compose up --build` replaces all three app
+  containers at once, so for ~5 s nginx found no upstream and returned 502s. A rolling
+  deploy (one instance at a time) avoids that; it comes with Kubernetes in Weekend 4.

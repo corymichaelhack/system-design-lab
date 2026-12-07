@@ -9,6 +9,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-app}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
       POSTGRES_DB: ${POSTGRES_DB:-shortener}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator}   # for db/init/002_replication.sh
     ports:
       - "127.0.0.1:15432:5432"   # localhost only; avoids clashing with a local Postgres
     volumes:
@@ -19,6 +20,33 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # Read replica: a read-only copy of db, kept up to date by streaming replication.
+  # The app sends GET /{code} lookups here and writes to db. The first start copies
+  # the primary (db/replica/start.sh). To rebuild it, stop it and delete its
+  # pgreplica volume; the next start copies the primary again.
+  db-replica:
+    image: postgres:17
+    user: postgres   # the image's data folder belongs to postgres; no root needed
+    entrypoint: ["/replica/start.sh"]
+    environment:
+      PRIMARY_HOST: db
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator}
+    ports:
+      - "127.0.0.1:15433:5432"   # localhost only
+    volumes:
+      - pgreplica:/var/lib/postgresql/data
+      - ./db/replica:/replica:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      # Healthy = answering queries AND still a replica (in recovery), not a promoted copy.
+      test: ["CMD-SHELL", "psql -U ${POSTGRES_USER:-app} -d ${POSTGRES_DB:-shortener} -Atc 'SELECT pg_is_in_recovery()' | grep -qx t"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 60s   # the first start copies the whole database
 
   cache:
     image: redis:8
@@ -41,6 +69,9 @@ services:
     build: ./apps/ruby
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-shortener}
+      DATABASE_REPLICA_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db-replica:5432/${POSTGRES_DB:-shortener}
+      # READ_REPLICA_ENABLED=false docker compose up -d ruby sends reads to the primary.
+      READ_REPLICA_ENABLED: ${READ_REPLICA_ENABLED:-true}
       REDIS_URL: redis://cache:6379
       BASE_URL: http://localhost:8080
       PORT: "8000"
@@ -75,6 +106,8 @@ services:
       - no-new-privileges:true
     depends_on:
       db:
+        condition: service_healthy
+      db-replica:
         condition: service_healthy
       cache:
         condition: service_healthy
@@ -130,6 +163,14 @@ services:
       db:
         condition: service_healthy
 
+  postgres-exporter-replica:
+    image: prometheuscommunity/postgres-exporter:v0.20.1
+    environment:
+      DATA_SOURCE_NAME: postgresql://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db-replica:5432/${POSTGRES_DB:-shortener}?sslmode=disable
+    depends_on:
+      db-replica:
+        condition: service_healthy
+
   grafana:
     image: grafana/grafana:13.2.7
     ports:
@@ -148,4 +189,5 @@ services:
 
 volumes:
   pgdata:
+  pgreplica:
   promdata:

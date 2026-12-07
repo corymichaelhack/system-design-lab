@@ -43,6 +43,27 @@ check() { # check <name> <expected> <actual>
 }
 
 status_of() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+
+# SQL helpers. Both run inside the db container and use its credentials; the
+# replica is reached over the Docker network. Codes are validated as base62 before
+# they appear in SQL.
+primary() { docker compose exec -T db sh -c \
+  'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -Atq -c "$1"' sh "$1"; }
+replica() { docker compose exec -T db sh -c \
+  'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -h db-replica -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -Atq -c "$1"' sh "$1"; }
+has_replica() { [[ "$(replica 'SELECT pg_is_in_recovery()' 2>/dev/null)" == t ]]; }
+
+wait_for_replica() { # until the replica has replayed all the primary has written (max 5 s)
+  has_replica || return 0
+  local lsn
+  lsn="$(primary 'SELECT pg_current_wal_lsn()')" || return 1
+  for _ in {1..50}; do
+    [[ "$(replica "SELECT pg_last_wal_replay_lsn() >= '$lsn'")" == t ]] && return 0
+    sleep 0.1
+  done
+  echo "The replica did not catch up within 5 s" >&2
+  return 1
+}
 shorten()   { curl -s -w '\n%{http_code}' -X POST "$BASE/shorten" -H 'Content-Type: application/json' -d "$1"; }
 
 echo "Testing $BASE"
@@ -76,6 +97,25 @@ check "Location is the long URL" "https://example.com/a/long/path" \
 check "unknown code returns 404" 404 "$(status_of "$BASE/ZZZZZZZZ")"
 check "non-base62 code returns 404" 404 "$(status_of "$BASE/abc-def")"
 
+# Read-your-writes with a lagging replica. Pause the replica's replay so it falls
+# behind, create a link, and read it at once: the app must find it on the primary,
+# not answer 404 (and cache "not found" for 30 s). Inside Docker, lag is usually
+# under a millisecond, so without the pause this check would pass by luck.
+echo "Read replica"
+if has_replica; then
+  trap 'replica "SELECT pg_wal_replay_resume()" >/dev/null 2>&1' EXIT # never leave replay paused
+  replica 'SELECT pg_wal_replay_pause()' >/dev/null
+  response="$(shorten '{"url":"https://example.com/fresh"}')"
+  fresh="$(json_string code <<<"${response%$'\n'*}")" || exit 1
+  [[ "$fresh" =~ ^[0-9a-zA-Z]{6,16}$ ]] || { echo "Invalid code: $fresh" >&2; exit 1; }
+  check "new link not yet on the paused replica" 0 "$(replica "SELECT count(*) FROM urls WHERE code = '$fresh'")"
+  check "new link redirects at once" 302 "$(status_of "$BASE/$fresh")"
+  replica 'SELECT pg_wal_replay_resume()' >/dev/null
+  trap - EXIT
+else
+  echo "  SKIP  no read replica running"
+fi
+
 # Expiry needs a real, working row in this stack before we age it. A setup failure
 # must fail the suite, rather than letting an unrelated 404 count as an expiry pass.
 response="$(shorten '{"url":"https://example.org/expires"}')"
@@ -108,7 +148,10 @@ check "expiry update affects one row" 1 "$updated"
 [[ "$updated" == 1 ]] || exit 1
 # The redirect above cached this link. Changing the database behind the cache's
 # back leaves that copy stale, so invalidate it, as an "expire link" action would
-# (cache key format: CONTRACT.md, Caching).
+# (cache key format: CONTRACT.md, Caching). Wait for the replica first: if the key
+# were deleted while the replica still had the old row, the next read could copy
+# that stale row straight back into the cache.
+wait_for_replica || exit 1
 docker compose exec -T cache redis-cli DEL "url:$expiring" >/dev/null
 check "expired code returns 404" 404 "$(status_of "$BASE/$expiring")"
 

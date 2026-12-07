@@ -11,8 +11,11 @@ class Shortener < Sinatra::Base
   CODE_FORMAT = /\A[0-9a-zA-Z]{1,16}\z/ # base62, and fits the VARCHAR(16) column
 
   configure do
+    # READ_REPLICA_ENABLED=false sends lookups to the primary, for comparisons.
+    replica_url = ENV["DATABASE_REPLICA_URL"] if ENV.fetch("READ_REPLICA_ENABLED", "true") == "true"
     store = UrlStore.new(
       database_url: ENV.fetch("DATABASE_URL"),
+      replica_url: replica_url,
       pool_size: Integer(ENV.fetch("DB_POOL", "5"))
     )
 

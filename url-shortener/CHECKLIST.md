@@ -43,7 +43,9 @@ Record req/s, p99 latency and error rate after every change, in the README's Res
   - Needed nginx `worker_connections` raised from 1024 to 8192 first
 - [ ] Find why 3 instances give 1.8x, not 3x: raise nginx upstream `keepalive` and compare CPU per request
 - [ ] Run k6 inside the Docker network, past the macOS listen-queue limit (~8,000 req/s)
-- [ ] Postgres read replica; send cache-miss reads to it
+- [x] Postgres read replica; send cache-miss reads to it
+  - Cache off, 6,000 req/s: primary CPU 64% → 2%, replica 63%. Same ceiling: the app is still the limit
+  - A "not found" on the replica is checked on the primary (read-your-writes); smoke.sh pauses replay to prove it
 - [ ] Rate-limit `POST /shorten` per IP with a Redis counter (read the client IP from `X-Forwarded-For`)
 
 Break-it experiments: run each under load and write one line on what happened.
@@ -52,6 +54,7 @@ Break-it experiments: run each under load and write one line on what happened.
   - Fell over: 100% read 500s, p99 2.9 s, and 479 writes reported as failed but saved.
     Added a fallback to Postgres with a circuit breaker: 0% errors, p99 1.8 ms (README Results)
 - [ ] Restart Postgres mid-test (`docker compose restart db`). Does Ruby recover without restarting?
+  - Found early, without load: no. Every write returns 500 until the apps restart, and `/healthz` stays 200
   Record database-backed read/write failures, time from Postgres readiness to sustained
   successful requests, and whether `/healthz` reflects the outage.
 - [ ] Kill one app instance mid-test. How many requests fail, and for how long?
@@ -89,6 +92,7 @@ Kubernetes with kind:
 - [ ] Install metrics-server (`--kubelet-insecure-tls` on kind), then a HorizontalPodAutoscaler for the app
 - [ ] Run k6 inside the cluster as a Job
 - [ ] Delete app pods mid-test and compare recovery with Weekend 2's killed instance
+- [ ] Rolling update of the app with no 502s (Compose replaces every instance at once: ~5 s of 502s in Weekend 2)
 - [ ] Write down what got simpler and what got harder than Compose + nginx
 
 ## Cost guardrails

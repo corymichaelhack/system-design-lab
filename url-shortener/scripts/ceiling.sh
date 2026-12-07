@@ -24,8 +24,8 @@ cpu_of() { # cpu_of <service> → CPU % of each of its instances, e.g. 98%/97%/9
     <<<"$(sort <<<"$stats")"
 }
 
-printf '\n%-7s %-9s %-9s %-9s %-9s %-7s %-8s %-14s %-6s %-6s %s\n' \
-  target achieved p50_ms p95_ms p99_ms err% dropped ruby db lb verdict
+printf '\n%-7s %-9s %-9s %-9s %-9s %-7s %-8s %-14s %-6s %-8s %-6s %s\n' \
+  target achieved p50_ms p95_ms p99_ms err% dropped ruby db replica lb verdict
 for rate in "${steps[@]}"; do
   result="load/results/rate-$rate.k6.json"
   rm -f "$result"   # so a k6 run that dies early can't leave an old result to be read as new
@@ -44,16 +44,16 @@ for rate in "${steps[@]}"; do
     continue
   fi
 
-  python3 - "$rate" "$(cpu_of ruby)" "$(cpu_of db)" "$(cpu_of lb)" <<'EOF'
+  python3 - "$rate" "$(cpu_of ruby)" "$(cpu_of db)" "$(cpu_of db-replica)" "$(cpu_of lb)" <<'EOF'
 import json, sys
-rate, ruby, db, lb = sys.argv[1:]
+rate, ruby, db, replica, lb = sys.argv[1:]
 m = json.load(open(f"load/results/rate-{rate}.k6.json"))["metrics"]
 r = m["http_req_duration{scenario:reads}"]["values"]
 ok = all(t["ok"] for x in m.values() for t in x.get("thresholds", {}).values())
 dropped = m.get("dropped_iterations", {}).get("values", {}).get("count", 0)
 print(f"{rate:<7} {m['http_reqs']['values']['rate']:<9.0f} {r['p(50)']:<9.1f} {r['p(95)']:<9.1f} "
       f"{r['p(99)']:<9.1f} {m['http_req_failed']['values']['rate']*100:<7.2f} {dropped:<8} "
-      f"{ruby:<14} {db:<6} {lb:<6} {'PASS' if ok else 'FAIL'}")
+      f"{ruby:<14} {db:<6} {replica or '-':<8} {lb:<6} {'PASS' if ok else 'FAIL'}")
 EOF
   sleep 5   # let queues drain between steps
 done
@@ -61,3 +61,4 @@ rm -f /tmp/ceiling-$$.txt
 echo
 echo "Latencies are for reads (GET /{code}). Full k6 output per step: load/results/rate-<N>.k6.json"
 echo "CPU: 100% = one full core. Each ruby instance is capped at 1 core; one value per instance."
+echo "db is the Postgres primary (writes); replica is the read replica (lookups)."

@@ -41,8 +41,8 @@ Grafana dashboard covers all of them:
 | `http_requests_total` | counter | `route`, `status` | Requests handled |
 | `http_request_duration_seconds` | histogram | `route` | Time inside the app, request to response |
 | `process_cpu_seconds_total` | counter | – | CPU time used; `rate()` of it = cores busy |
-| `db_pool_size` | gauge | – | Database connections in the pool |
-| `db_pool_in_use` | gauge | – | Connections checked out right now |
+| `db_pool_size` | gauge | `pool` | Database connections in the pool; `pool` is `primary` or `replica` |
+| `db_pool_in_use` | gauge | `pool` | Connections checked out right now |
 | `cache_lookups_total` | counter | `result` | Redis lookups for `GET /{code}`: `hit`, `negative_hit`, `miss`, or `unavailable` (Redis down, read from Postgres) |
 
 `route` is the route pattern (`GET /:code`), never the real path: one label value
@@ -63,6 +63,16 @@ the same id.
 Trade-off to remember: sequential ids make codes guessable. Random codes or a
 pre-generated key pool fix that at the cost of an extra read or more moving parts.
 
+## Reading from the replica
+
+- Writes (`POST /shorten`) go to the primary, `DATABASE_URL`.
+- Lookups for `GET /{code}` go to the read replica, `DATABASE_REPLICA_URL`, unless
+  `READ_REPLICA_ENABLED` is `false`.
+- **If the replica doesn't find the code, look it up on the primary before answering
+  404 or caching "not found".** The replica applies the primary's changes a few
+  milliseconds late, so a link created a moment ago may not be there yet
+  (read-your-writes). Found links never need the primary.
+
 ## Caching
 
 Cache-aside in Redis for `GET /{code}`, the same in every implementation so they
@@ -77,7 +87,9 @@ share one cache:
   so floods of bad codes don't all reach Postgres.
 - **Write:** after inserting a link, `DEL` its key, clearing any cached "not found".
 - **Anything that changes or expires a link in Postgres must `DEL` its key**, or the
-  cache keeps serving the old answer until the TTL runs out.
+  cache keeps serving the old answer until the TTL runs out. With a read replica,
+  delete the key only once the replica has the change: a read in between would copy
+  the replica's old row straight back into the cache.
 - Redis runs as a cache: `maxmemory 256mb`, `allkeys-lru` eviction, no persistence.
 - **Redis is optional.** If a Redis call fails, read from or write to Postgres alone and
   answer normally; never return a 500 because of the cache. After 3 failures in a row,
@@ -89,6 +101,8 @@ share one cache:
 | Variable | Example | Meaning |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgres://app:app@db:5432/shortener` | Postgres connection |
+| `DATABASE_REPLICA_URL` | `postgres://app:app@db-replica:5432/shortener` | Read replica connection |
+| `READ_REPLICA_ENABLED` | `true` | `false` sends lookups to the primary, for before/after load tests |
 | `REDIS_URL` | `redis://cache:6379` | Redis connection |
 | `BASE_URL` | `http://localhost:8080` | Prefix for `short_url` |
 | `PORT` | `8000` | Port the app listens on inside its container |
