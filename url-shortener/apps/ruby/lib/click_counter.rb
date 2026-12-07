@@ -3,15 +3,20 @@
 #
 #   1. Read up to `batch` events as this consumer of the group (XREADGROUP)
 #   2. Add them up: one row per code, with the time of its newest click
-#   3. One statement: add every row to click_counts (an upsert)
+#   3. One statement: add every row to click_counts (an upsert), and record in
+#      click_progress the ID of the last event this consumer has counted
 #   4. Acknowledge and delete those events (XACKDEL, one atomic command)
 #   5. If the batch wasn't full, wait `linger` seconds so more events gather
 #
-# At least once, not exactly once. Events read but not yet acknowledged stay on
-# this consumer's pending list. If step 3 fails, the next run reads them again,
-# which is right. If the worker dies between 3 and 4, the next run counts them a
-# second time. A restarted worker reads its pending list before anything new, so
-# the consumer name must stay the same across restarts.
+# Exactly once, for one consumer. Events read but not yet acknowledged stay on this
+# consumer's pending list, and a restarted worker reads that list before anything
+# new, so the consumer name must stay the same across restarts. If step 3 failed,
+# those events are counted now. If the worker died between 3 and 4, click_progress
+# already holds their IDs: they're acknowledged without being counted again.
+#
+# This relies on each consumer getting its events in ID order, which XREADGROUP
+# does. Events moved from one consumer to another (XCLAIM, XAUTOCLAIM) would have
+# to be checked against the progress of the consumer that first read them.
 require "pg"
 require "redis-client"
 require_relative "pg_pool"
@@ -20,15 +25,22 @@ class ClickCounter
   STREAM = "clicks"
   GROUP = "counter"
 
-  # Arrays in, one row per code out. ON CONFLICT adds to an existing count.
-  UPSERT = <<~SQL.freeze
-    INSERT INTO click_counts (code, clicks, last_click_at)
-    SELECT code, clicks, to_timestamp(newest_ms / 1000.0)
-    FROM unnest($1::varchar[], $2::bigint[], $3::bigint[]) AS batch(code, clicks, newest_ms)
-    ON CONFLICT (code) DO UPDATE
-      SET clicks = click_counts.clicks + EXCLUDED.clicks,
-          last_click_at = GREATEST(click_counts.last_click_at, EXCLUDED.last_click_at)
+  # Arrays in, one row per code out. ON CONFLICT adds to an existing count. One
+  # statement, so the counts and the progress are committed together or not at all.
+  COUNT = <<~SQL.freeze
+    WITH counted AS (
+      INSERT INTO click_counts (code, clicks, last_click_at)
+      SELECT code, clicks, to_timestamp(newest_ms / 1000.0)
+      FROM unnest($1::varchar[], $2::bigint[], $3::bigint[]) AS batch(code, clicks, newest_ms)
+      ON CONFLICT (code) DO UPDATE
+        SET clicks = click_counts.clicks + EXCLUDED.clicks,
+            last_click_at = GREATEST(click_counts.last_click_at, EXCLUDED.last_click_at)
+    )
+    INSERT INTO click_progress (consumer, last_ms, last_seq) VALUES ($4, $5, $6)
+    ON CONFLICT (consumer) DO UPDATE SET last_ms = EXCLUDED.last_ms, last_seq = EXCLUDED.last_seq
   SQL
+
+  PROGRESS = "SELECT last_ms, last_seq FROM click_progress WHERE consumer = $1"
 
   # redis:    the queue Redis: `call` and `blocking_call` (a RedisClient)
   # db:       a PgPool for the primary
@@ -40,7 +52,8 @@ class ClickCounter
   # on_batch: called with events:, rows:, seconds: after each batch, for metrics
   # on_commit: called with the batch's event count after the upsert commits and
   #           before the ack: where the crash-mid-batch experiment crashes the worker
-  # log:      called with a line when clicks were lost with the stream
+  # log:      called with a line when clicks were lost with the stream, or when
+  #           pending events turn out to be counted already
   def initialize(redis:, db:, consumer:, batch: 1000, block: 1.0, linger: 0, on_batch: ->(**) {},
                  on_commit: ->(_) {}, log: ->(message) { warn(message) },
                  clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) },
@@ -71,6 +84,9 @@ class ClickCounter
   def run_once
     entries = []
     if @recovering
+      # From Postgres, not memory: it knows what the last commit did, even one whose
+      # reply never arrived, and it survives a crash.
+      @counted_up_to = counted_up_to
       entries = read("0")
       @recovering = false if entries.empty?
     end
@@ -113,16 +129,32 @@ class ClickCounter
     retry
   end
 
+  def counted_up_to
+    row = @db.with { |conn| conn.exec_params(PROGRESS, [@consumer]).first }
+    row && [Integer(row["last_ms"]), Integer(row["last_seq"])]
+  end
+
+  # A stream ID is "<ms>-<seq>": its time in ms, then a sequence number within that ms.
+  def parse(id) = id.split("-").map { Integer(_1) }
+
   def count(entries)
+    done, fresh = entries.partition { |id, _| @counted_up_to && (parse(id) <=> @counted_up_to) <= 0 }
+    unless done.empty?
+      @log.call("clicks: #{done.size} events were counted before a crash but not acknowledged; " \
+                "acknowledging them without counting them again")
+    end
+
     clicks = Hash.new(0)
     newest = {}
-    entries.each do |id, fields|
+    last = nil
+    fresh.each do |id, fields|
       code = fields&.each_slice(2)&.to_h&.fetch("code", nil)
       next unless code # deleted from the stream before we counted it
 
       clicks[code] += 1
-      ms = Integer(id.split("-").first) # a stream ID starts with its time in ms
+      ms, = parse(id)
       newest[code] = ms if ms > newest.fetch(code, 0)
+      last = [last, parse(id)].compact.max
     end
 
     # Sorted: every worker locks rows in the same order, so two can't deadlock.
@@ -130,8 +162,10 @@ class ClickCounter
     started = @clock.call
     unless codes.empty?
       @db.with do |conn| # no retry: running it twice would count the batch twice
-        conn.exec_params(UPSERT, [codes, codes.map { clicks[_1] }, codes.map { newest[_1] }].map { @encoder.encode(_1) })
+        conn.exec_params(COUNT, [codes, codes.map { clicks[_1] }, codes.map { newest[_1] }].map { @encoder.encode(_1) } +
+                                [@consumer, *last])
       end
+      @counted_up_to = last
     end
     events = clicks.values.sum
     @on_commit.call(events)

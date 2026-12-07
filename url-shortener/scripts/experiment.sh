@@ -53,7 +53,7 @@ about() {
     write-flood)     echo "One client floods POST /shorten (load/abuse.js) with the rate limiter on. Do readers notice?" ;;
     expire-hot)      echo "One code gets ${HOT_SHARE:-50}% of reads; expire it every 100 ms for $FAULT_FOR s. How many queries does each expiry cost?" ;;
     kill-worker)     echo "Kill the click worker; start it again after $FAULT_FOR s. Do redirects notice? How far do the counts fall behind, and how fast do they catch up?" ;;
-    crash-mid-batch) echo "Crash the click worker after it commits a batch, before it acknowledges it. Is that batch counted twice?" ;;
+    crash-mid-batch) echo "Crash the click worker after it commits a batch, before it acknowledges it. Is that batch counted twice? (Not since click_progress.)" ;;
     crash-queue)     echo "Kill the Redis that holds the clicks ($(clicks_service)); start it after $FAULT_FOR s. Which clicks are lost?" ;;
     *) return 1 ;;
   esac

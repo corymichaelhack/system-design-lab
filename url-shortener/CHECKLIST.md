@@ -130,8 +130,8 @@ Click tracking:
 - [x] Restart Redis under load. How many clicks are lost? Queue Redis killed for 10 s: 30,052
   dropped at the door, 0 of the queued. One Redis: also the 107 waiting on the stream
 - [x] Crash the worker halfway through a batch. Are clicks counted twice? Yes, that batch: 1,000
-- [ ] Optional: exactly once. Save the last counted stream ID in the same transaction as
-  the counts, and skip what's at or below it on recovery; rerun `crash-mid-batch`
+- [x] Exactly once: save the last counted stream ID in the same statement as the counts,
+  and skip what's at or below it on recovery. `crash-mid-batch` again: 0 counted twice
 - [x] One viral link: what does batching save? ~81,000 clicks in 30 s became 118 updates to its row
 
 The edge (stands in for Cloudflare):

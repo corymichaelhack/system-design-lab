@@ -201,9 +201,14 @@ share one queue and one worker.
   one or two at a time and commits to Postgres almost once per click. A full batch
   means a backlog, so it reads again right away. `GET /{code}/stats` trails the clicks
   by about this long.
-- **At least once, not exactly once.** Events read but not acknowledged stay pending
-  for that consumer, and a restarted worker counts them first. If it died after the
-  upsert and before `XACKDEL`, that batch is counted twice.
+- **Exactly once, for one consumer.** The upsert statement also records, in
+  `click_progress`, the ID of the last event this consumer counted: both are committed
+  or neither. Events read but not acknowledged stay pending for that consumer, and a
+  restarted worker reads them first. Those at or below the recorded ID were counted
+  before a crash between commit and `XACKDEL`: it acknowledges them without counting
+  them again, and logs how many. This relies on each consumer getting its events in ID
+  order. Moving events between consumers (`XAUTOCLAIM`) would need them checked
+  against the progress of the consumer that first read them.
 - **If the stream and group are gone** (a Redis with nothing on disk restarted), the
   worker creates them again and logs that the clicks waiting on it are lost.
 - **The queue is measured from outside the worker** by `queue-exporter`

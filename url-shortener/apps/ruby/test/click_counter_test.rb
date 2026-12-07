@@ -75,13 +75,15 @@ class FakeStreamRedis
   def ms(id) = Integer(id.split("-").first)
 end
 
-# A stand-in for PgPool that records each upsert, its arrays decoded.
+# A stand-in for PgPool that records each upsert, its arrays decoded, and how far
+# each consumer has counted. Both are written by one statement, so both or neither.
 class FakeClickDb
-  attr_reader :upserts
+  attr_reader :upserts, :progress
   attr_accessor :down
 
   def initialize
     @upserts = []
+    @progress = {} # consumer => [ms, seq] of the last event counted
   end
 
   def with(retry_once: false)
@@ -92,11 +94,18 @@ class FakeClickDb
   end
 
   def exec_params(sql, params)
-    raise "unexpected SQL" unless sql.include?("INSERT INTO click_counts")
+    if sql.start_with?("SELECT") # how far this consumer has counted
+      raise "unexpected SQL" unless sql.include?("FROM click_progress")
+
+      found = @progress[params[0]]
+      return found ? [{ "last_ms" => found[0].to_s, "last_seq" => found[1].to_s }] : []
+    end
+    raise "unexpected SQL" unless sql.include?("INSERT INTO click_counts") && sql.include?("INSERT INTO click_progress")
 
     decoder = PG::TextDecoder::Array.new
-    codes, clicks, newest = params.map { |p| decoder.decode(p) }
+    codes, clicks, newest = params[0, 3].map { |p| decoder.decode(p) }
     @upserts << codes.zip(clicks.map(&:to_i), newest.map(&:to_i))
+    @progress[params[3]] = [Integer(params[4]), Integer(params[5])]
   end
 end
 
@@ -106,6 +115,10 @@ class ClickCounterTest < Minitest::Test
     @db = FakeClickDb.new
     @batches = []
   end
+
+  # A counter past its startup recovery, so its next run reads new events (and a
+  # Postgres failure then happens at the upsert, after the read).
+  def running_counter(**options) = counter(**options).tap(&:run_once)
 
   def counter(batch: 1000, linger: 0, on_commit: ->(_) {})
     @sleeps = []
@@ -185,8 +198,8 @@ class ClickCounterTest < Minitest::Test
   end
 
   def test_with_postgres_down_nothing_is_acknowledged_and_the_batch_is_counted_once_it_is_back
+    clicks = running_counter
     2.times { @redis.add("aaa") }
-    clicks = counter
     @db.down = true
     assert_raises(PgPool::Unavailable) { clicks.run_once }
     assert_empty @redis.acked
@@ -197,8 +210,8 @@ class ClickCounterTest < Minitest::Test
   end
 
   def test_a_restarted_worker_first_counts_what_its_predecessor_left_pending
+    crashed = running_counter
     2.times { @redis.add("aaa") }
-    crashed = counter
     @db.down = true
     assert_raises(PgPool::Unavailable) { crashed.run_once }
 
@@ -209,18 +222,41 @@ class ClickCounterTest < Minitest::Test
     assert_equal 1, restarted.run_once
   end
 
-  # At least once, not exactly once: the counts are committed, then the worker dies
-  # before acknowledging, so the next run counts the same events again.
-  def test_a_failure_between_the_commit_and_the_ack_counts_the_batch_twice
+  def test_each_upsert_records_how_far_this_consumer_has_counted
+    @redis.add("aaa", ms: 1_800_000_000_005)
+    @redis.add("bbb", ms: 1_800_000_000_009)
+
+    counter.run_once
+
+    assert_equal({ "counter-1" => [1_800_000_000_009, 0] }, @db.progress)
+  end
+
+  # Exactly once: the counts are committed, then the ack fails. The batch stays
+  # pending, but Postgres knows it was counted, so it's acknowledged, not recounted.
+  def test_a_failure_between_the_commit_and_the_ack_does_not_count_the_batch_twice
     2.times { @redis.add("aaa") }
     clicks = counter
     @redis.fail_next_ack = true
     assert_raises(RedisClient::ReadTimeoutError) { clicks.run_once }
 
-    clicks.run_once
+    assert_equal 0, clicks.run_once, "nothing new counted"
+    assert_equal 1, @db.upserts.size
+    assert_equal 2, @redis.acked.size, "the two pending events are acknowledged"
+  end
 
-    assert_equal 2, @db.upserts.size
-    assert_equal 4, @db.upserts.sum { |rows| rows.sum { |_, n, _| n } }, "2 clicks, counted as 4"
+  def test_a_worker_restarted_after_a_crash_between_the_commit_and_the_ack_does_not_count_the_batch_twice
+    2.times { @redis.add("aaa") }
+    crashed = counter(on_commit: ->(_) { raise "crash" })
+    assert_raises(RuntimeError) { crashed.run_once }
+    @redis.add("bbb")
+
+    restarted = counter
+    restarted.run_once
+    restarted.run_once
+
+    assert_equal [[["aaa", 2, 1_800_000_000_002]], [["bbb", 1, 1_800_000_000_003]]], @db.upserts
+    assert_equal 1, @logs.size, "say what was skipped"
+    assert_match(/2 events/, @logs.first)
   end
 
   def test_after_redis_comes_back_empty_the_worker_creates_the_group_again
@@ -234,8 +270,8 @@ class ClickCounterTest < Minitest::Test
   end
 
   def test_events_deleted_before_they_were_counted_are_skipped_and_acknowledged
+    clicks = running_counter
     2.times { @redis.add("aaa") }
-    clicks = counter
     @db.down = true
     assert_raises(PgPool::Unavailable) { clicks.run_once }
     @redis.delete("1800000000001-0")

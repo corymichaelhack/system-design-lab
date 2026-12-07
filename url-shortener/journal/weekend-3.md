@@ -52,6 +52,7 @@ Break it, 2,000 redirects/s for 90 s ([README](../README.md#break-it-the-click-p
 | --- | --- | --- | --- | --- |
 | `kill-worker`, 30 s | 0 | 179,940 | 179,940 | Exact; 53,065 waiting at worst, caught up in 0.94 s |
 | `crash-mid-batch` | 0 | 180,001 | 181,001 | 1,000 counted twice |
+| `crash-mid-batch`, after the fix | 0 | 180,001 | 180,001 | Exact |
 | `crash-queue`, 10 s | 30,052 | 149,949 | 149,949 | Exact |
 | `crash-queue`, one Redis, 10 s | 30,156 | 149,845 | 149,738 | 107 lost |
 
@@ -69,10 +70,13 @@ Break it, 2,000 redirects/s for 90 s ([README](../README.md#break-it-the-click-p
 - **The consumer name stays the same across restarts** (`counter-1`). Pending events
   belong to a name; under a new name they'd stay pending until something claims
   them (`XAUTOCLAIM`).
-- **At least once, not exactly once.** If the worker dies after the upsert and
-  before `XACKDEL`, that batch is counted twice. Exactly once would need the stream
-  position stored in the same Postgres transaction. For a click counter, a rare
-  overcount is the cheaper trade. A unit test shows the double count happen.
+- **Exactly once, by saving the position with the data.** First built at least once:
+  a crash after the upsert and before `XACKDEL` counted that batch twice, measured at
+  1,000 clicks. Now the same statement that adds the batch also records the last
+  event's ID in `click_progress`, and recovery acknowledges pending events at or below
+  it instead of counting them again. Cost: one more row per batch. Limit: it relies on
+  each consumer reading its events in ID order, so moving events between consumers
+  (`XAUTOCLAIM`) would need more.
 - **Drop the click, never the redirect.** A full or down queue costs a click, counted
   in `clicks_total` as `refused` or `unavailable`. Only failures to reach Redis open
   the circuit breaker; "full" is a fast answer and doesn't add a timeout to every
@@ -104,9 +108,10 @@ Break it, 2,000 redirects/s for 90 s ([README](../README.md#break-it-the-click-p
 - *Can the cache's Redis also hold the queue?* Not safely: an evicting, non-persistent
   Redis silently drops queued work when it's full or restarts. Use a separate Redis
   with `noeviction` and AOF, or a log built for it (Kafka).
-- *What does the worker guarantee?* At least once. It acknowledges after the commit, so
-  a crash between the two counts a batch twice. Exactly once needs the offset in the
-  same transaction as the counts.
+- *What does the worker guarantee?* Exactly once, and how: the queue alone gives at
+  least once (acknowledge after the commit; a crash between them recounts the batch,
+  measured at 1,000 clicks). Storing the stream position in the same transaction as
+  the counts lets recovery tell counted from uncounted. Measured after: 0 recounted.
 - *A link goes viral. What happens to its row?* Per-click updates would queue on one
   row lock at 2,700 a second. Batches merge its clicks first: ~81,000 clicks became 118
   updates.

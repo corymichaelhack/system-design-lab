@@ -15,8 +15,9 @@
 #   METRICS_PORT       where Prometheus scrapes /metrics (default 9394)
 #
 # Signals: TERM or INT finish the batch, then stop. USR1 is fault injection for the
-# crash-mid-batch experiment: the worker kills itself right after its next commit,
-# before acknowledging that batch, so the restarted worker counts it a second time.
+# crash-mid-batch experiment: the worker exits right after its next commit, before
+# acknowledging that batch. The restarted worker finds the batch still pending and,
+# from click_progress, knows it was counted: it acknowledges it without recounting.
 $stdout.sync = true
 $stderr.sync = true
 

@@ -732,6 +732,7 @@ queued with the clicks that reached Postgres, after the worker has emptied the s
 | --- | --- | --- | --- | --- | --- |
 | `kill-worker`: SIGKILL the worker | 30 s | 0 | 179,940 | 179,940 | Exact. Caught up on 64,349 events in 0.94 s |
 | `crash-mid-batch`: crash after a commit, before the ack | 10 s | 0 | 180,001 | 181,001 | **1,000 counted twice**: the batch it crashed on |
+| `crash-mid-batch`, after the fix (progress saved with the counts) | 10 s | 0 | 180,001 | 180,001 | Exact: the 1,000 were acknowledged, not recounted |
 | `crash-queue`: SIGKILL the queue Redis | 10 s | 30,052 | 149,949 | 149,949 | Exact: the AOF kept what was queued |
 | `crash-queue`, one Redis (`CLICKS_REDIS_URL=redis://cache:6379`) | 10 s | 30,156 | 149,845 | 149,738 | **107 lost**: what was waiting on the stream |
 
@@ -751,11 +752,18 @@ batches, 0.94 s (68202 events/s)`: 34 times the rate clicks arrive. Catch-up tim
 backlog ÷ (drain rate − arrival rate) = 64,349 ÷ 66,202 ≈ 0.97 s. A worker with
 1.2× headroom would take about 2.5 minutes to get over the same outage.
 
-**At least once, measured.** `crash-mid-batch` makes the worker exit right after a
-commit (fault injection on `USR1`: a SIGKILL at a random moment almost always lands
-in the half-second wait, not in the millisecond between commit and ack). The
+**At least once, measured, then fixed.** `crash-mid-batch` makes the worker exit right
+after a commit (fault injection on `USR1`: a SIGKILL at a random moment almost always
+lands in the half-second wait, not in the millisecond between commit and ack). The
 restarted worker read its pending list first and counted that batch of 1,000 again.
-Each crash in that spot can add at most one batch.
+
+The fix stores how far the worker has counted next to the counts, as Kafka consumers
+that write to a database store their offsets in it. The statement that adds a batch
+into `click_counts` also writes the ID of its last event into `click_progress`, so both
+are committed or neither. A restarted worker loads that ID before reading its pending
+list. Events at or below it are acknowledged without being counted again. The worker
+logged `1000 events were counted before a crash but not acknowledged`, and the totals
+matched. A batch now takes 8.3 ms instead of 7.9 (one run each, so within noise).
 
 **A Redis crash loses what's on its way in, not what's queued.** While the queue
 Redis was down, the apps dropped clicks: 30,052 over ~15 s, because each app's
