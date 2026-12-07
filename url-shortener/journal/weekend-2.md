@@ -2,8 +2,8 @@
 
 In progress, started December 6, 2026. Done so far: a load test, a baseline,
 Prometheus + Grafana, 3 app instances behind nginx, container hardening, a
-Redis cache, two break-it experiments (stop Redis, cold cache) and a Postgres read
-replica. Still to come: rate limiting and the other break-it experiments ([CHECKLIST.md](../CHECKLIST.md)).
+Redis cache, a Postgres read replica, and three break-it experiments (stop Redis,
+cold cache, restart Postgres), each followed by its fix. Still to come: rate limiting and the other break-it experiments ([CHECKLIST.md](../CHECKLIST.md)).
 
 ## What runs now
 
@@ -24,7 +24,9 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | Cache-aside | [apps/ruby/lib/cached_url_store.rb](../apps/ruby/lib/cached_url_store.rb) | Wraps the Postgres store: TTL with jitter, capped at expiry; negative caching; `DEL` on create |
 | Circuit breaker | [apps/ruby/lib/circuit_breaker.rb](../apps/ruby/lib/circuit_breaker.rb) | Skips Redis for 5 s after 3 failures in a row, so an outage costs no timeouts |
 | Read replica | [db/replica/start.sh](../db/replica/start.sh), [db/init/002_replication.sh](../db/init/002_replication.sh) | Copies the primary on first start, then streams; a `replicator` role that can't read tables |
-| Replica reads | [apps/ruby/lib/url_store.rb](../apps/ruby/lib/url_store.rb) | Lookups on the replica; a "not found" is checked on the primary |
+| Replica reads | [apps/ruby/lib/url_store.rb](../apps/ruby/lib/url_store.rb) | Lookups on the replica; a "not found" is checked on the primary; a down replica sends reads to the primary (circuit breaker) |
+| Reconnecting pool | [apps/ruby/lib/pg_pool.rb](../apps/ruby/lib/pg_pool.rb) | Replaces connections Postgres closed before handing them out; reads retry once, writes never; 503 when the database can't be reached |
+| Connection rules | [CONTRACT.md](../CONTRACT.md#database-connections) | The same reconnect, retry and 503 rules for every language |
 | Cache rules | [CONTRACT.md](../CONTRACT.md#caching) | Key format and TTLs, shared by every language so they share one cache |
 | nginx main config | [nginx/nginx.conf](../nginx/nginx.conf) | `worker_connections 8192` (the default 1024 collapsed throughput) |
 | Instance count | [docker-compose.yml](../docker-compose.yml) | `RUBY_REPLICAS`, default 3 |
@@ -49,6 +51,11 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | The same, with fallback + circuit breaker | 0% errors, p99 1.8 ms |
 | Cold cache at 2,000 req/s (Redis back, empty) | App p99 under 1 ms throughout; hit rate ~32% after 30 s |
 | Replication lag, idle primary | ~24 ms replay lag (`pg_stat_replication`) |
+| Primary restarted at 2,000 reads/s + 20 writes/s, before the fix | ~1,200 writes failed, until the apps restarted |
+| The same, after the fix | 3 writes got 503; first success 63 ms after Postgres was ready |
+| Primary stopped for 10 s, after the fix | 206 writes got 503 (20/s × 10 s); first success 55 ms after ready; 0 failed reads |
+| Replica restarted, cache off, before the fix | ~119,000 reads failed, until the apps restarted |
+| Replica restarted or stopped for 10 s, after the fix | 0 of 181,802 requests failed; reads moved to the primary and back |
 
 Full tables: the Results section of the [README](../README.md#results).
 
@@ -110,6 +117,30 @@ Full tables: the Results section of the [README](../README.md#results).
 - **A failed cache delete doesn't fail the write.** The link is saved; the risk is a
   cached "not found" hiding it for up to 30 s. A 500 for a saved link is worse: the
   client retries and creates a duplicate.
+- **Replace dead connections before use, with no round trip.** Postgres closes every
+  connection when it restarts. Checking each one with `check_socket` (~0.4 µs, reads
+  only what the server already sent) catches all of those. The alternatives: a test
+  query on every checkout costs a round trip per request; restarting the apps is what
+  we had. It can't catch a connection that dies silently (no FIN, e.g. a network cut),
+  hence the read retry below.
+- **Reads retry once after a broken connection; writes never.** A lookup is safe to
+  repeat. An `INSERT` isn't: if it ran and only the reply was lost, a retry stores the
+  link twice. Rails 7.1 follows the same rule. The full fix for writes is an
+  idempotency key from the client (like Stripe's), not built here.
+- **503 with `Retry-After: 1`, not 500.** A 503 says "temporary, try again"; a 500 says
+  "our bug". Clients, load balancers and dashboards can tell them apart.
+- **`/healthz` doesn't check the database, on purpose.** I first wrote the opposite
+  lesson. The restart experiment changed my mind: with both databases down, cached
+  links still redirected. A database check would have failed all three instances at
+  once, turning a write outage into a full outage, and an orchestrator would restart
+  apps that a restart can't fix. Shared dependencies belong in metrics and alerts, not
+  in liveness checks.
+- **A down replica sends reads to the primary, behind a circuit breaker.** Safe because
+  the primary can carry the whole read load (64% CPU at 6,000 req/s, measured). If it
+  couldn't, shedding load would be better than overloading the primary, the one
+  server writes depend on.
+- **Counters start at 0.** Otherwise Prometheus can't see the first error of each kind
+  after a deploy, the one you most want to see.
 - **`CACHE_ENABLED` switch.** The same build runs with and without the cache, so the
   before/after comparison changes exactly one thing.
 
@@ -130,7 +161,10 @@ Full tables: the Results section of the [README](../README.md#results).
 | First cache sweep looked like the cache halved the ceiling | 55% hit rate at the start (a miss is 3 round trips) on a busy host; cache-off rerun failed too | A/B back to back under the same conditions; one noisy run proves nothing |
 | Stopping Redis took the whole site down, slowly | No fallback; each failure paid a DNS lookup and a logged stack trace, so instances fell behind | A cache outage must not be a site outage; fail fast and log once |
 | 479 writes returned 500 but were saved | `create` deleted the cache key after the insert, and the delete raised | Report success once the source of truth has the data; side effects mustn't undo that |
-| Writes returned 500 after `db` was recreated, until the apps restarted | Pooled connections pointed at the old Postgres process; nothing reconnects. `/healthz` stayed 200 | A health check must cover what the app depends on; pools must replace dead connections |
+| Writes returned 500 after `db` was recreated, until the apps restarted | Pooled connections pointed at the old Postgres process; nothing reconnects. `/healthz` stayed 200 | Pools must replace dead connections. (I first added "health checks must cover dependencies"; the restart experiment showed why not: see Decisions) |
+| After the first fix, failed requests said `connection is closed`, not the real reason | A failed reconnect leaves a `pg` connection "finished", and then even `status` raises | Probe the driver's real behavior, copy it into the test fake, then fix |
+| Prometheus counted 0 of 3 failed writes | A counter series that first appears at 1 has no earlier sample for `increase()` | Create the expected label sets at 0 at startup |
+| k6 said "0.00% errors" and FAIL | 3 failures in 181,802 rounds to 0.00% | Print counts next to percentages |
 | ~5 s of 502s on every deploy | `docker compose up --build` replaces all app instances at once | Deploy one instance at a time (rolling), so some always serve |
 | Replica run failed at 4,000 but passed at 5,000 right after | Host noise at only 57% app CPU; the rerun passed | Rerun a result that contradicts its neighbors before believing it |
 | Guessed the pure-Ruby Redis driver made hits expensive | Refuted: the fair A/B showed the same app CPU with or without the cache | Test a hypothesis before acting on it |
@@ -154,6 +188,15 @@ Full tables: the Results section of the [README](../README.md#results).
 - *What's the catch with read replicas?* Replication lag. A user who just created a link
   might not find it on the replica. Here a "not found" on the replica is checked on the
   primary, and a test forces lag by pausing replay to prove it.
+- *What happens when the database restarts?* At first, every write failed until the
+  apps restarted: the pool kept handing out dead connections. Now each connection is
+  checked before use and replaced, reads retry once, writes answer 503. A restart
+  cost 3 failed writes, and requests succeeded again 55–63 ms after Postgres was ready.
+- *Should a health check include the database?* Not a liveness check. Every instance
+  shares the database, so it fails them all at once, even though cached reads still
+  work, and restarting them fixes nothing. Alert on 503s and database metrics instead.
+- *When is it safe to retry?* When the operation is idempotent. Reads, yes. A write that
+  may have run, no, unless the client sends an idempotency key.
 - *How do you keep the cache correct?* TTLs capped at expiry, delete on write, and
   every out-of-band database change deletes the key. Negative caching stops floods
   of unknown codes from reaching the database.
@@ -169,8 +212,7 @@ Full tables: the Results section of the [README](../README.md#results).
 
 ## Next
 
-1. Restart Postgres under load, then make the pools replace dead connections and
-   `/healthz` report a broken database.
-2. Find why 3 instances give 1.8x: raise nginx's upstream `keepalive`, compare CPU per request.
-3. Run k6 inside the Docker network to get past the macOS connection limit.
-4. Rate limiting, then the other break-it experiments.
+1. Rate limiting on `POST /shorten`, per client IP, in Redis.
+2. The other break-it experiments: kill an app instance, shrink the pool to 2, hot keys.
+3. Find why 3 instances give 1.8x: raise nginx's upstream `keepalive`, compare CPU per request.
+4. Run k6 inside the Docker network to get past the macOS connection limit.

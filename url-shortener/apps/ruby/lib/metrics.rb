@@ -34,6 +34,14 @@ module Metrics
   POOL_IN_USE = REGISTRY.gauge(:db_pool_in_use, docstring: "Database connections checked out right now",
                                labels: [:pool])
 
+  # Start the outcomes we expect at 0. A series that first appears at 1 has no
+  # earlier sample, so rate() and increase() can't count that first request, and
+  # the first 503s after a deploy would be missing from the graphs.
+  { "GET /:code" => %w[302 404 500 503], "POST /shorten" => %w[201 400 500 503] }.each do |route, statuses|
+    statuses.each { |status| REQUESTS.init_label_set(route: route, status: status) }
+  end
+  %w[hit negative_hit miss unavailable].each { |result| CACHE_LOOKUPS.init_label_set(result: result) }
+
   # Records every request under its route PATTERN ("GET /:code"), never its real
   # path: 100k codes as labels would create 100k time series and swamp Prometheus.
   class RequestTracker

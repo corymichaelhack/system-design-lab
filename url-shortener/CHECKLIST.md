@@ -53,10 +53,14 @@ Break-it experiments: run each under load and write one line on what happened.
 - [x] Stop Redis mid-test. Does the app fall back to Postgres or fall over?
   - Fell over: 100% read 500s, p99 2.9 s, and 479 writes reported as failed but saved.
     Added a fallback to Postgres with a circuit breaker: 0% errors, p99 1.8 ms (README Results)
-- [ ] Restart Postgres mid-test (`docker compose restart db`). Does Ruby recover without restarting?
-  - Found early, without load: no. Every write returns 500 until the apps restart, and `/healthz` stays 200
-  Record database-backed read/write failures, time from Postgres readiness to sustained
-  successful requests, and whether `/healthz` reflects the outage.
+- [x] Restart Postgres mid-test (`docker compose restart db`). Does Ruby recover without restarting?
+  - Before: no. Primary restart: ~1,200 writes failed until the apps restarted. Replica
+    restart (cache off): ~119,000 reads failed until the apps restarted. Never recovered.
+  - After (pools reconnect, reads retry once, replica falls back to the primary): 3
+    writes got 503 during a restart, 206 during a 10 s stop; first success 55-63 ms after
+    Postgres was ready; replica outages cost 0 requests (README Results)
+  - `/healthz` stayed 200 throughout, on purpose: it's a liveness check, and cached reads
+    kept working with both databases down
 - [ ] Kill one app instance mid-test. How many requests fail, and for how long?
 - [ ] Shrink the DB connection pool to 2, below Puma's 5 threads (`DB_POOL=2 docker compose up -d ruby`). Where does latency climb?
 - [ ] Send 90% of reads to 1% of codes (hot keys). What happens to hit rate?

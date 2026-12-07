@@ -337,7 +337,61 @@ What broke on the way:
   replication needed `db` recreated. Afterwards `POST /shorten` returned 500 every
   time (`PG::ConnectionBad`): the apps' pooled connections pointed at the old Postgres
   process and nothing replaced them. `/healthz` still said 200, and reads looked fine
-  because 99% came from Redis. This is the "restart Postgres" experiment, found early.
+  because 99% came from Redis. This is the "restart Postgres" experiment, found early;
+  measured and fixed in the next section.
 - **Every deploy is a short outage.** `docker compose up --build` replaces all three app
   containers at once, so for ~5 s nginx found no upstream and returned 502s. A rolling
   deploy (one instance at a time) avoids that; it comes with Kubernetes in Weekend 4.
+
+### Break it: restart Postgres mid-test
+
+2,000 reads/s plus 20 writes/s for 90 s, cache on unless noted. At 30 s, one Postgres
+server is restarted (`docker compose restart`, back in under a second) or stopped for
+10 s. "First success" is how long after `pg_isready` passed a request that needs that
+server succeeded again. Failures are counted from the app logs.
+
+| Server | Outage | Fix | Failed requests | First success after ready | `/healthz` |
+| --- | --- | --- | --- | --- | --- |
+| Primary | restart | before | ~1,200 writes (500), **until the apps restarted** | never | 200 |
+| Primary | restart | after | 3 writes (503), during the restart | 63 ms | 200 |
+| Primary | 10 s stop | after | 206 writes (503): 20/s × 10 s | 55 ms | 200 |
+| Replica, cache off | restart | before | ~119,000 reads (500), **until the apps restarted** | never | 200 |
+| Replica, cache off | restart | after | 0 of 181,802 | (reads went to the primary) | 200 |
+| Replica, cache off | 10 s stop | after | 0 of 181,802 | (reads went to the primary) | 200 |
+
+Reads never failed while the primary was down: Redis and the replica don't need it.
+
+**Why it broke.** Postgres closes every connection when it restarts. The connection
+pool didn't know: it kept handing out the dead connections, and each query failed with
+`PG::ConnectionBad` (`PQsocket() can't get socket descriptor`), forever.
+
+**The fix** ([pg_pool.rb](apps/ruby/lib/pg_pool.rb), rules in
+[CONTRACT.md](CONTRACT.md#database-connections)):
+
+- Before handing out a connection, check whether the server has closed it
+  (`check_socket`: reads what the server already sent, no round trip, ~0.4 µs) and
+  reconnect if so. After a clean restart, no request ever sees a dead connection.
+- If a connection breaks mid-query, reads reconnect and retry once. Writes never
+  retry: if the `INSERT` ran and only the reply was lost, a retry would save the link
+  twice. They answer 503 with `Retry-After: 1` instead of 500.
+- A replica that can't answer sends reads to the primary, behind the same circuit
+  breaker as Redis. Primary transactions went from ~45/s to ~2,000/s while the replica
+  was down and back to ~50/s after; each app logged one "unavailable" and one "back".
+
+**`/healthz` stays a liveness check, on purpose.** It said 200 through every outage,
+and that is right. With both databases stopped, a cached link still redirected (302)
+while writes got 503. A health check that included the database would have marked all
+three instances unhealthy at once: a write outage would become a full outage, and an
+orchestrator would restart apps that a restart can't fix.
+
+Found on the way:
+
+- **A failed reconnect hid the real error.** When `reset` fails (database still down),
+  `pg` marks the connection "finished", and then even `status` raises `connection is
+  closed`. The first fix asked `status` and lost both the read retry and the real
+  reason (`Connection refused`). Now it asks `finished?` first.
+- **Prometheus missed the first 503s.** A counter series that first appears at 1 has no
+  earlier sample, so `increase()` counted 0 of the 3 failed writes. The app now creates
+  the expected `route`/`status` series at 0 when it starts.
+- **k6 rounded 3 failures to "0.00%"** and still failed the run (the status-check
+  threshold allows none). Its summary now prints counts too: `0.00% (3 of 181,802)`.

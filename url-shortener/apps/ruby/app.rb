@@ -11,13 +11,12 @@ class Shortener < Sinatra::Base
   CODE_FORMAT = /\A[0-9a-zA-Z]{1,16}\z/ # base62, and fits the VARCHAR(16) column
 
   configure do
+    pool_size = Integer(ENV.fetch("DB_POOL", "5"))
+    primary = PgPool.new(ENV.fetch("DATABASE_URL"), size: pool_size)
     # READ_REPLICA_ENABLED=false sends lookups to the primary, for comparisons.
     replica_url = ENV["DATABASE_REPLICA_URL"] if ENV.fetch("READ_REPLICA_ENABLED", "true") == "true"
-    store = UrlStore.new(
-      database_url: ENV.fetch("DATABASE_URL"),
-      replica_url: replica_url,
-      pool_size: Integer(ENV.fetch("DB_POOL", "5"))
-    )
+    replica = replica_url && PgPool.new(replica_url, size: pool_size)
+    store = UrlStore.new(primary: primary, replica: replica)
 
     # CACHE_ENABLED=false runs straight against Postgres, for before/after comparisons.
     if ENV.fetch("CACHE_ENABLED", "true") == "true"
@@ -41,6 +40,11 @@ class Shortener < Sinatra::Base
 
   # Order matters: Sinatra tries routes top to bottom, so /healthz must come
   # before the catch-all /:code or it would be treated as a short code.
+  #
+  # Liveness only: "this process answers HTTP". It doesn't check Postgres or Redis
+  # on purpose. They are shared by every instance, so if they were in the check,
+  # one database restart would mark every instance unhealthy at once, even though
+  # cached reads still work. Database trouble shows up in metrics (503s) instead.
   get "/healthz" do
     content_type "text/plain"
     "ok"
@@ -69,6 +73,16 @@ class Shortener < Sinatra::Base
 
     # 302, not 301: browsers cache a 301 forever and we'd lose click counts.
     redirect long_url, 302
+  end
+
+  # The database is down or restarting. 503, not 500: the failure is temporary and
+  # not our bug, and Retry-After tells clients when to try again.
+  error PgPool::Unavailable do
+    warn "db: unavailable, answered 503 (#{env['sinatra.error'].message.lines.first&.strip})"
+    content_type :json
+    headers "Retry-After" => "1"
+    status 503
+    { error: "database unavailable, try again" }.to_json
   end
 
   private

@@ -116,6 +116,29 @@ else
   echo "  SKIP  no read replica running"
 fi
 
+# A Postgres restart closes every connection. Do the same without the downtime:
+# close the app's connections on both servers. The next requests must succeed,
+# because the app reconnects, rather than fail until the app restarts. Fresh
+# links are read once each, so the reads use the database, not the cache.
+echo "Dropped database connections"
+drop_connections() { # drop_connections primary|replica: prints how many it closed
+  "$1" "SELECT count(*) FILTER (WHERE pg_terminate_backend(pid, 1000)) FROM pg_stat_activity
+        WHERE backend_type = 'client backend' AND datname = current_database() AND pid <> pg_backend_pid()"
+}
+echo "  closed $(drop_connections primary) on the primary, $(has_replica && drop_connections replica || echo 0) on the replica"
+writes=0
+reads=0
+for i in {1..6}; do # 6 = two per instance with 3 instances behind nginx
+  response="$(shorten "{\"url\":\"https://example.com/reconnect/$i\"}")"
+  [[ "${response##*$'\n'}" == 201 ]] || continue
+  writes=$((writes + 1))
+  new="$(json_string code <<<"${response%$'\n'*}")" || continue
+  [[ "$new" =~ ^[0-9a-zA-Z]{6,16}$ ]] || continue
+  [[ "$(status_of "$BASE/$new")" == 302 ]] && reads=$((reads + 1))
+done
+check "writes after dropped connections" "6 of 6" "$writes of 6"
+check "reads after dropped connections" "6 of 6" "$reads of 6"
+
 # Expiry needs a real, working row in this stack before we age it. A setup failure
 # must fail the suite, rather than letting an unrelated 404 count as an expiry pass.
 response="$(shorten '{"url":"https://example.org/expires"}')"

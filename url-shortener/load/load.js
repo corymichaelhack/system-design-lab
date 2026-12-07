@@ -75,6 +75,7 @@ export function handleSummary(data) {
   const ms = (name, stat) => (m[name] ? m[name].values[stat].toFixed(1) : '-');
   const reads = 'http_req_duration{scenario:reads}';
   const writes = 'http_req_duration{scenario:writes}';
+  const dropped = m.dropped_iterations ? m.dropped_iterations.values.count : 0;
   const passed = Object.values(m).every((metric) =>
     Object.values(metric.thresholds || {}).every((t) => t.ok));
 
@@ -84,9 +85,12 @@ export function handleSummary(data) {
     `achieved  ${m.http_reqs.values.rate.toFixed(0)} req/s total`,
     `reads     p50 ${ms(reads, 'p(50)')} ms   p95 ${ms(reads, 'p(95)')} ms   p99 ${ms(reads, 'p(99)')} ms   max ${ms(reads, 'max')} ms`,
     `writes    p50 ${ms(writes, 'p(50)')} ms   p95 ${ms(writes, 'p(95)')} ms   p99 ${ms(writes, 'p(99)')} ms   max ${ms(writes, 'max')} ms`,
-    `errors    ${(m.http_req_failed.values.rate * 100).toFixed(2)}%`,
-    `checks    ${(m.checks.values.rate * 100).toFixed(2)}% of response-status checks passed`,
-    `dropped   ${m.dropped_iterations ? m.dropped_iterations.values.count : 0} iterations (k6 ran out of VUs: the server fell behind)`,
+    // Counts as well as percentages: 3 failures in 180k requests rounds to 0.00%,
+    // yet fails the "all status checks pass" threshold.
+    // (http_req_failed counts a failed request as a "pass" of the rate: true = failed.)
+    `errors    ${(m.http_req_failed.values.rate * 100).toFixed(2)}% (${m.http_req_failed.values.passes} of ${m.http_reqs.values.count} requests)`,
+    `checks    ${(m.checks.values.rate * 100).toFixed(2)}% of response-status checks passed (${m.checks.values.fails} failed)`,
+    `dropped   ${dropped} iterations${dropped > 0 ? ' (k6 ran out of VUs: the server fell behind)' : ''}`,
     `verdict   ${passed ? 'PASS' : 'FAIL'} (p99 reads < 100 ms, writes < 200 ms, errors < 1%, all status checks pass, < 1% dropped)`,
     '',
   ];

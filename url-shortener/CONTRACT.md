@@ -15,6 +15,7 @@ Parse the body as JSON even if the `Content-Type` header is missing or different
 | --- | --- |
 | `201 Created`, body `{"code": "100000", "short_url": "http://localhost:8080/100000"}` | The URL is valid and was stored |
 | `400 Bad Request`, body `{"error": "<reason>"}` | Body isn't JSON, `url` is missing, isn't `http`/`https`, or is longer than 2048 characters |
+| `503 Service Unavailable`, header `Retry-After: 1`, body `{"error": "database unavailable, try again"}` | The primary can't be reached (see [Database connections](#database-connections)) |
 
 ### `GET /{code}`
 
@@ -22,6 +23,7 @@ Parse the body as JSON even if the `Content-Type` header is missing or different
 | --- | --- |
 | `302 Found`, header `Location: <long_url>` | The code exists and hasn't expired |
 | `404 Not Found` | Unknown or expired code |
+| `503 Service Unavailable`, as for `POST /shorten` | The link isn't in the cache, and the database that must answer can't be reached |
 
 Why 302 and not 301: browsers cache a 301 forever, so repeat clicks would never
 reach us and click analytics would undercount.
@@ -29,6 +31,12 @@ reach us and click analytics would undercount.
 ### `GET /healthz`
 
 `200 OK`, body `ok`. Used by Docker and nginx health checks.
+
+Liveness only: "this process answers HTTP". It must **not** check Postgres or Redis.
+Every instance shares them, so if they were in the check, one database restart would
+mark every instance unhealthy at the same moment, even though cached reads still work,
+and an orchestrator would restart or remove all of them. Database trouble shows up as
+503s in the metrics instead.
 
 ### `GET /metrics`
 
@@ -46,7 +54,13 @@ Grafana dashboard covers all of them:
 | `cache_lookups_total` | counter | `result` | Redis lookups for `GET /{code}`: `hit`, `negative_hit`, `miss`, or `unavailable` (Redis down, read from Postgres) |
 
 `route` is the route pattern (`GET /:code`), never the real path: one label value
-per code would create a time series per link. Histogram buckets start at 0.25 ms:
+per code would create a time series per link.
+
+At startup, create these series at 0: `http_requests_total` for `GET /:code` with
+`302`, `404`, `500`, `503` and `POST /shorten` with `201`, `400`, `500`, `503`, and
+`cache_lookups_total` for every `result`. A series that first appears at 1 has no
+earlier sample, so `rate()` and `increase()` miss that first request: the first 503s
+after a deploy would be invisible. Histogram buckets start at 0.25 ms:
 `0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5`.
 
 ## Code generation
@@ -72,6 +86,27 @@ pre-generated key pool fix that at the cost of an extra read or more moving part
   404 or caching "not found".** The replica applies the primary's changes a few
   milliseconds late, so a link created a moment ago may not be there yet
   (read-your-writes). Found links never need the primary.
+- **If the replica can't be reached, read from the primary.** After 3 failures in a
+  row, skip the replica for 5 s, then try it again (a circuit breaker, as for Redis).
+  Log once when the circuit opens and once when it closes.
+
+## Database connections
+
+Postgres closes every connection when it restarts, and a pool doesn't notice by
+itself: it hands out the dead connections and every query fails until the app
+restarts. So:
+
+1. **Before using a pooled connection, check that the server hasn't closed it, and
+   reconnect if it has.** Use a check without a round trip (Ruby `pg`:
+   `check_socket`; most drivers have a similar "is the socket still open" check).
+2. **If a connection breaks during a read, reconnect and run the read once more.**
+   A lookup is safe to repeat.
+3. **Never repeat a write.** If the connection broke after Postgres ran the `INSERT`,
+   a retry would store the link twice. Answer 503 and let the client decide.
+4. **Connect timeout: 2 s.** Without one, a database host that doesn't answer holds
+   the request for the operating system's TCP timeout, a minute or more.
+5. If the database still can't be reached, answer **503** with `Retry-After: 1`
+   (not 500: the failure is temporary and not a bug in the app).
 
 ## Caching
 
