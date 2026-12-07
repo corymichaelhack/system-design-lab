@@ -26,3 +26,4 @@ codes.json
 # README keeps the results worth keeping
 url-shortener/load/results/experiments/
 url-shortener/load/results/panel-k6.txt
+url-shortener/load/results/cpu/

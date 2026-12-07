@@ -106,6 +106,7 @@ url-shortener/
   scripts/smoke.sh     checks any running app against CONTRACT.md
   scripts/seed.sh      bulk-loads links and writes load/codes.json (git-ignored)
   scripts/ceiling.sh   runs the load test at rising rates, one table row per step
+  scripts/cpu-per-request.sh  CPU each container spends per request at a fixed rate
   scripts/experiment.sh  break-it experiments, one command each (EXPERIMENTS.md)
   scripts/timeline.py  what users saw and what happened inside, in 5 s rows
   load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
@@ -241,11 +242,10 @@ couldn't start on time.
 
 **Ceiling: about 6,000 reads/s, 1.8x the single instance, not 3x.** All three
 instances reach 100% CPU, and each request costs about twice the CPU it did with
-one instance (2,000 req/s per instance: 45% alone, ~95% here). Likely cause: k6,
-Docker's networking and 12 nginx workers compete with the apps for the same 12 host
-cores, half of them efficiency cores. Not yet proven; nginx's upstream `keepalive 32`
-(connection churn into Ruby) is the other suspect. Postgres is now at 59–77% CPU,
-so it's next in line.
+one instance (2,000 req/s per instance: 45% alone, ~95% here). Measured cause: the
+apps compete with everything else on this Mac for its cores; connection churn isn't
+it ([Why 3 instances gave 1.8x](#why-3-instances-gave-18x-not-3x)). Postgres is now
+at 59–77% CPU, so it's next in line.
 
 What broke on the way:
 
@@ -260,6 +260,56 @@ What broke on the way:
   pending connections per listening socket (`kern.ipc.somaxconn`), and Docker
   Desktop's port forwarder overflows it. Running k6 inside the Docker network
   would avoid it.
+
+### Why 3 instances gave 1.8x, not 3x
+
+With three instances each request cost about twice the CPU. Two suspects: nginx
+opening and closing connections to the apps (churn), or the apps competing with
+everything else for the Mac's cores. Each run below sends a fixed rate for 60 s and
+measures 30 s of it with [scripts/cpu-per-request.sh](scripts/cpu-per-request.sh):
+each container's CPU time divided by the requests nginx logged. Cache, replica and
+rate limiter off, as above. Busy loops are `while :; do :; done` in a container of
+their own: CPU load that touches nothing a request uses.
+
+| Run | Instances | Req/s | Busy loops | Ruby CPU per request | nginx | Postgres | Docker VM busy (of 12 cores) | Connections closed per s |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 1 | 2,000 | 0 | 273 µs | 63 µs | 57 µs | 1.5 | ~1 |
+| C | 3 | 2,000 | 0 | 299 µs | 59 µs | 58 µs | 1.7 | ~7 |
+| B | 3 | 6,000 | 0 | 456 µs (rerun: 466) | 104 µs | 101 µs | 5.7 | ~43 (rerun: ~91) |
+| E: B with `keepalive 256` | 3 | 6,000 | 0 | 471 µs | 100 µs | 109 µs | 5.9 | 0 |
+| D | 1 | 2,000 | 4 | 366 µs (rerun: 375) | 103 µs | 84 µs | 6.3 | 0 |
+| D, 8 loops | 1 | 1,450 of 2,000 asked | 8 | 605 µs | 124 µs | 180 µs | 9.9 | 0 |
+| A, repeated last | 1 | 2,000 | 0 | 273 µs | 54 µs | 57 µs | 1.6 | – |
+
+Connections closed per s: those in TIME_WAIT on either side, over the last ~60 s.
+
+- **Not the number of instances.** The same 2,000 req/s split over three instances
+  (C) costs 10% more per request than on one (A).
+- **Not connection churn.** At 6,000 req/s nginx closed 43–91 connections a second,
+  so under 2% of requests opened a new one. `keepalive 256` (E) removed all of it
+  and CPU per request didn't drop: 471 µs against 456 and 466. p99 at 6,000 varied
+  from 105 to 240 ms between identical runs, so it can't separate them either.
+  `keepalive` stays at 32.
+- **Competition for CPU.** Busy loops that never touch a request made every request
+  cost more: Ruby 273 → 366 → 605 µs with 0, 4 and 8 loops, nginx 63 → 103 → 124 µs.
+  With 4 loops the VM was as busy as in B, and nginx cost what it did in B. With 8,
+  one instance couldn't keep up with 2,000 req/s at all. The repeat of A at the end
+  matched the first run, so the Mac didn't drift.
+- **Likely mechanism, not measured.** Docker Desktop's 12 CPUs are threads that macOS
+  runs on this M3 Pro's 6 performance and 6 efficiency cores. The busier the Mac, the
+  more work lands on the slower cores, and every process shares the caches and memory
+  bandwidth, so the same request takes more CPU time. Seeing which core ran what
+  needs `powermetrics`, which needs root.
+- **Not separated:** B still costs more than D (456–466 vs. 366–375 µs) at about the
+  same VM load. In B each instance ran at ~93% of its core, and real neighbours
+  (nginx, Postgres, Docker's networking) use caches and memory where a busy loop
+  doesn't.
+
+**So what:** three instances give three times the throughput only when each has
+hardware of its own. Here they share one machine with the load generator, the load
+balancer and the database, so each request costs more as the machine gets busier.
+In the cloud the same thing is called a noisy neighbour: VMs sharing a host. The
+ceilings in this README compare setups on this Mac; they aren't capacity.
 
 ### Cache-aside: 3 Ruby instances, cache off vs. on
 

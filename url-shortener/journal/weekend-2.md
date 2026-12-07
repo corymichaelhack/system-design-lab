@@ -6,8 +6,9 @@ Redis cache, a Postgres read replica, a per-IP rate limit, every break-it
 experiment on the checklist (stop Redis, cold cache, restart Postgres, kill an
 instance, a pool smaller than the thread count, hot keys), a one-command runner that
 reruns any of them on today's code or an old commit, and a control panel: the
-architecture as a diagram you can click to break things. Still to come: the two
-optional investigations and the merge ([CHECKLIST.md](../CHECKLIST.md)).
+architecture as a diagram you can click to break things. Also measured: why 3
+instances gave only 1.8x (competition for the Mac's cores). Still to come: k6 inside
+Docker (optional) and the merge ([CHECKLIST.md](../CHECKLIST.md)).
 
 ## What runs now
 
@@ -38,6 +39,7 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | Full warm-up | [load/warm.js](../load/warm.js) | Reads every code once, so every run starts from the same warm cache |
 | Experiment index | [EXPERIMENTS.md](../EXPERIMENTS.md) | Each experiment's question, rerun command, result, and the old commits to rerun "before the fix" |
 | Pool wait metric | [apps/ruby/lib/pg_pool.rb](../apps/ruby/lib/pg_pool.rb) | `db_pool_wait_seconds`: how long each request waited for a free database connection |
+| CPU per request | [scripts/cpu-per-request.sh](../scripts/cpu-per-request.sh) | Each container's CPU time per request at a fixed rate; `BURN=N` adds busy loops that touch nothing a request uses |
 | Cache write metric | [apps/ruby/lib/cached_url_store.rb](../apps/ruby/lib/cached_url_store.rb) | `cache_writes_total`: did each miss's answer get into the cache (stored, refused, unavailable)? Shown by the timeline, the panel and Grafana |
 | Hot-key traffic | [load/load.js](../load/load.js) | `HOT_SHARE` percent of reads to the `HOT_KEYS` hottest codes |
 | Control panel | [panel/](../panel/) | The architecture as a diagram: click a box to stop, start, empty or kill it; live charts from nginx's log and Prometheus |
@@ -60,6 +62,9 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | One instance at 4,000 req/s (overloaded) | 0% errors, median 353 ms (vs. 0.6 ms) |
 | 3 instances at 10,000 req/s, before the nginx fix | 1,500 req/s achieved, 31% errors |
 | CPU per request, 3 instances vs. 1 (2,000 req/s each) | ~95% vs. 45% of a core |
+| Ruby CPU per request: 1 instance at 2,000 / 3 at 2,000 / 3 at 6,000 | 273 / 299 / 456–466 µs |
+| The same 1 instance plus 4 / 8 busy loops | 366–375 / 605 µs (8 loops: only 1,450 of 2,000 req/s) |
+| 3 at 6,000 with `keepalive 256` instead of 32 | 471 µs; reopened connections 43–91/s → 0 |
 | Cache hit rate after warm-up | 99.4%; 99,484 keys in 16.6 MB |
 | Redis stopped for 30 s at 2,000 req/s, no fallback | 100% read 500s, p99 2.9 s, 16% errors over the run |
 | The same, with fallback + circuit breaker | 0% errors, p99 1.8 ms |
@@ -215,6 +220,8 @@ Full tables: the Results section of the [README](../README.md#results).
   breaker stayed closed and hits kept being served. The limiter's breaker opened, since
   every limiter call writes. Both fail open either way, so changing the breaker would
   change behavior for no measured gain. The fix was to make the failure visible.
+- **`keepalive 32` stays.** 256 removed every reopened connection and saved no CPU.
+  A bigger number would only be a setting nobody can explain.
 - **No request coalescing for hot keys.** Measured: an expiring key read 1,000 times/s
   cost one extra query. Coalescing would add code for a problem this system doesn't have.
 - **A control panel next to the runner, not instead of it.** The panel is for poking at
@@ -236,7 +243,7 @@ Full tables: the Results section of the [README](../README.md#results).
 | A crashed k6 step could show as PASS (found in review) | `ceiling.sh` reused each rate's result file and ignored k6's exit status | Delete old results before a run; no fresh file, no verdict |
 | A run could PASS without delivering its rate (found in review) | No threshold on k6's dropped iterations | Assert throughput too: under 1% dropped |
 | "Shrink the pool to 5" would have changed nothing (found in review) | 5 was already the default, and Compose didn't pass `DB_POOL` through | Pass settings through Compose; shrink below the thread count (2) |
-| 3 instances gave 1.8x, not 3x | Each request cost ~2x the CPU. Probably shared host cores; not proven | Scaling isn't linear on shared hardware |
+| 3 instances gave 1.8x, not 3x | Each request cost ~1.7x the CPU. Measured: competition for the Mac's cores (busy loops alone raised it); not connection churn (removing it changed nothing) | Scaling isn't linear on shared hardware. Test a suspected cause both ways: add it alone, and take it away |
 | Smoke test's expiry check got a 302, not a 404 | Test aged the link in Postgres, but the redirect had cached it for an hour | Any change behind the cache's back must delete the key |
 | First cache sweep looked like the cache halved the ceiling | 55% hit rate at the start (a miss is 3 round trips) on a busy host; cache-off rerun failed too | A/B back to back under the same conditions; one noisy run proves nothing |
 | Stopping Redis took the whole site down, slowly | No fallback; each failure paid a DNS lookup and a logged stack trace, so instances fell behind | A cache outage must not be a site outage; fail fast and log once |
@@ -313,8 +320,11 @@ Full tables: the Results section of the [README](../README.md#results).
   collapses.
 - *How do you know latency is good?* Measure where the user is. The app's own p99
   was 1.9 ms while clients saw 10.9 ms.
-- *Does adding servers scale linearly?* Not here: 1.8x for 3x the instances, because
-  something shared (CPU, then the database) becomes the limit.
+- *Does adding servers scale linearly?* Not here: 1.8x for 3x the instances. They
+  share one machine, and each request cost 1.7x the CPU once it was busy. Busy loops
+  that touch nothing a request uses did the same to one instance, so it's competition
+  for cores, a noisy neighbour, not the design. Then the database is the next shared
+  limit.
 - *How do you monitor it?* Pull-based metrics with service discovery, a few golden
   signals (rate, errors, latency, saturation), labels kept low-cardinality.
 - *How big should a connection pool be?* Little's law: connections busy = queries/s ×
@@ -335,6 +345,5 @@ Full tables: the Results section of the [README](../README.md#results).
 
 ## Next
 
-1. Find why 3 instances give 1.8x: raise nginx's upstream `keepalive`, compare CPU per request.
-2. Run k6 inside the Docker network to get past the macOS connection limit.
-3. Wrap up: finish this journal, merge `weekend-2` into `main`.
+1. Run k6 inside the Docker network to get past the macOS connection limit.
+2. Wrap up: finish this journal, merge `weekend-2` into `main`.

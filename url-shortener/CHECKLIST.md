@@ -41,7 +41,12 @@ Record req/s, p99 latency and error rate after every change, in the README's Res
   - Postgres CPU at 5,000 req/s: 77% → 6%. Ceiling unchanged: the app's CPU is still the limit (README Results)
 - [x] Scale out to 3 instances (`RUBY_REPLICAS`, default 3). Ceiling about 6,000 reads/s, 1.8x one instance (README Results)
   - Needed nginx `worker_connections` raised from 1024 to 8192 first
-- [ ] Find why 3 instances give 1.8x, not 3x: raise nginx upstream `keepalive` and compare CPU per request
+- [x] Find why 3 instances give 1.8x, not 3x: raise nginx upstream `keepalive` and compare CPU per request
+  - Competition for the Mac's cores. Busy loops that touch nothing a request uses raised
+    Ruby's CPU per request from 273 to 366 µs (4 loops) and 605 µs (8); 3 instances at
+    6,000 req/s: 456–466 µs. The same load split over 3 instances: only +10%
+  - Not churn: `keepalive 256` removed every reopened connection; 471 µs, no change.
+    Kept at 32. `scripts/cpu-per-request.sh` reruns it (README Results)
 - [ ] Run k6 inside the Docker network, past the macOS listen-queue limit (~8,000 req/s)
 - [x] Postgres read replica; send cache-miss reads to it
   - Cache off, 6,000 req/s: primary CPU 64% → 2%, replica 63%. Same ceiling: the app is still the limit
