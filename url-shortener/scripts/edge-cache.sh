@@ -32,7 +32,7 @@ trap 'exit 130' INT TERM
 echo "Settings: $RATE reads/s for $DURATION through the edge, EDGE_CACHE_SECONDS=$EDGE_CACHE_SECONDS," \
      "hot share ${HOT_SHARE:-0}%${HOT_KEYS:+ to $HOT_KEYS codes}; rate limiter off."
 export RATE_LIMIT_ENABLED=false EDGE_CACHE_SECONDS
-docker compose up -d --wait ruby >/dev/null 2>&1
+docker compose up -d --wait ruby edge >/dev/null 2>&1 # edge: RATE_LIMIT_ENABLED turns its limit off too
 # Empty the edge cache: delete its files, then restart, which also clears the keys
 # nginx keeps in memory (it reloads them from the files on start).
 docker compose exec -T edge sh -c 'rm -rf /var/cache/nginx/edge/*'

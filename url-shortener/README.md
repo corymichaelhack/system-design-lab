@@ -12,7 +12,7 @@ Solid boxes run today. Dashed boxes arrive in later weekends; the label says whe
 ```mermaid
 flowchart TB
   client([Client<br/>browser or k6])
-  cdn["Edge: nginx in place of a CDN<br/>:8081, caches redirects (s-maxage)"]
+  cdn["Edge: nginx in place of a CDN<br/>:8081 HTTP, :8443 HTTPS<br/>caches redirects (s-maxage), limits writes"]
   lb["nginx load balancer (origin)<br/>:8080"]
 
   subgraph apps ["App instances (any language)"]
@@ -110,7 +110,8 @@ url-shortener/
     ruby/              Sinatra + Puma, 3 instances behind nginx (RUBY_REPLICAS)
     ruby/bin/click_worker  counts clicks from the queue into Postgres, in batches
   nginx/nginx.conf     load balancer config: upstream pool, keepalive, timing log
-  edge/default.conf    the edge (in place of a CDN): cache, client IPs; runs on nginx/nginx.conf
+  edge/default.conf    the edge (in place of a CDN): cache, client IPs, TLS, write limit; runs on nginx/nginx.conf
+  edge/rate-limit/     the edge's write limit, on or off (RATE_LIMIT_ENABLED picks the file)
   monitoring/          Prometheus scrape config, Grafana datasource and dashboard
   scripts/smoke.sh     checks any running app against CONTRACT.md
   scripts/seed.sh      bulk-loads links and writes load/codes.json (git-ignored)
@@ -120,10 +121,13 @@ url-shortener/
   scripts/edge-cache.sh   what the edge cache saves the apps, and the clicks it hides
   scripts/edge-purge.sh   removes codes from the edge cache (a takedown)
   scripts/client-ip.sh    which client IP the apps see, direct and through the edge
+  scripts/edge-tls.sh     what a TLS handshake costs, with and without keep-alive
+  scripts/tls_timing.rb   one request at a time to the edge, timed step by step (edge-tls.sh)
   scripts/experiment.sh  break-it experiments, one command each (EXPERIMENTS.md)
   scripts/timeline.py  what users saw and what happened inside, in 5 s rows
   load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
   load/abuse.js        k6 abuse test: normal reads plus one client flooding POST /shorten
+  load/tls.js          k6 reads through the edge, HTTP or HTTPS, with or without keep-alive
   load/warm.js         reads every code once, so experiments start from a warm cache
   EXPERIMENTS.md       every experiment: its question, how to rerun it, what we found
   panel/               the control panel: the architecture as a diagram you can click
@@ -141,6 +145,7 @@ docker compose exec db psql -U app -d shortener -c '\d urls'
 | --- | --- | --- |
 | 8080 | nginx (origin) | Everything: the main entry point, and what `short_url` points at |
 | 8081 | Edge (nginx, in place of a CDN) | The same API through the edge; `X-Cache` says whether the edge answered |
+| 8443 | Edge over HTTPS | The same, over TLS. Self-signed: `curl -k`, `./scripts/smoke.sh https://localhost:8443` |
 | 15432 | Postgres primary | `psql`, or a GUI client |
 | 15433 | Postgres read replica | Read-only queries; writes are refused |
 | 16379 | Redis: cache | `redis-cli -p 16379` |
@@ -862,6 +867,9 @@ than the apps' limit (a burst of 30, then 30 a minute) on purpose. The edge only
 how hard one address can push the origin; the apps keep the exact rule. Each nginx
 counts on its own, so with several edge nodes a client could get the edge's limit once
 per node. The apps' count is in Redis, shared by every instance.
+`RATE_LIMIT_ENABLED=false` turns both off, for load tests: k6 is one address, and past
+~1,000 reads/s through the edge its writes (1 per 100 reads) passed 10/s and failed the
+load test until the switch covered the edge too ([edge/rate-limit/](edge/rate-limit/)).
 
 `write-flood`: 2,000 reads/s from normal users plus one client's flood of writes for
 60 s, straight to the origin (the apps' limiter only) and through the edge (both):
@@ -883,14 +891,63 @@ per node. The apps' count is in Redis, shared by every instance.
 - **The apps' limiter alone stops the links, not the load.** At 6,000 writes/s it still
   stored only 60, but refusing took every app to 100% CPU and readers waited 1.8 s: the
   flood took the site down while being refused. Through the edge, readers didn't notice.
-- **A 429 at the origin cost ~620 µs of CPU** (~510 in the app, ~110 in the load
-  balancer: the 3,000 writes/s runs differ by 179,276 refusals, and by 92 s and 20 s of
-  CPU). Each one goes through Ruby, Rack, a Redis round trip and the metrics. The edge
-  spent 62 µs per request on average, the reads it passed on and the writes it refused
-  together. What a refusal alone costs there needs a run with no flood (CHECKLIST.md).
+- **A 429 costs ~620 µs of CPU at the origin, ~60 µs at the edge.** At the origin, ~510
+  in the app and ~110 in the load balancer: the 3,000 writes/s runs differ by 179,276
+  refusals, and by 92 s and 20 s of CPU. Each one goes through Ruby, Rack, a Redis round
+  trip and the metrics. At the edge: 10.8 s more than the same reads with no flood
+  (19.1 s against 8.3 s) for 179,351 refusals, a shared-memory lookup in C. That's an
+  upper bound: in the flood run the apps and load balancer also used 25–43% more CPU
+  for nearly the same work (next point).
 - **The same requests cost more CPU at 6,000 writes/s:** the apps served the same 650
   flood requests and 120,000 reads, yet used 1.46 cores, not 1.15; the load balancer
   rose by a similar share. k6, the edge and the stack share one laptop, and k6 sending
   8,000 requests a second competes with them.
 - Weekend 2 measured 26 ms and 77% CPU for the 3,000 writes/s flood at the origin.
   Since then every redirect also queues a click.
+
+#### TLS at the edge
+
+The edge also serves HTTPS on `:8443`, HTTP/1.1 like `:8081`, so the two differ only by
+TLS (1.2 or 1.3). Its certificate is self-signed, made by a one-shot `edge-cert` service
+into a Docker volume before the edge starts: nothing in the repo or on the host.
+`EDGE_TLS_KEY=rsa` makes an RSA 2048 key instead of the default ECDSA P-256 and
+restarts the edge. The smoke test passes over it (`./scripts/smoke.sh https://localhost:8443`).
+
+`./scripts/edge-tls.sh`: 1,000 requests per case, one at a time, from a container on
+the edge's network. The edge cache was off, so every request also went to
+the origin; only the connection differs:
+
+| Each request | Client waited (median) | Edge CPU per request |
+| --- | --- | --- |
+| HTTP, keep-alive | 0.51 ms | 66 µs |
+| HTTPS, keep-alive | 0.53 ms | 73 µs |
+| HTTP, new connection | 0.53 ms | 83 µs |
+| HTTPS, new connection, resumed session (either key) | 1.06 ms | 350–363 µs |
+| HTTPS, new connection, full handshake, ECDSA | 1.17 ms | **399 µs** |
+| HTTPS, new connection, full handshake, RSA | 1.57 ms | **819 µs** |
+
+- **With keep-alive, TLS is nearly free:** 7 µs of edge CPU and 0.02 ms per request,
+  encrypting a few hundred bytes. The cost is the handshake: ~316 µs of edge CPU with
+  ECDSA, ~736 µs with RSA (over a new plain connection). One core does ~13,700 requests a
+  second on open HTTPS connections, ~2,500 on new ones with ECDSA, ~1,200 with RSA.
+- **RSA costs the server 420 µs more per handshake:** the server signs every full
+  handshake with its private key, and an RSA 2048 signature is much slower than an
+  ECDSA P-256 one. ECDSA is the default here for that reason.
+- **Resuming a session saves 12% with ECDSA, 56% with RSA.** A resumed client skips the
+  certificate and its signature (1,000 of 1,000 resumed, and the edge's log agreed:
+  `resumed=r`). But TLS 1.3 still makes a fresh key exchange on every connection, so
+  with a cheap signature there's little left to skip.
+- **Under load the same holds.** k6 at 200 reads/s from the Mac: the edge used 0.028
+  cores with keep-alive, 0.097 with a new connection per request (ECDSA), 0.184 (RSA).
+  Clients waited 1.43, 3.04 and 3.55 ms at p50. k6 never resumes a session.
+- **Here a handshake costs only computing time; over a network it costs round trips.**
+  A new HTTPS connection waits 3 round trips for its first answer (TCP, TLS 1.3, the
+  request; TLS 1.2 adds one), keep-alive 1. At 50 ms each, that's 150 ms against 50.
+  That's why a CDN ends TLS close to the user, where round trips are short, and reuses
+  warm connections back to the origin (the edge keeps 32 here). Not measured: it needs
+  latency put on the network (CHECKLIST.md).
+- **nginx ends a keep-alive connection after 1,000 requests** (`keepalive_requests`).
+  Found when the timer's 1,001st request met a closed connection.
+- The client runs in a container because from the Mac, Docker Desktop's port proxy adds
+  its own connection setup, and the only Python here with modern TLS is x86_64, run
+  translated by Rosetta.

@@ -5,6 +5,7 @@
 #
 #   ./scripts/smoke.sh                        # through nginx on :8080
 #   ./scripts/smoke.sh http://localhost:8081  # through the edge: passes with its cache off
+#   ./scripts/smoke.sh https://localhost:8443 # the same over TLS (self-signed: not verified)
 #   ./scripts/smoke.sh http://localhost:8002  # another implementation's direct port
 #
 # Through the edge with EDGE_CACHE_SECONDS above 0, two checks fail, by design: the edge
@@ -17,6 +18,8 @@
 set -uo pipefail
 
 BASE="${1:-http://localhost:8080}"
+# The edge's certificate is self-signed (edge-cert in docker-compose.yml): don't verify it.
+if [[ $BASE == https://* ]]; then curl() { command curl -k "$@"; }; fi
 pass=0
 fail=0
 

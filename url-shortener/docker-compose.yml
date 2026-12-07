@@ -228,15 +228,50 @@ services:
       timeout: 3s
       retries: 10
 
+  # Makes the edge's self-signed TLS certificate into the edgetls volume, then exits,
+  # before the edge starts (a one-shot, like a Kubernetes init container). Nothing is
+  # written to the repo or the host. EDGE_TLS_KEY picks the key: ecdsa (P-256, the
+  # default) or rsa (2048 bits); a new value makes a new certificate and restarts the
+  # edge. The Postgres image only because it's already here and has openssl; no
+  # Postgres runs.
+  edge-cert:
+    image: postgres:17
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        cd /tls
+        [ "$$(cat key-type 2>/dev/null)" = "$$EDGE_TLS_KEY" ] && exit 0
+        case "$$EDGE_TLS_KEY" in
+          ecdsa) key="ec -pkeyopt ec_paramgen_curve:P-256" ;;
+          rsa)   key="rsa:2048" ;;
+          *) echo "EDGE_TLS_KEY must be ecdsa or rsa, not '$$EDGE_TLS_KEY'" >&2; exit 1 ;;
+        esac
+        openssl req -x509 -newkey $$key -nodes -days 365 -subj /CN=localhost \
+          -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -keyout edge.key -out edge.crt 2>/dev/null
+        echo "$$EDGE_TLS_KEY" > key-type
+        echo "made a self-signed $$EDGE_TLS_KEY certificate for localhost"
+    environment:
+      EDGE_TLS_KEY: ${EDGE_TLS_KEY:-ecdsa}
+    volumes:
+      - edgetls:/tls
+    network_mode: none
+
   # The edge: stands in for a CDN in front of lb, the origin (edge/default.conf).
-  # Clients that go through it use :8081; :8080 still reaches the origin directly.
+  # Clients that go through it use :8081 (HTTP) or :8443 (HTTPS); :8080 still
+  # reaches the origin directly.
   edge:
     image: nginx:1.30-alpine
     ports:
       - "127.0.0.1:8081:80"
+      - "127.0.0.1:8443:443"
     volumes:
       - ./nginx:/etc/nginx/lab:ro         # the same main config as lb (connection limits)
       - ./edge:/etc/nginx/lab/conf.d:ro   # its own site config in place of lb's
+      # Its rate limit on POST /shorten, on or off with the apps' (nginx can't read
+      # environment variables, so the variable picks which file is mounted).
+      - ./edge/rate-limit/${RATE_LIMIT_ENABLED:-true}.conf:/etc/nginx/edge-rate-limit.conf:ro
+      - edgetls:/etc/nginx/tls:ro         # the certificate and key edge-cert made
     command: ["nginx", "-c", "/etc/nginx/lab/nginx.conf", "-g", "daemon off;"]
     networks:
       edge:
@@ -244,6 +279,9 @@ services:
     depends_on:
       lb:
         condition: service_healthy
+      edge-cert:
+        condition: service_completed_successfully
+        restart: true   # a new certificate (EDGE_TLS_KEY changed) restarts the edge to load it
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1/edge/healthz"]
       interval: 5s
@@ -309,3 +347,4 @@ volumes:
   pgreplica:
   queuedata:
   promdata:
+  edgetls:     # the edge's TLS certificate and key (edge-cert)

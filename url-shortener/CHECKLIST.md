@@ -147,12 +147,16 @@ The edge (stands in for Cloudflare):
   1.8 s; through the edge, 12 ms
 - [x] Request coalescing (`proxy_cache_lock`) made a request wait 500 ms whenever another for the
   same code was in flight, even with the edge cache off. `proxy_cache_lock_timeout 20ms`: max 502 → 65 ms
-- [ ] Baseline for the edge's cost per refusal: the same reads through the edge with no flood
-  (`BASE=http://localhost:8081 ABUSE_RATE=1 ./scripts/experiment.sh write-flood`). Twice the Mac
-  slept mid-run; run it plugged in
+- [x] Baseline for the edge's cost per refusal: the same reads through the edge with no flood
+  (`ABUSE_RATE=1`). ~60 µs a refusal at the edge, ~620 µs at the origin. (Twice the Mac slept
+  mid-run on battery; `experiment.sh` now warns when a run took too long)
+- [x] Load tests through the edge failed past ~1,000 reads/s: k6's writes passed the edge's
+  10/s. `RATE_LIMIT_ENABLED=false` now turns off the edge's limit with the apps'
 - [x] Client IPs through two proxies: the apps trust only the edge's header. Before the fix every
   client was the edge, and one client's flood got another client 429
-- [ ] TLS at the edge with a self-signed certificate: what does a handshake cost, with and without keep-alive?
+- [x] TLS at the edge with a self-signed certificate: what does a handshake cost, with and without keep-alive?
+  Keep-alive: 7 µs of edge CPU per request. A full handshake: ~316 µs with ECDSA, ~736 µs with RSA;
+  resuming saves 12% and 56%. Over a network the round trips cost more: 3 against 1
 
 The network and a small server (stand in for the load test of a deployed copy):
 

@@ -237,8 +237,8 @@ share one queue and one worker.
 ## The edge
 
 A second nginx in front of the origin's load balancer, standing in for a CDN:
-[edge/default.conf](edge/default.conf), on `:8081`. `:8080` still reaches the origin
-directly.
+[edge/default.conf](edge/default.conf), on `:8081`, and over HTTPS on `:8443`. `:8080`
+still reaches the origin directly.
 
 - **Client IPs:** the edge appends the address that connected to it to
   `X-Forwarded-For`. The origin's nginx believes that header only from the edge's fixed
@@ -254,7 +254,14 @@ directly.
   `{"error": "too many requests (edge), try again in 1 s"}`. Looser than
   [the apps' limit](#rate-limiting) on purpose: it caps the load one address can put
   on the origin, and the apps' limit stays the rule. Each edge node counts on its own.
-  Other requests aren't limited here.
+  Other requests aren't limited here. `RATE_LIMIT_ENABLED=false` turns it off with the
+  apps' limit.
+- **TLS:** `:8443` serves the same API over TLS 1.2 or 1.3, HTTP/1.1. The certificate is
+  self-signed for `localhost` (clients don't verify it), made by the one-shot
+  `edge-cert` service into the `edgetls` volume; `EDGE_TLS_KEY` picks its key. Sessions
+  can be resumed (TLS 1.3 tickets, a TLS 1.2 session cache). The edge talks to the
+  origin over plain HTTP. The edge's log says, per request, the TLS version, whether the
+  session was resumed, and the request's number on its connection.
 - **Purge:** `./scripts/edge-purge.sh CODE` deletes the entry's file, which nginx then
   treats as a miss.
 
@@ -271,9 +278,10 @@ directly.
 | `CACHE_ENABLED` | `true` | `false` reads Postgres directly, for before/after load tests |
 | `CACHE_TTL` | `3600` | Seconds a cached link lives, before jitter |
 | `CACHE_NEGATIVE_TTL` | `30` | Seconds a cached "not found" lives |
-| `RATE_LIMIT_ENABLED` | `true` | `false` turns the limit off, for load tests (k6 sends everything from one IP) |
+| `RATE_LIMIT_ENABLED` | `true` | `false` turns the limit off, the apps' and the edge's, for load tests (k6 sends everything from one IP) |
 | `RATE_LIMIT_BURST` | `30` | Requests a client can make at once |
 | `RATE_LIMIT_PER_MINUTE` | `30` | Steady rate after the burst |
 | `CLICKS_ENABLED` | `true` | `false` records no clicks, for before/after load tests |
 | `CLICKS_REDIS_URL` | `redis://queue:6379` | The click queue's Redis; `redis://cache:6379` shares the cache's, for the one-Redis experiment |
 | `EDGE_CACHE_SECONDS` | `0` | Seconds the edge may keep a redirect (`s-maxage`); 0 sends no `Cache-Control` |
+| `EDGE_TLS_KEY` | `ecdsa` | The edge certificate's key: `ecdsa` (P-256) or `rsa` (2048 bits). A new value makes a new certificate and restarts the edge |

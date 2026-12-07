@@ -17,7 +17,9 @@ the edge's address, until the origin learned to trust the edge's `X-Forwarded-Fo
 Caching redirects there took 85% of the CPU off the apps with skewed traffic, and every
 redirect it answered was a click nobody counted. A takedown needs a purge. A rate
 limit there kept a 6,000 writes/s flood off the apps, which their own limiter couldn't:
-it stopped the links, but refusing took every app to 100% CPU.
+it stopped the links, but refusing took every app to 100% CPU. TLS there costs almost
+nothing per request on an open connection. A new HTTPS connection cost the edge 5 times
+the CPU of a new plain one with an ECDSA certificate, 10 times with RSA.
 
 ## What runs now
 
@@ -48,7 +50,8 @@ queue-exporter watches the stream from outside the worker
 | Dashboard | [monitoring/](../monitoring/) | Two new panels: clicks queued vs. counted (with batches and rows), and how far the counts trail |
 | Edge | [edge/default.conf](../edge/default.conf) | nginx in front of the origin on :8081: appends the client to `X-Forwarded-For`, caches what `s-maxage` allows, keyed by path; refuses `POST /shorten` past 10/s per IP |
 | Client IP rule | [nginx/conf.d/default.conf](../nginx/conf.d/default.conf) | `set_real_ip_from 172.30.250.10`: believe `X-Forwarded-For` from the edge only |
-| Edge scripts | [scripts/](../scripts/) | `edge-cache.sh` (savings and lost clicks), `edge-purge.sh` (a takedown), `client-ip.sh` (who the apps think sent each write) |
+| Edge scripts | [scripts/](../scripts/) | `edge-cache.sh` (savings and lost clicks), `edge-purge.sh` (a takedown), `client-ip.sh` (who the apps think sent each write), `edge-tls.sh` (what a handshake costs) |
+| Edge TLS | [docker-compose.yml](../docker-compose.yml) | HTTPS on :8443 with a self-signed certificate that the one-shot `edge-cert` makes into a volume; `EDGE_TLS_KEY=ecdsa\|rsa` |
 
 ## Numbers
 
@@ -90,6 +93,20 @@ One client floods `POST /shorten` while 2,000 reads/s go on, 60 s
 | 3,000 writes/s | The edge, then the apps | 650 | 59 | 1.15 cores | 7.6 ms |
 | 6,000 writes/s | The apps' limiter | 248,848 | 60 | 2.78 cores (all at 100%) | 1,797 ms |
 | 6,000 writes/s | The edge, then the apps | 650 | 59 | 1.46 cores | 11.8 ms |
+
+A refusal cost ~620 µs of CPU at the origin and ~60 µs at the edge.
+
+TLS at the edge, one request at a time, 1,000 per case
+([README](../README.md#tls-at-the-edge)):
+
+| Each request | Client waited | Edge CPU |
+| --- | --- | --- |
+| HTTP, keep-alive | 0.51 ms | 66 µs |
+| HTTPS, keep-alive | 0.53 ms | 73 µs |
+| HTTP, new connection | 0.53 ms | 83 µs |
+| HTTPS, new connection, resumed | 1.06 ms | 350–363 µs |
+| HTTPS, new connection, ECDSA | 1.17 ms | 399 µs |
+| HTTPS, new connection, RSA | 1.57 ms | 819 µs |
 
 ## Decisions and their trade-offs
 
@@ -139,6 +156,15 @@ One client floods `POST /shorten` while 2,000 reads/s go on, 60 s
 - **Coalesce misses, but wait 20 ms at most** (`proxy_cache_lock_timeout`). Right for an
   origin 1 ms away; one 100 ms away would need longer, or the waiters give up and go to
   the origin anyway.
+- **One switch for both rate limits.** `RATE_LIMIT_ENABLED=false` turns off the edge's
+  too, by choosing which file Compose mounts: nginx can't read environment variables.
+- **The certificate is made, not stored.** A one-shot service writes it into a volume
+  before the edge starts, like an init container, so no private key sits in the repo or
+  on the host. It uses the Postgres image only because that's local and has openssl.
+- **ECDSA, not RSA.** The server signs every full handshake; with RSA 2048 that doubled
+  the edge's CPU for a new HTTPS connection (819 against 399 µs).
+- **TLS ends at the edge; edge to origin stays plain HTTP** over kept-alive connections.
+  On a real network, a CDN would encrypt that hop too, still over reused connections.
 
 ## What broke, and what it taught
 
@@ -157,6 +183,9 @@ One client floods `POST /shorten` while 2,000 reads/s go on, 60 s
 | The apps' limiter stored 60 links from a 6,000/s flood, and readers waited 1.8 s | Each 429 still cost the origin ~620 µs of CPU; 6,000 a second filled every app | A limiter in the app protects the data, not the capacity. Refuse floods before they reach it |
 | Reads through the edge took exactly 501 ms, now and then | A request arriving while another for the same code was at the origin waited on `proxy_cache_lock`, and nginx's waiters check only every 500 ms | A round number in a latency is a timer. Find it in the log (`total=0.502s origin=0.001s`) |
 | Two runs measured a sleeping laptop: one read "took" 6 minutes | The Mac, on battery, slept mid-run, and the VM with it | Check the run's length; `experiment.sh` now warns when the load ran long |
+| Load tests through the edge failed past ~1,000 reads/s | k6's writes (1 per 100 reads, all from one address) passed the edge's new 10/s limit; the load-test switch only turned off the apps' | A new limit needs the same off switch as the old ones |
+| The TLS timer's 1,001st keep-alive request found the connection closed | nginx ends a keep-alive connection after 1,000 requests (`keepalive_requests`) | Keep-alive isn't forever; clients must reconnect |
+| The first TLS timings came from a translated client | The only Python with modern TLS here is x86_64, run under Rosetta | Check what the client runs on; the timer moved into a container on the edge's network |
 
 ## Interview questions this weekend answers
 
@@ -199,6 +228,11 @@ One client floods `POST /shorten` while 2,000 reads/s go on, 60 s
 - *What does request coalescing cost?* Waiters wait. In nginx they check every 500 ms
   unless `proxy_cache_lock_timeout` is shorter, so a request that collided with a miss
   took half a second. Set the timeout near the origin's normal response time.
+- *What does TLS cost?* Almost nothing per request on an open connection (7 µs here).
+  The handshake is the cost: CPU on the server (316 µs with ECDSA, 736 µs with RSA) and,
+  on a real network, round trips: a new HTTPS connection waits 3 before its first
+  answer, keep-alive 1. So reuse connections, resume sessions, prefer ECDSA
+  certificates, and end TLS close to the user, where round trips are short.
 - *What's the cost of batching?* Freshness. The stats trail the clicks by up to the
   wait (0.5 s here), plus a growing backlog if the worker falls behind, which the
   oldest event's age on the queue panel shows (from queue-exporter).
