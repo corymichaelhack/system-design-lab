@@ -46,7 +46,11 @@ Record req/s, p99 latency and error rate after every change, in the README's Res
 - [x] Postgres read replica; send cache-miss reads to it
   - Cache off, 6,000 req/s: primary CPU 64% → 2%, replica 63%. Same ceiling: the app is still the limit
   - A "not found" on the replica is checked on the primary (read-your-writes); smoke.sh pauses replay to prove it
-- [ ] Rate-limit `POST /shorten` per IP with a Redis counter (read the client IP from `X-Forwarded-For`)
+- [x] Rate-limit `POST /shorten` per IP with a Redis counter (read the client IP from `X-Forwarded-For`)
+  - Token bucket in a Lua script (atomic): burst 30, then 30/min; 429 with `Retry-After`; fails open
+  - The client is the LAST `X-Forwarded-For` entry; Rack's `request.ip` returned a forged one
+  - A 3,000 writes/s flood: 170,644 junk links and readers' p99 1.4 s without it; 59 links
+    and p99 26 ms with it (README Results)
 
 Break-it experiments: run each under load and write one line on what happened.
 

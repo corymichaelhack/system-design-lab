@@ -12,6 +12,7 @@
 import http from 'k6/http';
 import { check } from 'k6';
 import { SharedArray } from 'k6/data';
+import { Counter } from 'k6/metrics';
 
 const BASE = __ENV.BASE || 'http://localhost:8080';
 const RATE = Number(__ENV.RATE || 200);            // reads per second
@@ -20,6 +21,10 @@ const DURATION = __ENV.DURATION || '30s';
 
 // SharedArray loads the 100k codes once and shares them read-only across all
 // virtual users, instead of one copy per user.
+// k6 sends every request from one IP, so with the app's rate limiter on, nearly
+// every write is refused (429). Counted separately so the summary can say why.
+const rateLimited = new Counter('rate_limited');
+
 const codes = new SharedArray('codes', () => JSON.parse(open('./codes.json')));
 
 export const options = {
@@ -66,6 +71,7 @@ export function write() {
     tags: { name: 'POST /shorten' },
   });
   check(res, { 'write is 201': (r) => r.status === 201 });
+  if (res.status === 429) rateLimited.add(1);
 }
 
 // A short, comparable summary instead of k6's full report, plus the raw numbers
@@ -91,6 +97,8 @@ export function handleSummary(data) {
     `errors    ${(m.http_req_failed.values.rate * 100).toFixed(2)}% (${m.http_req_failed.values.passes} of ${m.http_reqs.values.count} requests)`,
     `checks    ${(m.checks.values.rate * 100).toFixed(2)}% of response-status checks passed (${m.checks.values.fails} failed)`,
     `dropped   ${dropped} iterations${dropped > 0 ? ' (k6 ran out of VUs: the server fell behind)' : ''}`,
+    ...(m.rate_limited ? [`limited   ${m.rate_limited.values.count} writes got 429: the rate limiter is on. ` +
+      'k6 is one IP; run load tests with RATE_LIMIT_ENABLED=false'] : []),
     `verdict   ${passed ? 'PASS' : 'FAIL'} (p99 reads < 100 ms, writes < 200 ms, errors < 1%, all status checks pass, < 1% dropped)`,
     '',
   ];

@@ -68,6 +68,10 @@ shorten()   { curl -s -w '\n%{http_code}' -X POST "$BASE/shorten" -H 'Content-Ty
 
 echo "Testing $BASE"
 
+# This script creates ~15 links from one client (your machine). Empty the rate-limit
+# buckets first so they fit in the burst however often it runs (CONTRACT.md, Rate limiting).
+docker compose exec -T cache sh -c "redis-cli --scan --pattern 'ratelimit:*' | xargs -r redis-cli DEL" >/dev/null
+
 echo "GET /healthz"
 check "returns 200" 200 "$(status_of "$BASE/healthz")"
 check "body is ok" ok "$(curl -s "$BASE/healthz")"
@@ -177,6 +181,32 @@ check "expiry update affects one row" 1 "$updated"
 wait_for_replica || exit 1
 docker compose exec -T cache redis-cli DEL "url:$expiring" >/dev/null
 check "expired code returns 404" 404 "$(status_of "$BASE/$expiring")"
+
+# The limit is per client IP. Everything from this machine arrives from one address,
+# so the second client is curl inside the nginx container (127.0.0.1). One `exec`
+# for the whole burst: separate execs take long enough for tokens to refill.
+echo "Rate limit"
+if [[ "$(docker compose exec -T ruby printenv RATE_LIMIT_ENABLED)" == true ]]; then
+  burst="$(docker compose exec -T ruby printenv RATE_LIMIT_BURST)"
+  docker compose exec -T cache redis-cli DEL ratelimit:shorten:127.0.0.1 >/dev/null
+  codes="$(docker compose exec -T lb sh -c '
+    for i in $(seq "$1"); do
+      curl -s -o /dev/null -w "%{http_code} " -H "Content-Type: application/json" \
+        -d "{\"url\":\"https://example.com/limited/$i\"}" http://127.0.0.1/shorten
+    done' sh "$((burst + 1))")"
+  check "burst of $burst accepted" "$burst" "$(grep -o 201 <<<"$codes" | wc -l | tr -d ' ')"
+  check "request $((burst + 1)) refused" 429 "$(awk '{print $NF}' <<<"$codes")"
+  limited="$(docker compose exec -T lb curl -s -i -H 'Content-Type: application/json' \
+    -d '{"url":"https://example.com/limited"}' http://127.0.0.1/shorten)"
+  check "429 has Retry-After in seconds" yes \
+    "$(grep -qiE '^retry-after: [1-9][0-9]*' <<<"$limited" && echo yes || echo no)"
+  check "forged X-Forwarded-For still refused" 429 "$(docker compose exec -T lb curl -s -o /dev/null \
+    -w '%{http_code}' -H 'X-Forwarded-For: 198.51.100.7' -H 'Content-Type: application/json' \
+    -d '{"url":"https://example.com/limited"}' http://127.0.0.1/shorten)"
+  check "other clients unaffected" 201 "$(shorten '{"url":"https://example.com/not-limited"}' | tail -n1)"
+else
+  echo "  SKIP  RATE_LIMIT_ENABLED is not true"
+fi
 
 echo
 echo "$pass passed, $fail failed"

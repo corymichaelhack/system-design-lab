@@ -13,6 +13,14 @@
 # Run from the url-shortener folder with the stack up and load/codes.json seeded.
 set -uo pipefail
 
+# k6 sends every write from one IP, so a real rate limit refuses nearly all of them
+# and every step would fail for that reason alone.
+if [[ "$(docker compose exec -T ruby printenv RATE_LIMIT_ENABLED 2>/dev/null)" == true ]]; then
+  echo "The rate limiter is on, and k6 sends every write from one IP. Turn it off first:" >&2
+  echo "  RATE_LIMIT_ENABLED=false docker compose up -d --wait ruby && sleep 6" >&2
+  exit 1
+fi
+
 mkdir -p load/results
 steps=("$@")
 [[ ${#steps[@]} -eq 0 ]] && steps=(250 500 1000 1500 2000 3000 4000)

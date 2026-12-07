@@ -20,7 +20,7 @@ flowchart TB
     more["TypeScript, Go, Rust<br/>(later)"]:::later
   end
 
-  cache[("Redis<br/>cache-aside, 256 MB LRU")]
+  cache[("Redis<br/>cache-aside, 256 MB LRU<br/>rate-limit buckets")]
   db[("Postgres primary<br/>urls table")]
   replica[("Postgres read replica<br/>streaming, read-only")]
   stream[["Redis Stream<br/>click events<br/>(Weekend 3)"]]:::later
@@ -34,6 +34,7 @@ flowchart TB
   apps -- "cache misses" --> replica
   apps -- "not found on replica:<br/>check primary" --> db
   apps -- "~40 writes/s<br/>POST /shorten" --> db
+  apps -- "rate limit per IP<br/>POST /shorten" --> cache
   db -- "WAL streaming (async)" --> replica
   apps -. "click event, async" .-> stream --> worker --> db
   metrics -- "scrapes /metrics" --> apps
@@ -106,6 +107,7 @@ url-shortener/
   scripts/seed.sh      bulk-loads links and writes load/codes.json (git-ignored)
   scripts/ceiling.sh   runs the load test at rising rates, one table row per step
   load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
+  load/abuse.js        k6 abuse test: normal reads plus one client flooding POST /shorten
 ```
 
 ## Run the shared infrastructure
@@ -176,6 +178,9 @@ Current load tests also require every response-status check to pass. Run
 `./scripts/smoke.sh http://localhost:8080` first for the API contract checks.
 
 Run it yourself: `k6 run -e RATE=1000 load/load.js`, or `./scripts/ceiling.sh` for the stepped table.
+k6 sends every request from one IP, so turn the rate limiter off first
+(`RATE_LIMIT_ENABLED=false docker compose up -d --wait ruby`, then wait ~6 s for nginx to
+find the new instances); `ceiling.sh` refuses to start while it's on.
 
 ### Baseline: 1 Ruby instance (1 vCPU), no cache
 
@@ -395,3 +400,43 @@ Found on the way:
   the expected `route`/`status` series at 0 when it starts.
 - **k6 rounded 3 failures to "0.00%"** and still failed the run (the status-check
   threshold allows none). Its summary now prints counts too: `0.00% (3 of 181,802)`.
+
+### Rate limiting: one client floods `POST /shorten`
+
+2,000 reads/s from normal users plus a flood of writes from one client for 60 s
+([load/abuse.js](load/abuse.js)), the rate limiter off, then on. The limit: a burst of
+30, then 30 per minute per client IP, in Redis ([CONTRACT.md](CONTRACT.md#rate-limiting)).
+
+| Flood | Limiter | Links stored | Readers' p99 | App CPU (each) | Primary CPU | Requests k6 couldn't start |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1,000 writes/s | off | 60,001 | 2.9 ms | 35–47% | 18% | 0 |
+| 1,000 writes/s | on | **59** | 2.0 ms | 35% | 0.1% | 0 |
+| 3,000 writes/s | off | 170,644 | **1,394 ms** | **100%** | 68% | 15,553 |
+| 3,000 writes/s | on | **59** | 26 ms | 77% | 1% | 0 |
+
+**At 1,000 writes/s the flood hurt nobody; it filled the database with junk:** 60,000
+links a minute. At 3,000 it took the site down for everyone: the apps hit 100% CPU and
+readers waited 1.4 s. With the limiter, the flood stored 59 links both times (30 burst
++ 0.5/s × 60 s, as designed) and the primary didn't notice.
+
+**A 429 isn't free.** Each refused request still costs the app a request and a Redis
+call: 77% CPU at 3,000 refusals/s. A bigger flood would saturate the apps even with
+every request refused, which is why real systems also limit at the edge (nginx, a CDN
+like Cloudflare in Weekend 3), before the app.
+
+Checked on the way:
+
+- **Exactly 30 of 200** concurrent `POST`s got through, spread over all three instances
+  by nginx (~70 each). A naive "GET the count, then INCR" limiter let 22 to 50 of 50
+  through a limit of 10, because every request read the count before any wrote it.
+- **A forged `X-Forwarded-For` doesn't escape the limit.** Rack's `request.ip` would have
+  returned the forged value: it skips private addresses as trusted proxies, and every
+  real client here arrives from Docker's `172.18.0.1`. The app reads the last entry, the
+  one nginx appended.
+- **Redis stopped:** 40 of 40 writes succeeded (fail open), the metric counted 40
+  `unavailable` checks, and each instance logged once when Redis went and once when it
+  came back.
+- **Every link costs 2 Postgres commits** (`nextval`, then the `INSERT`, each in its own
+  transaction): 1,000 writes/s showed ~1,930 commits/s on the primary.
+
+The flood's 290,866 junk links were deleted afterwards.

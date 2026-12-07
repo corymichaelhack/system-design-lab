@@ -4,6 +4,7 @@ require "uri"
 require "redis-client"
 require_relative "lib/url_store"
 require_relative "lib/cached_url_store"
+require_relative "lib/rate_limiter"
 require_relative "lib/metrics"
 
 class Shortener < Sinatra::Base
@@ -18,13 +19,19 @@ class Shortener < Sinatra::Base
     replica = replica_url && PgPool.new(replica_url, size: pool_size)
     store = UrlStore.new(primary: primary, replica: replica)
 
-    # CACHE_ENABLED=false runs straight against Postgres, for before/after comparisons.
-    if ENV.fetch("CACHE_ENABLED", "true") == "true"
+    cache_enabled = ENV.fetch("CACHE_ENABLED", "true") == "true"
+    rate_limit_enabled = ENV.fetch("RATE_LIMIT_ENABLED", "true") == "true"
+    # One Redis pool for the cache and the rate limiter. A request uses one at a
+    # time, so one connection per Puma thread is enough.
+    if cache_enabled || rate_limit_enabled
       redis = RedisClient.config(
         url: ENV.fetch("REDIS_URL"),
         connect_timeout: 0.5, read_timeout: 0.5, write_timeout: 0.5
       ).new_pool(size: Integer(ENV.fetch("PUMA_THREADS", "5")), timeout: 1)
+    end
 
+    # CACHE_ENABLED=false runs straight against Postgres, for before/after comparisons.
+    if cache_enabled
       store = CachedUrlStore.new(
         store,
         redis: redis,
@@ -32,6 +39,18 @@ class Shortener < Sinatra::Base
         negative_ttl: Integer(ENV.fetch("CACHE_NEGATIVE_TTL", "30")),
         on_lookup: ->(result) { Metrics::CACHE_LOOKUPS.increment(labels: { result: result.to_s }) }
       )
+    end
+
+    # RATE_LIMIT_ENABLED=false for load tests: k6 sends every write from one IP.
+    if rate_limit_enabled
+      set :rate_limiter, RateLimiter.new(
+        redis: redis,
+        burst: Integer(ENV.fetch("RATE_LIMIT_BURST", "30")),
+        per_minute: Integer(ENV.fetch("RATE_LIMIT_PER_MINUTE", "30")),
+        on_check: ->(result) { Metrics::RATE_LIMIT_CHECKS.increment(labels: { result: result.to_s }) }
+      )
+    else
+      set :rate_limiter, nil
     end
 
     set :store, store
@@ -52,6 +71,13 @@ class Shortener < Sinatra::Base
 
   post "/shorten" do
     content_type :json
+    # First, before reading the body: a refused request should cost almost nothing.
+    # Invalid requests count too, or garbage would be a free way to load the app.
+    if (limit = settings.rate_limiter&.check(client_ip)) && !limit.allowed
+      headers "Retry-After" => limit.retry_after.to_s
+      halt 429, { error: "too many requests, try again in #{limit.retry_after} s" }.to_json
+    end
+
     # Without a JSON Content-Type, Rack has already read the body while parsing
     # form params and left it at the end. Rewind so we always see the raw JSON.
     request.body.rewind
@@ -86,6 +112,17 @@ class Shortener < Sinatra::Base
   end
 
   private
+
+  # The client's IP as our nginx saw it: the LAST X-Forwarded-For entry, which
+  # nginx appends ($proxy_add_x_forwarded_for). Anything before it was sent by the
+  # client and can be made up, so keying the limit on it would let anyone dodge
+  # it. Rack's request.ip is no good here: it skips private addresses as "trusted
+  # proxies", and our real client address (Docker's 172.18.0.1) is private, so it
+  # returns the made-up one. REMOTE_ADDR is for requests that skip nginx.
+  def client_ip
+    forwarded = request.get_header("HTTP_X_FORWARDED_FOR").to_s.split(",").last&.strip
+    forwarded.nil? || forwarded.empty? ? request.get_header("REMOTE_ADDR") : forwarded
+  end
 
   # Returns the URL string, or { error: "..." } describing why it's invalid.
   def parse_long_url(raw_body)

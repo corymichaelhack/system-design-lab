@@ -83,6 +83,12 @@ services:
       CACHE_ENABLED: ${CACHE_ENABLED:-true}
       CACHE_TTL: ${CACHE_TTL:-3600}
       CACHE_NEGATIVE_TTL: ${CACHE_NEGATIVE_TTL:-30}
+      # Per-client-IP limit on POST /shorten: a burst of RATE_LIMIT_BURST, refilled
+      # at RATE_LIMIT_PER_MINUTE. Load tests need RATE_LIMIT_ENABLED=false: k6 sends
+      # every write from one IP, so a real limit refuses almost all of them.
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-30}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-30}
     # No host port: several instances can't all bind the same port on your Mac,
     # so every request goes through nginx, as real traffic would. To reach one
     # instance directly: docker compose exec ruby ruby -rnet/http -e 'puts Net::HTTP.get(URI("http://localhost:8000/healthz"))'

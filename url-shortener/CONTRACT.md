@@ -15,6 +15,7 @@ Parse the body as JSON even if the `Content-Type` header is missing or different
 | --- | --- |
 | `201 Created`, body `{"code": "100000", "short_url": "http://localhost:8080/100000"}` | The URL is valid and was stored |
 | `400 Bad Request`, body `{"error": "<reason>"}` | Body isn't JSON, `url` is missing, isn't `http`/`https`, or is longer than 2048 characters |
+| `429 Too Many Requests`, header `Retry-After: <seconds>`, body `{"error": "<reason>"}` | This client used up its rate limit (see [Rate limiting](#rate-limiting)). Checked before anything else, so invalid requests count too |
 | `503 Service Unavailable`, header `Retry-After: 1`, body `{"error": "database unavailable, try again"}` | The primary can't be reached (see [Database connections](#database-connections)) |
 
 ### `GET /{code}`
@@ -52,13 +53,14 @@ Grafana dashboard covers all of them:
 | `db_pool_size` | gauge | `pool` | Database connections in the pool; `pool` is `primary` or `replica` |
 | `db_pool_in_use` | gauge | `pool` | Connections checked out right now |
 | `cache_lookups_total` | counter | `result` | Redis lookups for `GET /{code}`: `hit`, `negative_hit`, `miss`, or `unavailable` (Redis down, read from Postgres) |
+| `rate_limit_checks_total` | counter | `result` | Rate limit checks for `POST /shorten`: `allowed`, `limited` (answered 429), or `unavailable` (Redis down, not limiting) |
 
 `route` is the route pattern (`GET /:code`), never the real path: one label value
 per code would create a time series per link.
 
 At startup, create these series at 0: `http_requests_total` for `GET /:code` with
-`302`, `404`, `500`, `503` and `POST /shorten` with `201`, `400`, `500`, `503`, and
-`cache_lookups_total` for every `result`. A series that first appears at 1 has no
+`302`, `404`, `500`, `503` and `POST /shorten` with `201`, `400`, `429`, `500`, `503`,
+and `cache_lookups_total` and `rate_limit_checks_total` for every `result`. A series that first appears at 1 has no
 earlier sample, so `rate()` and `increase()` miss that first request: the first 503s
 after a deploy would be invisible. Histogram buckets start at 0.25 ms:
 `0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5`.
@@ -131,6 +133,30 @@ share one cache:
   skip Redis for 5 seconds (circuit breaker), then try again. Log when that starts and
   stops, not on every request.
 
+## Rate limiting
+
+`POST /shorten` is limited per client IP with a token bucket in Redis, the same in
+every implementation so they share one limit:
+
+- **Client IP: the last address in `X-Forwarded-For`**, the one our nginx appends.
+  Earlier entries were sent by the client and can be forged. With no header (a request
+  that didn't come through nginx), use the connection's address. Don't use a framework's
+  "client IP" helper unless it's configured to trust exactly one proxy: Rack's skips
+  private addresses, and here every real client arrives from Docker's `172.18.0.1`.
+- **Bucket:** key `ratelimit:shorten:{ip}`, a hash `{tokens, at}`. It holds up to
+  `RATE_LIMIT_BURST` tokens and refills at `RATE_LIMIT_PER_MINUTE` / 60 per second.
+  Each request takes one; with less than one left, answer 429 with `Retry-After` set to
+  the whole seconds until the next token (at least 1).
+- **One atomic step:** read, refill, take and write back the bucket inside Redis, with
+  the Lua script in [apps/ruby/lib/token_bucket.lua](apps/ruby/lib/token_bucket.lua)
+  (`EVALSHA`; on `NOSCRIPT`, `EVAL`). As separate commands, concurrent requests would
+  each see the last token: 50 at once let up to 50 through a limit of 10.
+- **Time comes from Redis** (`TIME` inside the script), so app clocks don't matter.
+- **The key expires** after `ceil(burst / rate)` seconds, when the bucket would be full
+  again anyway, so Redis only holds recent clients.
+- **Redis down: allow the request (fail open)**, behind the same circuit breaker as the
+  cache, and count it as `unavailable`. A Redis outage must not become a write outage.
+
 ## Configuration
 
 | Variable | Example | Meaning |
@@ -144,3 +170,6 @@ share one cache:
 | `CACHE_ENABLED` | `true` | `false` reads Postgres directly, for before/after load tests |
 | `CACHE_TTL` | `3600` | Seconds a cached link lives, before jitter |
 | `CACHE_NEGATIVE_TTL` | `30` | Seconds a cached "not found" lives |
+| `RATE_LIMIT_ENABLED` | `true` | `false` turns the limit off, for load tests (k6 sends everything from one IP) |
+| `RATE_LIMIT_BURST` | `30` | Requests a client can make at once |
+| `RATE_LIMIT_PER_MINUTE` | `30` | Steady rate after the burst |

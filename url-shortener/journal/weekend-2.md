@@ -2,8 +2,9 @@
 
 In progress, started December 6, 2026. Done so far: a load test, a baseline,
 Prometheus + Grafana, 3 app instances behind nginx, container hardening, a
-Redis cache, a Postgres read replica, and three break-it experiments (stop Redis,
-cold cache, restart Postgres), each followed by its fix. Still to come: rate limiting and the other break-it experiments ([CHECKLIST.md](../CHECKLIST.md)).
+Redis cache, a Postgres read replica, a per-IP rate limit, and three break-it
+experiments (stop Redis, cold cache, restart Postgres), each followed by its fix.
+Still to come: the other break-it experiments ([CHECKLIST.md](../CHECKLIST.md)).
 
 ## What runs now
 
@@ -27,6 +28,8 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | Replica reads | [apps/ruby/lib/url_store.rb](../apps/ruby/lib/url_store.rb) | Lookups on the replica; a "not found" is checked on the primary; a down replica sends reads to the primary (circuit breaker) |
 | Reconnecting pool | [apps/ruby/lib/pg_pool.rb](../apps/ruby/lib/pg_pool.rb) | Replaces connections Postgres closed before handing them out; reads retry once, writes never; 503 when the database can't be reached |
 | Connection rules | [CONTRACT.md](../CONTRACT.md#database-connections) | The same reconnect, retry and 503 rules for every language |
+| Rate limiter | [apps/ruby/lib/rate_limiter.rb](../apps/ruby/lib/rate_limiter.rb), [token_bucket.lua](../apps/ruby/lib/token_bucket.lua) | Per-IP token bucket for `POST /shorten`, atomic inside Redis; 429 with `Retry-After`; fails open |
+| Abuse test | [load/abuse.js](../load/abuse.js) | Normal reads plus one client flooding `POST /shorten` |
 | Cache rules | [CONTRACT.md](../CONTRACT.md#caching) | Key format and TTLs, shared by every language so they share one cache |
 | nginx main config | [nginx/nginx.conf](../nginx/nginx.conf) | `worker_connections 8192` (the default 1024 collapsed throughput) |
 | Instance count | [docker-compose.yml](../docker-compose.yml) | `RUBY_REPLICAS`, default 3 |
@@ -56,6 +59,10 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | Primary stopped for 10 s, after the fix | 206 writes got 503 (20/s × 10 s); first success 55 ms after ready; 0 failed reads |
 | Replica restarted, cache off, before the fix | ~119,000 reads failed, until the apps restarted |
 | Replica restarted or stopped for 10 s, after the fix | 0 of 181,802 requests failed; reads moved to the primary and back |
+| Write flood 1,000/s + 2,000 reads/s, no limiter | 60,001 junk links in 60 s; readers' p99 2.9 ms |
+| Write flood 3,000/s + 2,000 reads/s, no limiter | 170,644 junk links; readers' p99 1,394 ms; apps at 100% CPU |
+| The same floods with the limiter (burst 30, 30/min) | 59 links each; readers' p99 2.0 ms and 26 ms; primary at 0.1–1% CPU |
+| 200 concurrent writes from one IP, across 3 instances | Exactly 30 accepted; a naive GET-then-INCR limiter let 22–50 of 50 through a limit of 10 |
 
 Full tables: the Results section of the [README](../README.md#results).
 
@@ -141,6 +148,27 @@ Full tables: the Results section of the [README](../README.md#results).
   server writes depend on.
 - **Counters start at 0.** Otherwise Prometheus can't see the first error of each kind
   after a deploy, the one you most want to see.
+- **Rate limit in the app, counted in Redis.** One shared bucket per client across all
+  instances. A counter in each process, or in each nginx node, would allow N × the
+  limit. nginx's `limit_req` stays an option as an extra, cheaper layer in front.
+- **Token bucket, not a fixed window.** A burst for a person pasting a few links, then
+  a steady rate. A fixed window ("30 per calendar minute") lets 2× through across a
+  minute boundary. Stripe and AWS API Gateway use token buckets.
+- **The bucket update is one Lua script.** Read, refill, take a token and write back in
+  one atomic step inside Redis. Separate commands race: measured, 50 concurrent
+  requests got up to 50 through a limit of 10. The script also uses Redis's clock, so
+  the app instances' clocks don't matter.
+- **The client is the last `X-Forwarded-For` entry.** Our nginx appends the address it
+  saw; everything before that came from the client. Trusting exactly one proxy hop is
+  the rule. With Cloudflare in front (Weekend 3), nginx must trust Cloudflare's ranges
+  and take the client from Cloudflare's header instead.
+- **Fail open when Redis is down.** A broken limiter shouldn't stop all writes. The
+  price: no limit during a Redis outage. The `unavailable` metric makes that visible.
+- **Limit before parsing.** Invalid requests count too; a refused one costs one Redis
+  call and no body parsing or database work.
+- **Per IP is coarse.** An office or a mobile carrier puts many users behind one IP, and
+  one IPv6 user has billions of addresses (limit per /64 then). With accounts, limit
+  per API key instead.
 - **`CACHE_ENABLED` switch.** The same build runs with and without the cache, so the
   before/after comparison changes exactly one thing.
 
@@ -165,6 +193,9 @@ Full tables: the Results section of the [README](../README.md#results).
 | After the first fix, failed requests said `connection is closed`, not the real reason | A failed reconnect leaves a `pg` connection "finished", and then even `status` raises | Probe the driver's real behavior, copy it into the test fake, then fix |
 | Prometheus counted 0 of 3 failed writes | A counter series that first appears at 1 has no earlier sample for `increase()` | Create the expected label sets at 0 at startup |
 | k6 said "0.00% errors" and FAIL | 3 failures in 181,802 rounds to 0.00% | Print counts next to percentages |
+| Rack's `request.ip` returned a forged IP | It skips private addresses as trusted proxies; every real client here arrives from Docker's `172.18.0.1` | Know exactly which proxy you trust; take the client IP that proxy recorded |
+| A flood of 1,000 writes/s hurt nobody | The system had room; the damage was 60,000 junk links a minute | Abuse costs more than CPU: storage, data quality, money |
+| With the limiter on, a 3,000/s flood still put the apps at 77% CPU | Every 429 is still a request plus a Redis call | Refuse floods as early as possible: at the edge, before the app |
 | ~5 s of 502s on every deploy | `docker compose up --build` replaces all app instances at once | Deploy one instance at a time (rolling), so some always serve |
 | Replica run failed at 4,000 but passed at 5,000 right after | Host noise at only 57% app CPU; the rerun passed | Rerun a result that contradicts its neighbors before believing it |
 | Guessed the pure-Ruby Redis driver made hits expensive | Refuted: the fair A/B showed the same app CPU with or without the cache | Test a hypothesis before acting on it |
@@ -197,6 +228,16 @@ Full tables: the Results section of the [README](../README.md#results).
   work, and restarting them fixes nothing. Alert on 503s and database metrics instead.
 - *When is it safe to retry?* When the operation is idempotent. Reads, yes. A write that
   may have run, no, unless the client sends an idempotency key.
+- *Design a rate limiter.* Token bucket per client in Redis, shared by every
+  instance, updated atomically in a Lua script; 429 with `Retry-After`. Measured: 200
+  concurrent requests, exactly 30 through. A naive read-then-write limiter let 50
+  through a limit of 10.
+- *How do you identify the client behind a load balancer?* The last
+  `X-Forwarded-For` entry, the one your own proxy added; the rest can be forged.
+  Here, a framework's default helper returned the forged one.
+- *What if the rate limiter's store goes down?* Fail open for an abuse limit (keep the
+  product working, alert on it); fail closed where the limit protects money or
+  security, such as login attempts.
 - *How do you keep the cache correct?* TTLs capped at expiry, delete on write, and
   every out-of-band database change deletes the key. Negative caching stops floods
   of unknown codes from reaching the database.
@@ -212,7 +253,7 @@ Full tables: the Results section of the [README](../README.md#results).
 
 ## Next
 
-1. Rate limiting on `POST /shorten`, per client IP, in Redis.
-2. The other break-it experiments: kill an app instance, shrink the pool to 2, hot keys.
-3. Find why 3 instances give 1.8x: raise nginx's upstream `keepalive`, compare CPU per request.
-4. Run k6 inside the Docker network to get past the macOS connection limit.
+1. The other break-it experiments: kill an app instance, shrink the pool to 2, hot keys.
+   Load tests now need `RATE_LIMIT_ENABLED=false` (k6 is one IP).
+2. Find why 3 instances give 1.8x: raise nginx's upstream `keepalive`, compare CPU per request.
+3. Run k6 inside the Docker network to get past the macOS connection limit.
