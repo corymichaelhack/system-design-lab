@@ -136,10 +136,14 @@ Click tracking:
 
 The edge (stands in for Cloudflare):
 
-- [ ] An edge proxy container in front of nginx
-- [ ] Cache redirects at the edge: how much load does it take off the apps, and how many clicks go uncounted?
+- [x] An edge proxy container in front of nginx: nginx again (the only local image), on :8081.
+  Costs ~75 µs of CPU per request, as much as the load balancer
+- [x] Cache redirects at the edge: how much load does it take off the apps, and how many clicks go uncounted?
+  Hot traffic: 89.5% answered at the edge, apps' CPU −85%, and every one of those clicks uncounted
+- [x] Takedowns: a link expired at the origin kept redirecting at the edge until purged (`edge-purge.sh`)
 - [ ] Rate-limit at the edge and rerun `write-flood`: what does it save the apps compared with their own limiter?
-- [ ] Client IPs through two proxies: the apps trust only the edge's header
+- [x] Client IPs through two proxies: the apps trust only the edge's header. Before the fix every
+  client was the edge, and one client's flood got another client 429
 - [ ] TLS at the edge with a self-signed certificate: what does a handshake cost, with and without keep-alive?
 
 The network and a small server (stand in for the load test of a deployed copy):

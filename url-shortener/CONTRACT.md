@@ -29,6 +29,15 @@ Parse the body as JSON even if the `Content-Type` header is missing or different
 Why 302 and not 301: browsers cache a 301 forever, so repeat clicks would never
 reach us and click analytics would undercount.
 
+With `EDGE_CACHE_SECONDS` above 0, a 302 also carries
+`Cache-Control: public, max-age=0, s-maxage=N`, so the edge (see [The edge](#the-edge))
+may answer it for N seconds and browsers still ask every time. N is
+`EDGE_CACHE_SECONDS`, capped at how long the answer stays true: the time left until
+the link's `expires_at`, or for an answer from Redis, its key's remaining TTL (`PTTL`,
+sent in the same round trip as the `GET`; that TTL never outlives the link). Under 1
+second: no header. A redirect the edge answers never reaches the app, so its click
+isn't counted.
+
 Each 302 also records a click (see [Click tracking](#click-tracking)). Recording never
 changes the response: a click that can't be recorded is dropped, not an error.
 
@@ -142,7 +151,9 @@ share one cache:
   so floods of bad codes don't all reach Postgres.
 - **Write:** after inserting a link, `DEL` its key, clearing any cached "not found".
 - **Anything that changes or expires a link in Postgres must `DEL` its key**, or the
-  cache keeps serving the old answer until the TTL runs out. With a read replica,
+  cache keeps serving the old answer until the TTL runs out. With the edge caching
+  redirects, also purge it at the edge (`./scripts/edge-purge.sh CODE`), or it keeps
+  redirecting for up to `EDGE_CACHE_SECONDS`. With a read replica,
   delete the key only once the replica has the change: a read in between would copy
   the replica's old row straight back into the cache.
 - Redis runs as a cache: `maxmemory 256mb`, `allkeys-lru` eviction, no persistence.
@@ -158,7 +169,9 @@ every implementation so they share one limit:
 
 - **Client IP: the last address in `X-Forwarded-For`**, the one our nginx appends.
   Earlier entries were sent by the client and can be forged. With no header (a request
-  that didn't come through nginx), use the connection's address. Don't use a framework's
+  that didn't come through nginx), use the connection's address. Through the edge,
+  nginx appends the client the edge saw, not the edge itself: it trusts the edge's
+  `X-Forwarded-For` from the edge's address only (`set_real_ip_from 172.30.250.10`). Don't use a framework's
   "client IP" helper unless it's configured to trust exactly one proxy: Rack's skips
   private addresses, and here every real client arrives from Docker's `172.18.0.1`.
 - **Bucket:** key `ratelimit:shorten:{ip}`, a hash `{tokens, at}`. It holds up to
@@ -218,6 +231,22 @@ share one queue and one worker.
 - **Fault injection:** `USR1` makes the worker exit right after its next commit,
   before acknowledging that batch (`./scripts/experiment.sh crash-mid-batch`).
 
+## The edge
+
+A second nginx in front of the origin's load balancer, standing in for a CDN:
+[edge/default.conf](edge/default.conf), on `:8081`. `:8080` still reaches the origin
+directly.
+
+- **Client IPs:** the edge appends the address that connected to it to
+  `X-Forwarded-For`. The origin's nginx believes that header only from the edge's fixed
+  address, so each client keeps its own rate limit and a forged header changes nothing.
+- **Caching:** the edge keeps what the origin allows (`s-maxage`, see
+  [`GET /{code}`](#get-code)), keyed by the path alone: `/abc?x=1` is `/abc`, so query
+  strings can't skip the cache. Concurrent misses for one entry send one request to the
+  origin (`proxy_cache_lock`). `X-Cache` says `HIT`, `MISS` or `EXPIRED`.
+- **Purge:** `./scripts/edge-purge.sh CODE` deletes the entry's file, which nginx then
+  treats as a miss.
+
 ## Configuration
 
 | Variable | Example | Meaning |
@@ -236,3 +265,4 @@ share one queue and one worker.
 | `RATE_LIMIT_PER_MINUTE` | `30` | Steady rate after the burst |
 | `CLICKS_ENABLED` | `true` | `false` records no clicks, for before/after load tests |
 | `CLICKS_REDIS_URL` | `redis://queue:6379` | The click queue's Redis; `redis://cache:6379` shares the cache's, for the one-Redis experiment |
+| `EDGE_CACHE_SECONDS` | `0` | Seconds the edge may keep a redirect (`s-maxage`); 0 sends no `Cache-Control` |

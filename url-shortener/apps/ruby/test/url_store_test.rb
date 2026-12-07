@@ -51,6 +51,11 @@ class UrlStoreTest < Minitest::Test
     )
   end
 
+  def test_resolve_gives_a_link_that_never_expires_forever
+    assert_equal Link.new(long_url: "https://example.com/a", expires_in: Float::INFINITY), @store.resolve("abc")
+    assert_nil @store.resolve("missing")
+  end
+
   def test_lookups_go_to_the_replica
     assert_equal "https://example.com/a", @store.find("abc")
     assert_equal 0, @primary.queries

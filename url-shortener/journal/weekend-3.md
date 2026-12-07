@@ -10,17 +10,27 @@ Redis of its own, a worker counts the events into Postgres in batches, and
 didn't form, and the fix brought Postgres commits from 52,230 to 116 for 90,000 clicks.
 Then the pipeline was broken four ways: the worker killed, the worker crashed between
 commit and ack, the queue Redis killed, and the same with one Redis for everything.
+The crash between commit and ack counted a batch twice, so counting is now exactly once.
+
+Then the edge: a second nginx on :8081 in place of a CDN. Adding it gave every client
+the edge's address, until the origin learned to trust the edge's `X-Forwarded-For`.
+Caching redirects there took 85% of the CPU off the apps with skewed traffic, and every
+redirect it answered was a click nobody counted. A takedown needs a purge.
 
 ## What runs now
 
 ```
-k6 → nginx :8080 → Ruby × 3 ─GET/SET─→ Redis "cache" (LRU, nothing on disk)
-                            ─XADD────→ Redis "queue" :16380 (noeviction, AOF every 1 s)
-                            → Postgres replica / primary            │
-                                                                    ↓ XREADGROUP, XACKDEL
-                    Postgres primary ←── one upsert per batch ── click worker (1 vCPU)
-Prometheus :9090 scrapes the apps, the worker and the exporters every 5 s → Grafana :3000
-          queue-exporter watches the stream from outside the worker
+k6 ─→ edge :8081 (nginx: caches redirects by path) ─┐ misses, client in X-Forwarded-For
+k6 ─────────────────────────────────────────────────┴→ nginx :8080 (origin) → Ruby × 3
+
+Ruby × 3 ─GET/SET─→ Redis "cache" (LRU, nothing on disk)
+         ─XADD────→ Redis "queue" :16380 (noeviction, AOF every 1 s)
+         ─────────→ Postgres replica / primary              │
+                                                            ↓ XREADGROUP, XACKDEL
+            Postgres primary ←── one upsert per batch ── click worker (1 vCPU)
+
+Prometheus :9090 scrapes the apps, the worker and the exporters every 5 s → Grafana :3000;
+queue-exporter watches the stream from outside the worker
 ```
 
 | Piece | Where | What it does |
@@ -34,6 +44,9 @@ Prometheus :9090 scrapes the apps, the worker and the exporters every 5 s → Gr
 | Stats endpoint | [apps/ruby/app.rb](../apps/ruby/app.rb) | `GET /{code}/stats`: clicks and the last click's time, from the replica; never cached |
 | Batching measurement | [scripts/click-batching.sh](../scripts/click-batching.sh) | Exact counts before and after a load run: clicks, batches, rows, worker CPU, Postgres commits |
 | Dashboard | [monitoring/](../monitoring/) | Two new panels: clicks queued vs. counted (with batches and rows), and how far the counts trail |
+| Edge | [edge/default.conf](../edge/default.conf) | nginx in front of the origin on :8081: appends the client to `X-Forwarded-For`, caches what `s-maxage` allows, keyed by path |
+| Client IP rule | [nginx/conf.d/default.conf](../nginx/conf.d/default.conf) | `set_real_ip_from 172.30.250.10`: believe `X-Forwarded-For` from the edge only |
+| Edge scripts | [scripts/](../scripts/) | `edge-cache.sh` (savings and lost clicks), `edge-purge.sh` (a takedown), `client-ip.sh` (who the apps think sent each write) |
 
 ## Numbers
 
@@ -55,6 +68,16 @@ Break it, 2,000 redirects/s for 90 s ([README](../README.md#break-it-the-click-p
 | `crash-mid-batch`, after the fix | 0 | 180,001 | 180,001 | Exact |
 | `crash-queue`, 10 s | 30,052 | 149,949 | 149,949 | Exact |
 | `crash-queue`, one Redis, 10 s | 30,156 | 149,845 | 149,738 | 107 lost |
+
+The edge, 3,000 reads/s for 30 s through it ([README](../README.md#the-edge-a-second-nginx-in-place-of-a-cdn)):
+
+| | Edge cache off | 60 s, uniform | 60 s, 90% to 1% of codes |
+| --- | --- | --- | --- |
+| Answered by the edge | 0% | 24.9% | 89.5% |
+| Apps' CPU | 38.8 s | 31.8 s | 5.8 s |
+| Edge CPU per redirect | 76 µs | 113 µs | 56 µs |
+| p99 | 7.8 ms | 9.9 ms | 1.5 ms |
+| Clicks never counted | 0 | 22,412 | 80,528 |
 
 ## Decisions and their trade-offs
 
@@ -87,6 +110,14 @@ Break it, 2,000 redirects/s for 90 s ([README](../README.md#break-it-the-click-p
   the whole batch, again and again.
 - **Wait after a partial batch (`CLICK_LINGER`, 0.5 s).** Found by measuring, not
   planned: see below. Fewer commits in exchange for counts up to half a second old.
+- **The edge is nginx again.** The only proxy image on the laptop; it has what a CDN
+  edge needs here (cache, rate limit, real-IP rules, TLS). Its own network, with a
+  fixed address the origin can trust.
+- **The origin decides what the edge keeps** (`s-maxage`), capped at the link's expiry.
+  For a Redis hit that's the key's remaining TTL, fetched with `PTTL` in the same round
+  trip as the `GET`. Off by default (`EDGE_CACHE_SECONDS=0`): it hides clicks.
+- **Cache key: the path alone.** So query strings can't skip the cache, and a purge
+  knows which file to delete.
 
 ## What broke, and what it taught
 
@@ -96,9 +127,12 @@ Break it, 2,000 redirects/s for 90 s ([README](../README.md#break-it-the-click-p
 | A test fake lost track of events after they were acknowledged | It tracked delivery by position in the stream, and `XACKDEL` deletes entries | Track delivery by ID, the way Redis does |
 | `increase()` reported 99,000 clicks for a 90,000-click run | Prometheus extrapolates `increase()` to the edges of the window | For exact totals, subtract raw counter values taken before and after |
 | The queue's metrics went blank while the worker was dead | The worker reported its own backlog | Measure consumer lag from outside the consumer (redis_exporter here; Burrow or kafka-exporter for Kafka) |
-| A worker's SIGKILL to itself did nothing | It's PID 1 in its container, and Linux ignores that signal from inside the namespace | Fault injection exits with `exit!` instead |
+| The planned fault injection, a SIGKILL from the worker to itself, would have done nothing (caught before running it) | The worker is PID 1 in its container, and Linux ignores that signal from inside the namespace | Fault injection exits with `exit!` instead |
 | One Redis crash lost 107 clicks, and nothing said so | The worker recreated the missing group silently | Data loss must be loud: it now logs it |
 | `docker pull` hung | Docker's credential helper waited on a macOS permission prompt for T3 | Pull images by hand; experiments use only local images |
+| Through the edge, one client's flood got another client 429 | The load balancer wrote the edge's address as the client for everyone | Trust forwarded client IPs from your proxy's exact address only |
+| A taken-down link kept redirecting at the edge | The edge kept its copy until `s-maxage` ran out | Every change to a link needs a purge at the edge, or a short TTL |
+| The edge used 50% more CPU per redirect with uniform traffic | It writes every miss to a cache file, and most are never read again | A cache with a low hit rate costs more than no cache |
 
 ## Interview questions this weekend answers
 
@@ -123,6 +157,15 @@ Break it, 2,000 redirects/s for 90 s ([README](../README.md#break-it-the-click-p
 - *Does `appendfsync everysec` lose a second of data when Redis crashes?* Not when only
   the process dies: its writes are already in the OS's file cache. It loses up to a
   second if the machine goes down. Measured: a SIGKILL lost none of the queued clicks.
+- *You put a CDN in front. What breaks?* Client IPs first: every request comes from the
+  CDN, so per-IP rate limits become one global limit. Trust the CDN's forwarded header
+  from its address ranges only. Then analytics: every request the CDN answers never
+  reaches you (measured: 80,528 of 90,001 clicks). Count at the edge, from its logs or
+  edge code. Then takedowns: a cached redirect outlives the change until purged.
+- *Should a shortener cache redirects at the CDN?* With skewed traffic it's most of the
+  work (89.5% here), but only with counting moved to the edge, a short TTL capped at
+  expiry, and a purge path for takedowns. `s-maxage`, not `max-age`, so browsers still
+  ask every time.
 - *What's the cost of batching?* Freshness. The stats trail the clicks by up to the
   wait (0.5 s here), plus a growing backlog if the worker falls behind, which the
-  `click_queue_oldest_age_seconds` gauge shows.
+  oldest event's age on the queue panel shows (from queue-exporter).

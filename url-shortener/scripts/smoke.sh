@@ -4,7 +4,12 @@
 # This script is independent of k6; load.js measures performance and ceiling.sh sweeps rates.
 #
 #   ./scripts/smoke.sh                        # through nginx on :8080
+#   ./scripts/smoke.sh http://localhost:8081  # through the edge: passes with its cache off
 #   ./scripts/smoke.sh http://localhost:8002  # another implementation's direct port
+#
+# Through the edge with EDGE_CACHE_SECONDS above 0, two checks fail, by design: the edge
+# answers repeat redirects, so their clicks aren't counted, and it keeps redirecting a
+# link the check expires in Postgres until purged (README, The edge).
 #
 # Requires curl, Python 3 (JSON parsing), and Docker Compose. Run from url-shortener
 # with the stack up (docker compose up -d). The expiry check edits that stack's DB,

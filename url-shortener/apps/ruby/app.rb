@@ -78,6 +78,8 @@ class Shortener < Sinatra::Base
 
     set :store, store
     set :base_url, ENV.fetch("BASE_URL", "http://localhost:8080")
+    # Seconds the edge (a CDN) may keep a redirect; 0: the edge doesn't keep it.
+    set :edge_cache_seconds, Integer(ENV.fetch("EDGE_CACHE_SECONDS", "0"))
   end
 
   # Order matters: Sinatra tries routes top to bottom, so /healthz must come
@@ -117,10 +119,22 @@ class Shortener < Sinatra::Base
     # Anything that can't be a code is a 404 without a database round trip.
     halt 404 unless CODE_FORMAT.match?(code)
 
-    long_url = settings.store.find(code)
+    edge_seconds = 0
+    if settings.edge_cache_seconds.positive?
+      link = settings.store.resolve(code)
+      long_url = link&.long_url
+      # Never past the link's expiry, or the edge would redirect an expired link.
+      edge_seconds = [settings.edge_cache_seconds, link.expires_in].min.floor if link
+    else
+      long_url = settings.store.find(code)
+    end
     halt 404 unless long_url
 
     settings.clicks&.record(code) # one Redis write; never fails the redirect
+    # s-maxage is for shared caches (the edge) only; max-age=0 keeps browsers asking
+    # the edge every time. A redirect the edge answers never reaches us, so its click
+    # isn't counted: the trade the edge cache makes.
+    cache_control :public, max_age: 0, s_maxage: edge_seconds if edge_seconds.positive?
     # 302, not 301: browsers cache a 301 forever and we'd lose click counts.
     redirect long_url, 302
   end

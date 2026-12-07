@@ -12,8 +12,8 @@ Solid boxes run today. Dashed boxes arrive in later weekends; the label says whe
 ```mermaid
 flowchart TB
   client([Client<br/>browser or k6])
-  cdn["Edge proxy, in place of a CDN<br/>TLS, edge cache, rate limit<br/>(Weekend 3)"]:::later
-  lb["nginx load balancer<br/>:8080"]
+  cdn["Edge: nginx in place of a CDN<br/>:8081, caches redirects (s-maxage)"]
+  lb["nginx load balancer (origin)<br/>:8080"]
 
   subgraph apps ["App instances (any language)"]
     ruby["Ruby / Sinatra × 3<br/>1 vCPU, 512 MB each"]
@@ -27,8 +27,9 @@ flowchart TB
   worker["Click worker<br/>up to 1,000 events per batch,<br/>one upsert each"]
   metrics["Prometheus + Grafana<br/>:9090, :3000"]
 
-  client -.-> cdn -.-> lb
-  client -- "today" --> lb
+  client -- "through the edge" --> cdn
+  cdn -- "misses, with the client<br/>in X-Forwarded-For" --> lb
+  client -- "direct" --> lb
   lb --> apps
   apps -- "~4,000 reads/s<br/>GET /code" --> cache
   apps -- "cache misses" --> replica
@@ -109,12 +110,16 @@ url-shortener/
     ruby/              Sinatra + Puma, 3 instances behind nginx (RUBY_REPLICAS)
     ruby/bin/click_worker  counts clicks from the queue into Postgres, in batches
   nginx/nginx.conf     load balancer config: upstream pool, keepalive, timing log
+  edge/default.conf    the edge (in place of a CDN): cache, client IPs; runs on nginx/nginx.conf
   monitoring/          Prometheus scrape config, Grafana datasource and dashboard
   scripts/smoke.sh     checks any running app against CONTRACT.md
   scripts/seed.sh      bulk-loads links and writes load/codes.json (git-ignored)
   scripts/ceiling.sh   runs the load test at rising rates, one table row per step
   scripts/cpu-per-request.sh  CPU each container spends per request at a fixed rate
   scripts/click-batching.sh   how well the click worker batches: commits, rows, CPU
+  scripts/edge-cache.sh   what the edge cache saves the apps, and the clicks it hides
+  scripts/edge-purge.sh   removes codes from the edge cache (a takedown)
+  scripts/client-ip.sh    which client IP the apps see, direct and through the edge
   scripts/experiment.sh  break-it experiments, one command each (EXPERIMENTS.md)
   scripts/timeline.py  what users saw and what happened inside, in 5 s rows
   load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
@@ -134,7 +139,8 @@ docker compose exec db psql -U app -d shortener -c '\d urls'
 
 | Port | What | Use it for |
 | --- | --- | --- |
-| 8080 | nginx | Everything: this is the public entry point, and what `short_url` points at |
+| 8080 | nginx (origin) | Everything: the main entry point, and what `short_url` points at |
+| 8081 | Edge (nginx, in place of a CDN) | The same API through the edge; `X-Cache` says whether the edge answered |
 | 15432 | Postgres primary | `psql`, or a GUI client |
 | 15433 | Postgres read replica | Read-only queries; writes are refused |
 | 16379 | Redis: cache | `redis-cli -p 16379` |
@@ -779,3 +785,62 @@ waiting at that moment; with the worker 30 s behind (as in `kill-worker`) it wou
 have been ~53,000. The worker recreated the group without a word, so it now logs
 that clicks were lost. The cache also came back empty: hit rate 0, back to 55% by the
 end of the run.
+
+### The edge: a second nginx in place of a CDN
+
+The edge (`:8081`) passes requests to the origin's load balancer (`:8080`) and, when
+the app allows it, keeps redirects. Everything stays on the laptop: it's nginx, the
+same image as the load balancer.
+
+**First, adding it broke the rate limiter.** The apps take the client from the last
+`X-Forwarded-For` entry, which the load balancer writes from the address that
+connected to it. Through the edge, that's the edge, for everyone. `./scripts/client-ip.sh`,
+before and after the fix:
+
+| | Before | After |
+| --- | --- | --- |
+| Client IP the apps see, through the edge | `172.30.250.10` (the edge) | `172.30.250.1` (the client, as the edge saw it) |
+| The same with a forged `X-Forwarded-For: 6.6.6.6` | `172.30.250.10` | `172.30.250.1` |
+| Client B's one write, after client A's 35 | **429** (A used up the shared bucket) | 201 |
+
+The fix is in the load balancer: believe `X-Forwarded-For` only from the edge's fixed
+address (`set_real_ip_from 172.30.250.10`, `real_ip_recursive on`). From anyone else,
+the header could say anything. Behind a real CDN it's the same rule with the CDN's
+published address ranges, and the origin should refuse connections from anywhere else.
+
+**The hop costs as much CPU as the load balancer.** 3,000 req/s for 30 s, twice each
+way: about 75 µs of nginx CPU per request at each hop, and at most 0.1 ms more at p50. p99
+varied too much between runs (5 to 36 ms direct) to say more.
+
+**Caching redirects at the edge.** With `EDGE_CACHE_SECONDS=60`, each 302 carries
+`Cache-Control: public, max-age=0, s-maxage=60`: the edge may keep it for 60 s
+(`s-maxage` is for shared caches only), and browsers still ask the edge every time.
+`./scripts/edge-cache.sh`, 3,000 reads/s for 30 s through the edge, cache emptied first:
+
+| | Edge cache off | 60 s, every code equally likely | 60 s, 90% of reads to 1% of codes |
+| --- | --- | --- | --- |
+| Answered by the edge | 0% | 24.9% | 89.5% |
+| Redirects the apps served | 90,002 | 67,589 | 9,473 |
+| Apps' CPU | 38.8 s | 31.8 s | 5.8 s |
+| Edge CPU per redirect | 76 µs | 113 µs | 56 µs |
+| Read p50 / p99 | 0.9 / 7.8 ms | 0.9 / 9.9 ms | 0.3 / 1.5 ms |
+| **Clicks never counted** | 0 | **22,412** | **80,528** |
+
+- **Every redirect the edge answers is a click nobody counts**: exactly the edge's hits
+  in both runs. The more the edge helps, the less the analytics see. Real shorteners
+  count at the edge instead: from its logs (Cloudflare Logpush, Fastly log streaming) or
+  edge code that sends the event itself (Cloudflare Workers).
+- **With skewed traffic it does most of the work:** the apps' CPU fell 85% and p99 from
+  7.8 to 1.5 ms. With every code equally likely, only a quarter of reads hit, and the
+  edge's CPU per redirect rose by half. It writes each miss to a cache file, and most
+  are never read again. A cache with a low hit rate costs more than no cache.
+- **The TTL is capped at the link's expiry.** A link with 15 s left got `s-maxage=13`,
+  and the edge asked the origin again when it ran out: 404, as it should.
+- **A takedown needs a purge.** A link expired in Postgres and deleted from Redis still
+  redirected at the edge (`X-Cache: HIT`) while the origin said 404.
+  `./scripts/edge-purge.sh CODE` deletes the entry's cache file (open-source nginx has no
+  purge command), and the next request got the 404. The smoke test, run through a
+  caching edge, fails on exactly these two: clicks counted and an expired link's 404.
+- **The cache key is the path alone**, so `/abc?utm=x` hits the `/abc` entry. With the
+  query string in the key, random query strings would skip the cache and send every
+  request to the origin.

@@ -163,7 +163,7 @@ restore() {
   [[ -n "$expirer" ]] && kill "$expirer" 2>/dev/null
   echo "Putting things back: normal settings, every service running..."
   (unset CACHE_ENABLED READ_REPLICA_ENABLED RATE_LIMIT_ENABLED DB_POOL PUMA_THREADS RUBY_REPLICAS RUBY_SRC CACHE_MAXMEMORY \
-          CLICKS_ENABLED CLICKS_REDIS_URL QUEUE_MAXMEMORY CLICK_BATCH CLICK_LINGER
+          CLICKS_ENABLED CLICKS_REDIS_URL QUEUE_MAXMEMORY CLICK_BATCH CLICK_LINGER EDGE_CACHE_SECONDS
    docker compose up -d --wait ${build[@]+"${build[@]}"} >/dev/null 2>&1) || echo "  docker compose up -d --wait failed; check docker compose ps" >&2
   sleep 6 # nginx asks Docker's DNS for the app instances every 5 s
 }

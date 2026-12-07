@@ -158,6 +158,7 @@ services:
       # at RATE_LIMIT_PER_MINUTE. Load tests need RATE_LIMIT_ENABLED=false: k6 sends
       # every write from one IP, so a real limit refuses almost all of them.
       RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      EDGE_CACHE_SECONDS: ${EDGE_CACHE_SECONDS:-0}   # how long the edge may keep a redirect
       RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-30}
       RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-30}
       # Each redirect adds a click event to the queue Redis. CLICKS_REDIS_URL=redis://cache:6379
@@ -210,10 +211,12 @@ services:
     volumes:
       # Mount the folder, not the file: editors save by replacing the file, and a
       # single-file mount stays attached to the old, deleted copy.
-      # After editing, run: docker compose exec lb nginx -s reload
+      # After editing, check and reload:
+      #   docker compose exec lb nginx -t -c /etc/nginx/lab/nginx.conf && docker compose exec lb nginx -s reload
       - ./nginx:/etc/nginx/lab:ro
     # Use our main config (connection limits) instead of the image's.
     command: ["nginx", "-c", "/etc/nginx/lab/nginx.conf", "-g", "daemon off;"]
+    networks: [default, edge]   # edge: where the edge proxy reaches it
     depends_on:
       ruby:
         condition: service_healthy
@@ -221,6 +224,28 @@ services:
       # 127.0.0.1, not localhost: in Alpine, localhost resolves to IPv6 ::1 first,
       # and nginx here listens on IPv4 only.
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # The edge: stands in for a CDN in front of lb, the origin (edge/default.conf).
+  # Clients that go through it use :8081; :8080 still reaches the origin directly.
+  edge:
+    image: nginx:1.30-alpine
+    ports:
+      - "127.0.0.1:8081:80"
+    volumes:
+      - ./nginx:/etc/nginx/lab:ro         # the same main config as lb (connection limits)
+      - ./edge:/etc/nginx/lab/conf.d:ro   # its own site config in place of lb's
+    command: ["nginx", "-c", "/etc/nginx/lab/nginx.conf", "-g", "daemon off;"]
+    networks:
+      edge:
+        ipv4_address: 172.30.250.10   # fixed, so the origin can trust exactly this address
+    depends_on:
+      lb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/edge/healthz"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -270,6 +295,14 @@ services:
       - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
     depends_on:
       - prometheus
+
+networks:
+  # Between the edge and the origin's load balancer only. A fixed subnet, so the
+  # edge can have a fixed address.
+  edge:
+    ipam:
+      config:
+        - subnet: 172.30.250.0/24
 
 volumes:
   pgdata:

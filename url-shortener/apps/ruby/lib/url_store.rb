@@ -1,5 +1,6 @@
 require_relative "base62"
 require_relative "circuit_breaker"
+require_relative "link"
 require_relative "pg_pool"
 
 # All database access lives here. CachedUrlStore wraps this one (cache-aside),
@@ -40,6 +41,9 @@ class UrlStore
   def find(code)
     lookup(code)&.fetch(:long_url)
   end
+
+  # Returns a Link (the long URL and how long that stays true), or nil.
+  def resolve(code) = Link.from(lookup(code), now: Time.now)
 
   # Returns { long_url:, expires_at: } (expires_at a Time, or nil for never),
   # or nil if the code is unknown or expired. The cache needs expires_at so it
