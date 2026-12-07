@@ -127,6 +127,7 @@ url-shortener/
   scripts/code-generation.sh  compares the ways to make codes (CODE_STRATEGY)
   scripts/code_report.rb      what one strategy made: lengths, a scanner's hits (code-generation.sh)
   scripts/code_collisions.rb  random codes filling their space: tries per code against the math
+  scripts/shard_moves.rb  from 3 shards to 4: the codes that move, modulo against a consistent-hash ring
   scripts/timeline.py  what users saw and what happened inside, in 5 s rows
   load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
   load/abuse.js        k6 abuse test: normal reads plus one client flooding POST /shorten
@@ -1132,3 +1133,49 @@ costs one retry is harmless.
 and 0.03% of writes retry at a billion links. Ranges if codes must be as short as
 possible and being walkable is acceptable; Snowflake if ids must sort by time and
 length doesn't matter.
+
+### Sharding: which shard holds a code
+
+One Postgres primary holds every link and takes every write. Sharding splits the
+links across several databases by code, so each holds a part and takes a part of
+the writes. Every app instance then needs the same rule for which shard holds a
+code. [apps/ruby/lib/shard_router.rb](apps/ruby/lib/shard_router.rb) has two. Both
+start from one hash: the first 4 bytes of the code's MD5. It spreads neighbouring
+codes (`aUL5BH`, `aUL5BI`) far apart, and every language computes the same number.
+
+- **Modulo:** shard = hash mod N.
+- **A consistent-hash ring:** each shard takes points on a circle of 2^32
+  positions, at the hash of its name and a number (`shard-0#17`). A code belongs to
+  the first point at or after its own hash, wrapping round past the top.
+
+`scripts/shard_moves.rb` routes the 380,001 codes in Postgres to 3 shards, then to
+4, and counts the codes whose shard changes. It moves nothing; it computes:
+
+| Router | % of codes on each of 3 shards | % on each of 4 | Codes that move | ...between shards that were already there | Lookup |
+| --- | --- | --- | --- | --- | --- |
+| Modulo | 33.3 / 33.3 / 33.4 | 25.0 / 25.1 / 25.0 / 25.0 | **284,928 (75.0%)** | **190,102 (50.0%)** | 0.5 µs |
+| Ring, 1 point per shard | 22.3 / **45.1** / 32.6 | 22.3 / 45.1 / 27.5 / **5.0** | 19,083 (5.0%) | 0 | 0.6 µs |
+| Ring, 10 points | 43.3 / 26.8 / 30.0 | 22.5 / 21.4 / 28.0 / 28.0 | 106,411 (28.0%) | 0 | 0.6 µs |
+| Ring, 100 points | 34.5 / 34.6 / 31.0 | 21.9 / 24.5 / 22.4 / 31.3 | 118,827 (31.3%) | 0 | 0.7 µs |
+| Ring, 1,000 points | 33.3 / 33.2 / 33.4 | 25.0 / 25.0 / 25.0 / 25.1 | **95,329 (25.1%)** | 0 | 0.9 µs |
+
+Where the moving codes go (from the shard in each row, to the shard in each column):
+
+| | Modulo: to shard-0 | shard-1 | shard-2 | shard-3 | Ring, 1,000 points: to shard-3 |
+| --- | --- | --- | --- | --- | --- |
+| From shard-0 | - | 31,641 | 31,568 | 31,483 | 31,800 |
+| From shard-1 | 31,526 | - | 31,762 | 31,670 | 31,349 |
+| From shard-2 | 31,597 | 32,008 | - | 31,673 | 32,180 |
+
+- **Modulo moves 3 codes in 4.** N is in the formula, so most answers change when
+  N does. Two thirds of the moves are between shards that were already there: every
+  old shard sends codes to every other. Each move is a row to copy, then delete,
+  while the service keeps answering for it.
+- **The ring moves only what the new shard takes**, all of it to the new shard:
+  95,329 codes (25.1%) with 1,000 points per shard, about a third from each old
+  shard. Old shards never trade codes.
+- **Points per shard decide how even it is.** A few points cut the circle into a
+  few arcs of random length. With 1 point, one shard of 3 held 45.1%, and a fourth
+  took only 5.0%. With 100, the fourth took 31.3%. With 1,000, every shard held
+  25.0-25.1%. More points cost a longer table to search: 0.9 µs a lookup, against
+  0.5 µs for modulo, where a request takes about 1 ms.

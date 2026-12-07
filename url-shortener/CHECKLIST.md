@@ -203,6 +203,11 @@ first three weekends didn't touch, most important first.
   move with modulo hashing, and how many with consistent hashing?
   - Make random codes the default here, and `code` the primary key: the table's id sequence is
     the last counter left, and with random codes no shard needs a shared one
+  - Step 1 of 4, the router: of the 380,001 codes, 3 shards to 4 moves 75.0% with modulo (50.0%
+    between the old shards) and 25.1% with a 1,000-point ring, all to the new shard
+    (`scripts/shard_moves.rb`)
+  - Next: 3 shard databases behind `DB_SHARDS=3` (2), add a fourth while serving (3), the
+    panel and experiments learn shards and it becomes the default (4)
 - [ ] Failover: promote the replica when the primary dies. How long are writes down, and how
   many confirmed writes are lost with async replication?
 - [ ] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test
