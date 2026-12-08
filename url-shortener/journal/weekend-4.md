@@ -26,6 +26,14 @@ the cache off plus 320 writes/s, each shard ran about 780 transactions/s, where 
 replica had run 2,010; p50 didn't move. On one laptop that's all sharding can show:
 the work moves, the CPUs stay the same.
 
+Failover, step 1 of 4: either of `db` and `db-replica` can be the primary. A leader
+record names it, one start script makes the other node its standby (after
+`pg_rewind` if it was a primary: the fence), and the apps' connection strings list
+both nodes and ask for the role they need. A planned switchover under load took
+writes down for 0.6-0.8 s, failed 39-140 writes with 503, failed no read, and lost
+no click. It also showed that reads stayed on the promoted node; the read pool now
+moves back to the standby.
+
 ## What runs now
 
 | Piece | Where | What it does |
@@ -51,6 +59,11 @@ the work moves, the CPUs stay the same.
 | Shards by default | [docker-compose.yml](../docker-compose.yml) | `DB_SHARDS=3` unless set; random codes with it. `db` and its replica stay for `DB_SHARDS=0` |
 | One shard down | `stop-shard` in [scripts/experiment.sh](../scripts/experiment.sh) | Stops shard-1 for 30 s under load; the primary and replica experiments run on one database by themselves |
 | Scripts and panel | [smoke.sh](../scripts/smoke.sh), [seed.sh](../scripts/seed.sh), [ceiling.sh](../scripts/ceiling.sh), [panel/](../panel/) | Check, seed and measure the shards; the panel draws a box per shard (transactions/s, links, stop and start) and a "Links on" switch |
+| Leader record | `runtime/primary` | Which of `db` and `db-replica` is the primary; `db` when missing. Only the failover scripts write it |
+| Node start | [db/node/start.sh](../db/node/start.sh) | Both nodes: the named one starts as the primary, the other as its standby, after `pg_rewind` if it was a primary (the fence), or a new copy if that fails |
+| Finding the primary | [docker-compose.yml](../docker-compose.yml) | Both nodes in each connection string: `target_session_attrs=read-write` for writes, `prefer-standby` for reads |
+| Switchover | [scripts/switchover.sh](../scripts/switchover.sh) | Checkpoint, stop the primary, check the standby has its last checkpoint, write the record, promote, start the old primary as a standby |
+| Failover under load | [scripts/failover.sh](../scripts/failover.sh) | `switchover`: there and back under reads and writes; writes down, failures, slowest request, clicks queued against counted |
 
 ## Numbers
 
@@ -109,6 +122,25 @@ shard-1 stopped for 30 s under 2,000 reads/s and 20 writes/s, cache warm
 ([README](../README.md#one-shard-down)): 0 read errors; 199 writes got 503, about 1 in
 3; click counting stopped on every shard, and the 63,189 clicks that waited were
 counted in 1.3 s once it was back (180,001 queued, 180,001 counted).
+
+A planned switchover, there and back, under 500 reads/s with the cache off and 205
+writes/s; three runs, six switches ([README](../README.md#a-planned-switchover)):
+
+| Each switch | Measured |
+| --- | --- |
+| No primary | 0.78-0.93 s: stop 0.21-0.24 s, check 0.32-0.44 s, promote 0.20-0.25 s |
+| Writes down (gap between two 201s) | 627-810 ms |
+| Writes that got 503 | 39-140 |
+| Reads that failed | 0 |
+| Slowest request | 1.03-1.11 s |
+| Old primary streams again | 0.33-0.39 s |
+| Clicks queued / counted, per run | equal (22,313-22,487) |
+
+Three earlier runs gave 0.96-1.20 s with no primary and 817-1,054 ms of writes
+down, and 2-5 requests per switch waited out the 2 s connect timeout: host noise.
+Where reads went at 300 reads/s, cache off (transactions/s, standby / primary):
+before 309 / 14; after a switch, before the fix about 5 / 322, for good; with it,
+0-6 s after 157-167 / 158-165, then 308-313 / 14-17.
 
 ## Decisions and their trade-offs
 
@@ -219,6 +251,34 @@ counted in 1.3 s once it was back (180,001 queued, 180,001 counted).
 - **The panel asks each shard itself.** The shards have no Prometheus exporter: one
   `psql` per shard every 2 s, and transactions/s over the last ~10 s, since Postgres
   reports a connection's commits up to a second late.
+- **Clients find the primary with libpq's multi-host connection strings,** not a DNS
+  name moved to the new primary (like an RDS endpoint) and not a proxy (HAProxy or
+  PgBouncer in front, as Patroni setups often use). No new image, no app change: the
+  pool's reconnect already asks again. The cost: each client must support it, and a
+  reconnect that tries the standby first pays ~5 ms.
+- **A returning primary rejoins with `pg_rewind`, not a new copy.** It copies back
+  only the pages that changed since the histories split: 0.35 s here, where a copy
+  of 101 MB takes seconds and grows with the data. It needs `wal_log_hints` (one
+  restart of `db`) and the new primary's WAL from the split onwards (256 MB kept).
+- **The leader record is written before the promotion.** If the promotion then
+  fails, there is no primary until someone promotes the named node: safe, but
+  down. The other order risks two primaries: a promoted node the record doesn't
+  name, and an old primary that starts as the primary because the record still
+  names it.
+- **The start script is the fence; the switchover stops the old primary first.** A
+  node can only start as the primary the record names, so a running old primary is
+  the remaining risk. In a planned switchover it is stopped before anything else.
+  An unplanned failover (next step) must stop it too, or be sure it's dead.
+- **The switchover checks before it promotes.** It reads the stopped primary's last
+  checkpoint and asks the standby whether it has it. That check is the biggest part
+  of the outage (0.3-0.4 s of 0.8-0.9 s; 0.66 s before it lost a container and a
+  query). Real tools read the control file on the node's own host in milliseconds.
+- **The read pool leaves a promoted node by itself.** Postgres 14+ tells open
+  connections when their server is promoted (`in_hot_standby` turns `off`); the
+  pool checks that at checkout and reconnects. The alternative, a maximum age for
+  every connection (HikariCP's `maxLifetime`), reconnects all the time to catch a
+  rare event. If no standby is up, a connection waits 5 s before it looks again:
+  reads come back a few seconds late rather than reconnecting on every request.
 
 ## What broke, and what it taught
 
@@ -238,6 +298,9 @@ counted in 1.3 s once it was back (180,001 queued, 180,001 counted).
 | `date +%s.%N` gave no fractions | macOS `date` (BSD) has no `%N`, and its bash is 3.2 | Use the timings the Ruby script prints |
 | A short `add-shard.sh` run died with a syntax error on a line that was fine | I edited the script while it ran, and bash reads a script as it goes | Don't edit a running script. The restore trap still ran, and the shards matched their fingerprint |
 | All three app instances stopped: `DB_SHARDS needs CODE_STRATEGY=random, not sequence` | Cory's panel from before step 4 was still running. My test panel couldn't get the port, and my test request went to the old panel, which applied its settings: sequence codes, on the new default of 3 shards | Look for what's already running first. The panel now takes its port before it touches the stack, so a second one stops without changing anything |
+| The old primary took 5.9 s to rejoin as a standby | `docker compose up --wait` waited for the healthcheck, which runs every 5 s | Wait for what counts: the new primary's `pg_stat_replication` showed it streaming 0.35 s after it started |
+| After a switchover the new primary took every read (322 transactions/s) and the new standby about 5, for good | A promotion keeps the standby's connections open, and the read pool reconnects only when one breaks | Check where the work goes after a change, not only that nothing failed. The read pool now watches `in_hot_standby` |
+| The safety check before the promotion was 0.66 s of a 1.1 s outage | A `docker compose run` container to read the control file (0.28 s), and two `psql` calls | Time each step of an outage. `docker run --volumes-from` (0.12 s) and one query brought the check to 0.5 s |
 
 ## Interview questions this weekend answers
 
@@ -300,6 +363,21 @@ counted in 1.3 s once it was back (180,001 queued, 180,001 counted).
   the key (random codes), a write could pick one for a live shard instead. A user's
   own key (a custom alias) can't move. Work that spans every shard, like one click
   stream for all, stops everywhere unless it's split per shard.
+
+- *How do clients find the new primary after a failover?* Three ways: move a DNS
+  name (clients cache it for its TTL), put a proxy in front that asks each node
+  its role (HAProxy with Patroni, PgBouncer), or list every node in the client's
+  connection string and ask for the role (libpq `target_session_attrs`). Here the
+  third: a reconnect asks again, so the apps follow with no restart.
+- *What is split brain, and how do you stop it?* Two primaries taking writes, with
+  histories that can't be merged. One record names the primary. A node starts as
+  the primary only if the record names it, and a returning primary first rewinds
+  to the new primary's history and follows it. A primary that is still running
+  must be stopped, or cut off, before another is promoted (fencing).
+- *Can a switchover lose writes with async replication?* Not a planned one: stop
+  the primary cleanly first, and its shutdown sends the standby all its WAL. Then
+  check that the standby has it, and promote. Measured: about 1 s of writes down,
+  nothing lost. An unplanned one can lose writes (next step).
 
 ## Next: ideas from sharding
 

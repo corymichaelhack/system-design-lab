@@ -105,9 +105,10 @@ url-shortener/
   CONTRACT.md          the API every implementation must match
   docker-compose.yml   shared Postgres + Redis, plus one service per app
   db/init/             schema and replication setup, applied the first time the database starts
-  db/replica/start.sh  first start of the read replica: copies the primary, then streams
+  db/node/start.sh     starts db or db-replica as the primary or its standby (runtime/primary); the fence
   db/shards/           each shard's schema: links keyed by code, their click counts (DB_SHARDS)
   runtime/shard-layout the shard layout every app follows, read each second (SHARD_LAYOUT_FILE; git-ignored)
+  runtime/primary      the leader record: which of db and db-replica is the primary (git-ignored)
   apps/                one folder per language, added step by step
     ruby/              Sinatra + Puma, 3 instances behind nginx (RUBY_REPLICAS)
     ruby/bin/click_worker  counts clicks from the queue into Postgres, in batches
@@ -133,6 +134,8 @@ url-shortener/
   scripts/shard_backfill.rb  copies the links and click counts on db to the shards (before DB_SHARDS=3)
   scripts/sharding.sh  one database against three shards, under reads and writes
   scripts/shard_move.rb  moves links to a new shard layout: copy, clean, check
+  scripts/switchover.sh  a planned switchover: the standby becomes the primary, no write lost
+  scripts/failover.sh    the primary changes under load: what clients see
   scripts/add-shard.sh  adds a fourth shard under load, ring against modulo
   scripts/timeline.py  what users saw and what happened inside, in 5 s rows
   load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
@@ -157,8 +160,8 @@ docker compose exec db psql -U app -d shortener -c '\d urls'
 | 8080 | nginx (origin) | Everything: the main entry point, and what `short_url` points at |
 | 8081 | Edge (nginx, in place of a CDN) | The same API through the edge; `X-Cache` says whether the edge answered |
 | 8443 | Edge over HTTPS | The same, over TLS. Self-signed: `curl -k`, `./scripts/smoke.sh https://localhost:8443` |
-| 15432 | Postgres primary | `psql`, or a GUI client |
-| 15433 | Postgres read replica | Read-only queries; writes are refused |
+| 15432 | Postgres `db`: the primary, unless `runtime/primary` names `db-replica` | `psql`, or a GUI client |
+| 15433 | Postgres `db-replica`: the standby (read replica) | Read-only queries; writes are refused |
 | 15440-15443 | Postgres shards 0-3 | Used only with `DB_SHARDS`: 0-2 hold the links with `DB_SHARDS=3`; shard-3 is the one `add-shard.sh` adds |
 | 16379 | Redis: cache | `redis-cli -p 16379` |
 | 16380 | Redis: queue (clicks) | `redis-cli -p 16380 XLEN clicks` |
@@ -1341,3 +1344,97 @@ Afterwards: 383,688 links plus every one written during the run (6,601 or 6,602)
   what Vitess and Citus do: copy while writes continue, then replay the changes
   made during the copy, and stop writes only for the final switch.
 
+
+### Failover: either node can be the primary
+
+On one database (`DB_SHARDS=0`) the links are on `db`, and `db-replica` streams its
+changes and answers reads. Until now `db-replica` could only follow: when `db` was
+down, writes failed until it came back. Now either node can be the primary:
+
+- **The leader record.** `runtime/primary` names the primary (`db` when the file is
+  missing). It stands in for the leader key that Patroni keeps in etcd, like the
+  shard layout file stands in for a config service. Only the failover scripts
+  write it.
+- **One start script for both nodes, and it is the fence.**
+  [db/node/start.sh](db/node/start.sh) runs before Postgres at every start. The node
+  the record names starts as the primary. The other starts as its standby. If that
+  node was a primary before (it has no `standby.signal`), it first runs `pg_rewind`,
+  which undoes what it wrote that the new primary never got. So a primary that
+  comes back after a failover can never take writes next to the new one (split
+  brain). If `pg_rewind` fails, the node copies the primary again, but only if the
+  primary is the same database.
+- **Clients find the primary themselves.** The apps' connection strings list both
+  nodes, and libpq keeps the first one with the role asked for:
+  `target_session_attrs=read-write` for writes, `prefer-standby` for reads. Every
+  reconnect asks again, so the apps follow a failover with no restart, no setting
+  changed and no proxy. A reconnect costs about 5 ms more when the first node it
+  tries has the wrong role.
+- **The healthchecks only ask "does it answer queries?"**, in either role.
+- **`wal_log_hints=on`** on both nodes, on the command line: `pg_rewind` needs it to
+  find every page a primary changed. Turning it on took one restart of `db`.
+
+#### A planned switchover
+
+[scripts/switchover.sh](scripts/switchover.sh) swaps the roles with no write lost:
+
+1. Check that the standby streams from the primary.
+2. `CHECKPOINT` on the primary, while writes still work, so that its shutdown has
+   little left to write. Then stop it. A clean shutdown sends the standby all the
+   WAL up to its last checkpoint before it exits. Writes fail from here.
+3. Check that the standby got that checkpoint: read the stopped node's control file
+   (`pg_controldata`, in a throwaway container) and compare. If the standby is
+   short, start the old primary again and stop.
+4. Write the leader record, then promote the standby (`pg_promote()`). Writes work
+   again as soon as the apps reconnect.
+5. Start the old primary. Its start script runs `pg_rewind` and follows the new
+   primary.
+
+```sh
+./scripts/switchover.sh             # swap the roles
+./scripts/switchover.sh db          # make db the primary again; nothing to do if it is
+./scripts/failover.sh switchover    # there and back under load; ~80 s
+```
+
+`failover.sh switchover`: 500 reads/s with the cache off (every read reaches
+Postgres, and each redirect is a click) and 205 writes/s for 45 s. It switches to
+`db-replica` 10 s in and back to `db` about 20 s later. Three runs, six switches:
+
+| Each switch | Measured |
+| --- | --- |
+| No primary (`switchover.sh`'s clock) | 0.78-0.93 s: stop 0.21-0.24 s, check 0.32-0.44 s, promote 0.20-0.25 s |
+| Writes down (longest gap between two 201s, load balancer log) | 627-810 ms |
+| Writes that failed (503) | 39-140 |
+| Reads that failed | 0 of 1,812-2,501 |
+| Slowest request | 1.03-1.11 s |
+| Old primary streams again | 0.33-0.39 s after it starts |
+| Clicks queued / counted, whole run | 22,313-22,487, equal in every run |
+
+Three earlier runs, the same apart from the read fix below, gave 0.96-1.20 s with
+no primary, 817-1,054 ms of writes down and 92-155 failed writes. The host varies
+that much from run to run.
+
+- **No write was lost.** The stop is clean, so the standby has every committed
+  write, and the script checks that before it promotes. `pg_rewind` said "no
+  rewind required" every time: the old primary had nothing the new one lacked.
+- **The safety check is the biggest part of the outage.** Reading the stopped
+  node's control file and asking the standby takes 0.3-0.4 s of the 0.8-0.9 s. The
+  first version took 0.66 s, with `docker compose run` and two queries. Patroni
+  reads the control file on the node's own host, in milliseconds.
+- **Reads didn't notice.** The read pool's connections were on the standby, and a
+  promotion keeps them open: they just became connections to the primary.
+- **But then they stayed there.** After a switch, the new primary took every read
+  (322 transactions/s) and the new standby about 5: the read pool reconnects only
+  when a connection breaks. Postgres 14 and later tell every open connection when
+  its server is promoted (`in_hot_standby` turns `off`). So the read pool now checks
+  that before it hands out a connection and reconnects, which finds the standby
+  ([pg_pool.rb](apps/ruby/lib/pg_pool.rb)). A connection that finds no standby (it
+  reconnected before the old primary was back) looks again 5 s later. Measured at
+  300 reads/s: 6-12 s after each switch, the standby took 308-313 transactions/s
+  and the primary 14-17, as before the switch.
+- **Some requests waited for the connect timeout.** In the earlier runs, 2 to 5
+  writes per switch waited 2.0 s, and some of them then failed. A connection
+  attempt to a node that had just stopped waited for the apps' 2 s connect timeout,
+  and libpq tries each node only once per attempt. The failover took under 1 s; the
+  clients' timeouts set how long a request could hang.
+- **Every click was counted once.** The worker writes its counts to the primary,
+  and in every run the clicks counted equaled the clicks queued.

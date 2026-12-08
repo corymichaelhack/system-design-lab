@@ -23,8 +23,8 @@ class Shortener < Sinatra::Base
     # as long as the lock lasts.
     statement_timeout = Float(ENV.fetch("DB_STATEMENT_TIMEOUT", "0.2"))
     statement_timeout = nil unless statement_timeout.positive?
-    new_pool = lambda do |url, name|
-      PgPool.new(url, size: pool_size, statement_timeout: statement_timeout,
+    new_pool = lambda do |url, name, prefer_standby: false|
+      PgPool.new(url, size: pool_size, statement_timeout: statement_timeout, prefer_standby: prefer_standby,
                       on_wait: ->(seconds) { Metrics::POOL_WAIT.observe(seconds, labels: { pool: name }) })
     end
     # DB_SHARDS: the links split across several databases by code (CONTRACT.md,
@@ -63,7 +63,9 @@ class Shortener < Sinatra::Base
         primary = new_pool.call(ENV.fetch("DATABASE_URL"), "primary")
         # READ_REPLICA_ENABLED=false sends lookups to the primary, for comparisons.
         replica_url = ENV["DATABASE_REPLICA_URL"] if ENV.fetch("READ_REPLICA_ENABLED", "true") == "true"
-        replica = replica_url && new_pool.call(replica_url, "replica")
+        # Either node can be the primary (CONTRACT.md, "Reading from the replica"):
+        # after a failover, these connections move back to whichever is the standby.
+        replica = replica_url && new_pool.call(replica_url, "replica", prefer_standby: true)
         UrlStore.new(primary: primary, replica: replica, codes: codes)
       end
 

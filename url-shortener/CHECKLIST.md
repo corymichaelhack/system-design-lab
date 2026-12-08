@@ -221,6 +221,12 @@ first three weekends didn't touch, most important first.
     cache); counting stopped everywhere, then caught up 63,189 clicks in 1.3 s
 - [ ] Failover: promote the replica when the primary dies. How long are writes down, and how
   many confirmed writes are lost with async replication?
+  - Step 1 of 4, either node can be the primary: a leader record (`runtime/primary`), one
+    start script for both nodes that fences a returning primary with `pg_rewind`, and
+    connection strings that list both nodes (`target_session_attrs`). A planned switchover
+    under 500 reads/s + 205 writes/s: writes down 627-810 ms, 39-140 writes got 503,
+    0 reads failed, every click counted (`./scripts/failover.sh switchover`). The read pool
+    now leaves a promoted node, so reads go back to the standby
 - [ ] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test
   tables, what broke and why, what changes at 100x
 

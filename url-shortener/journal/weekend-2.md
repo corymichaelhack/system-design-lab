@@ -27,7 +27,7 @@ Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :300
 | Monitoring | [monitoring/](../monitoring/) | Prometheus scrape config, Grafana datasource and 14-panel dashboard (one exporter per Postgres server, replication lag, DB pool waits, refused cache writes); faults marked as annotations |
 | Cache-aside | [apps/ruby/lib/cached_url_store.rb](../apps/ruby/lib/cached_url_store.rb) | Wraps the Postgres store: TTL with jitter, capped at expiry; negative caching; `DEL` on create |
 | Circuit breaker | [apps/ruby/lib/circuit_breaker.rb](../apps/ruby/lib/circuit_breaker.rb) | Skips Redis for 5 s after 3 failures in a row, so an outage costs no timeouts |
-| Read replica | [db/replica/start.sh](../db/replica/start.sh), [db/init/002_replication.sh](../db/init/002_replication.sh) | Copies the primary on first start, then streams; a `replicator` role that can't read tables |
+| Read replica | [db/replica/start.sh](../db/node/start.sh) (now `db/node/start.sh`, for either role), [db/init/002_replication.sh](../db/init/002_replication.sh) | Copies the primary on first start, then streams; a `replicator` role that can't read tables |
 | Replica reads | [apps/ruby/lib/url_store.rb](../apps/ruby/lib/url_store.rb) | Lookups on the replica; a "not found" is checked on the primary; a down replica sends reads to the primary (circuit breaker) |
 | Reconnecting pool | [apps/ruby/lib/pg_pool.rb](../apps/ruby/lib/pg_pool.rb) | Replaces connections Postgres closed before handing them out; reads retry once, writes never; 503 when the database can't be reached |
 | Connection rules | [CONTRACT.md](../CONTRACT.md#database-connections) | The same reconnect, retry and 503 rules for every language |

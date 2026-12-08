@@ -5,17 +5,25 @@ require_relative "../lib/pg_pool"
 # away (checked against pg 1.7): status stays OK until something reads the socket,
 # then the connection is BAD for good until #reset reconnects it. A failed #reset
 # leaves it "finished": then even #status raises, until a later #reset works.
+#
+# in_hot_standby is what Postgres 14+ reports for the server the connection is on:
+# "on" for a standby, "off" for a primary, and it turns "off" on open connections
+# when their standby is promoted. role_after_reset is what a reconnect finds.
 class FakePgConn
   attr_reader :resets, :reset_attempts
-  attr_accessor :server_down, :break_next_query, :fail_next_query
+  attr_accessor :server_down, :break_next_query, :fail_next_query, :in_hot_standby, :role_after_reset
 
-  def initialize
+  def initialize(in_hot_standby: "off")
     @resets = 0
     @reset_attempts = 0
     @closed_by_server = false
     @bad = false
     @finished = false
+    @in_hot_standby = in_hot_standby
+    @role_after_reset = in_hot_standby
   end
+
+  def parameter_status(name) = name == "in_hot_standby" ? @in_hot_standby : nil
 
   def finished? = @finished
 
@@ -48,6 +56,7 @@ class FakePgConn
     @finished = false
     @closed_by_server = false
     @bad = false
+    @in_hot_standby = role_after_reset
   end
 
   def exec(_sql)
@@ -160,6 +169,49 @@ class PgPoolTest < Minitest::Test
     first, second = waits.pop, waits.pop
     assert_operator first, :<, 0.01 # the holder found the connection free
     assert_operator second, :>=, 0.04 # this caller waited for the holder to finish
+  end
+
+  # After a failover, the read pool's connections are on the promoted node, the new
+  # primary. They move back to a standby as soon as there is one.
+  def test_a_read_pool_leaves_a_standby_that_was_promoted
+    conn = FakePgConn.new(in_hot_standby: "on")
+    pool = PgPool.new("postgres://test", size: 1, prefer_standby: true, connect: ->(_url) { conn })
+    pool.with { |c| c.exec("SELECT 1") }
+    assert_equal 0, conn.resets # on a standby: stays
+
+    conn.in_hot_standby = "off" # its server was promoted
+    conn.role_after_reset = "on" # and the other node is a standby now
+    pool.with { |c| assert_equal "on", c.parameter_status("in_hot_standby") }
+    assert_equal 1, conn.resets
+  end
+
+  # No standby to move to: one reconnect, then RECHECK seconds on the primary
+  # before the next try, not a reconnect for every query.
+  def test_with_no_standby_a_read_pool_stays_on_the_primary_and_looks_again_later
+    now = 0.0
+    conn = FakePgConn.new(in_hot_standby: "off")
+    pool = PgPool.new("postgres://test", size: 1, prefer_standby: true, recheck: 5,
+                                         clock: -> { now }, connect: ->(_url) { conn })
+    pool.with { }
+    pool.with { }
+    now = 4.9
+    pool.with { }
+    assert_equal 1, conn.resets
+
+    now = 5.0
+    conn.role_after_reset = "on" # the standby is back
+    pool.with { }
+    assert_equal 2, conn.resets
+    now = 20.0
+    pool.with { }
+    assert_equal 2, conn.resets # on a standby: no more reconnects
+  end
+
+  def test_a_pool_for_writes_stays_on_the_primary
+    conn = FakePgConn.new(in_hot_standby: "off")
+    pool = PgPool.new("postgres://test", size: 1, connect: ->(_url) { conn })
+    3.times { pool.with { } }
+    assert_equal 0, conn.resets
   end
 
   def test_cannot_open_a_new_connection

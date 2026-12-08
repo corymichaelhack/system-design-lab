@@ -134,6 +134,17 @@ On one database (`DB_SHARDS=0`). The shards have no replicas.
 - **If the replica can't be reached, read from the primary.** After 3 failures in a
   row, skip the replica for 5 s, then try it again (a circuit breaker, as for Redis).
   Log once when the circuit opens and once when it closes.
+- **Either node can be the primary**, so both connection strings list both nodes
+  and say which role they want (libpq `target_session_attrs`): `read-write` for
+  `DATABASE_URL`, `prefer-standby` for `DATABASE_REPLICA_URL`. Every reconnect asks
+  again, so after a failover the same settings reach the new primary, with no
+  restart. A client without this feature must find the primary itself, for
+  example by asking each node `SELECT pg_is_in_recovery()`.
+- **Read connections leave a node that was promoted.** A promotion keeps its open
+  connections, so without this every read stays on the new primary. Before using a
+  read connection, check the `in_hot_standby` parameter Postgres reports (14 and
+  later); if it is `off`, reconnect. If that finds no standby, try again after 5 s,
+  not on every read.
 
 ## Sharding
 
@@ -374,8 +385,8 @@ still reaches the origin directly.
 
 | Variable | Example | Meaning |
 | --- | --- | --- |
-| `DATABASE_URL` | `postgres://app:app@db:5432/shortener` | Postgres connection: the one database, with `DB_SHARDS=0` |
-| `DATABASE_REPLICA_URL` | `postgres://app:app@db-replica:5432/shortener` | Read replica connection, with `DB_SHARDS=0` |
+| `DATABASE_URL` | `postgres://app:app@db:5432,db-replica:5432/shortener?target_session_attrs=read-write` | The primary, with `DB_SHARDS=0`: whichever node takes writes |
+| `DATABASE_REPLICA_URL` | `postgres://app:app@db-replica:5432,db:5432/shortener?target_session_attrs=prefer-standby` | Reads, with `DB_SHARDS=0`: the standby, or the primary while there is none |
 | `READ_REPLICA_ENABLED` | `true` | `false` sends lookups to the primary, for before/after load tests |
 | `REDIS_URL` | `redis://cache:6379` | Redis connection |
 | `CODE_STRATEGY` | (unset) | How new links get their codes: `sequence`, `ranges`, `snowflake` or `random` (see [Code generation](#code-generation)). Unset: `sequence` on one database, `random` when sharded |
