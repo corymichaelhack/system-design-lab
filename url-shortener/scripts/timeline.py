@@ -162,3 +162,6 @@ if unlimited:
 print("reads/s and writes/s are successful requests per second; the other request columns are counts per row.")
 print("p99 is nginx's total time for every request in the row: what clients waited.")
 print("pool wait ms is the p99 wait for a free database connection, from the apps' histogram.")
+print("The columns after p99 come from Prometheus. A rate covers the 10 s before its row starts,")
+print("so it trails the request columns by up to 2 rows. A count (misses) covers its row.")
+print("- means no data. How to read a row: EXPERIMENTS.md, \"Read a timeline\".")

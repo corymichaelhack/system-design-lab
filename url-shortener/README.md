@@ -289,64 +289,86 @@ What to say:
 
 ## Architecture
 
-Solid boxes run today, and dashed boxes come later. Dotted arrows show the other
-setup (`DB_SHARDS=0`), files, and monitoring.
-
-By default, the links are on 3 shards (`DB_SHARDS=3`). With `DB_SHARDS=0`, they are
-on one database, `db`, with its standby, `db-replica`. Either of the two can be
-the primary.
+The default setup, in the order that a request travels. Solid arrows carry
+requests. Dotted arrows carry metrics.
 
 ```mermaid
 flowchart TB
-  client([Client<br/>browser or k6])
-  edge["Edge: nginx in place of a CDN<br/>:8081 HTTP, :8443 HTTPS<br/>limits writes per client.<br/>Caches redirects only if<br/>EDGE_CACHE_SECONDS > 0"]
-  lb["Load balancer: nginx, :8080<br/>tries another instance<br/>if a connect fails"]
-
-  subgraph apps ["App instances (any language)"]
-    ruby["Ruby / Sinatra × 3<br/>1 vCPU, 512 MB, 5 threads each"]
-    more["TypeScript, Go, Rust<br/>(later)"]:::later
-  end
-
-  cache[("Redis: cache<br/>cache-aside, 256 MB LRU<br/>rate-limit buckets")]
-  queue[["Redis: queue<br/>clicks stream<br/>noeviction, AOF every 1 s"]]
-  worker["Click worker<br/>batches of up to 1,000,<br/>waits 0.5 s after a part-full one"]
-
-  subgraph shards ["Links by code: DB_SHARDS=3, the default"]
-    s0[("shard-0")]
-    s1[("shard-1")]
-    s2[("shard-2")]
-    s3[("shard-3<br/>joins with add-shard.sh")]
-  end
-
-  subgraph pair ["One database: DB_SHARDS=0"]
-    db[("db<br/>the primary")]
-    replica[("db-replica<br/>its standby, answers reads")]
-  end
-
-  layout[/"runtime/shard-layout<br/>the shards in use,<br/>apps read it every second"/]
-  record[/"runtime/primary<br/>the leader record"/]
-  watcher["scripts/watcher.sh<br/>checks the primary every second.<br/>3 misses: fence, record, promote"]
-  metrics["Prometheus + Grafana<br/>:9090, :3000"]
+  client(["Client: a browser or k6"])
+  edge["Edge: nginx in place of a CDN<br/>limits writes per client.<br/>Caches redirects only if<br/>EDGE_CACHE_SECONDS > 0"]
+  lb["Load balancer: nginx<br/>tries another app after<br/>an error or a timeout"]
+  apps["App instances: Ruby × 3<br/>1 vCPU each, no state"]
+  cache[("Redis: cache<br/>links read lately, 256 MB")]
+  shards[("Postgres × 3 shards<br/>each has the links for some codes")]
+  queue[["Redis: queue<br/>one event per click"]]
+  worker["Click worker<br/>counts clicks in batches"]
+  metrics["Prometheus + Grafana<br/>metrics and dashboards"]
 
   client -- "through the edge" --> edge
-  edge -- "misses, with the client<br/>in X-Forwarded-For" --> lb
-  client -- "direct" --> lb
+  edge -- "what it does not answer" --> lb
+  client -- "or direct" --> lb
   lb --> apps
-  apps -- "~4,000 reads/s GET /code,<br/>rate limit per IP on writes" --> cache
-  apps -- "cache misses and ~40 writes/s:<br/>the code's shard (hash ring)" --> shards
-  apps -. "DB_SHARDS=0: writes to the primary,<br/>misses to the standby" .-> pair
-  apps -. "follows" .-> layout
-  apps -- "XADD per redirect" --> queue
-  worker -- "XREADGROUP, XACKDEL" --> queue
-  worker -- "one upsert per shard per batch" --> shards
-  db -- "WAL streaming (async)" --> replica
-  watcher -- "fence (docker kill), promote" --> pair
-  watcher -- "writes" --> record
-  record -. "start script: primary or standby" .-> pair
-  metrics -. "scrapes the apps, the worker,<br/>the queue, db and db-replica" .-> apps
-
-  classDef later stroke-dasharray: 5 5
+  apps -- "1: look up the code" --> cache
+  apps -- "2: after a miss, and for each write" --> shards
+  apps -- "3: one event per redirect" --> queue
+  worker -- "reads the events" --> queue
+  worker -- "adds the counts" --> shards
+  metrics -. "scrapes" .-> apps
 ```
+
+The two diagrams that follow add the file names and the scripts.
+
+### The shards in detail
+
+A hash ring picks each code's shard. A fourth shard can join while the lab serves
+traffic ([adding a shard](#adding-a-fourth-shard-while-serving)).
+
+```mermaid
+flowchart LR
+  apps["App instances"]
+  ring["Hash ring<br/>MD5 of the code picks a shard"]
+  s0[("shard-0")]
+  s1[("shard-1")]
+  s2[("shard-2")]
+  s3[("shard-3")]
+  layout[/"runtime/shard-layout<br/>the shards in use"/]
+
+  apps --> ring
+  ring --> s0
+  ring --> s1
+  ring --> s2
+  ring -. "after scripts/add-shard.sh" .-> s3
+  apps -. "read it every second" .-> layout
+```
+
+`DB_SHARDS=3` is the default. The shards have no standby yet.
+
+### Failover in detail (one database)
+
+With `DB_SHARDS=0`, the links are on one database with a standby. Either node can be
+the primary. The leader record says which one it is.
+
+```mermaid
+flowchart LR
+  apps["App instances"]
+  db[("db<br/>the primary")]
+  replica[("db-replica<br/>the standby,<br/>answers reads")]
+  watcher["scripts/watcher.sh"]
+  record[/"runtime/primary<br/>the leader record"/]
+
+  apps -- "writes" --> db
+  apps -- "cache misses:<br/>the standby first" --> replica
+  db -- "WAL, streamed (async)" --> replica
+  watcher -- "checks every second.<br/>After 3 misses: docker kill" --> db
+  watcher -- "promotes" --> replica
+  watcher -- "names the new primary" --> record
+  record -. "read by each node's<br/>start script" .-> db
+  record -.-> replica
+```
+
+After a failover, the roles swap: `db-replica` is the primary, and `db` becomes its
+standby when it starts again. The [failover flow](#request-flows) shows the steps
+in order.
 
 ### Request flows
 
@@ -769,6 +791,8 @@ What broke on the way:
 2,000 reads/s for 90 s; `docker compose stop cache` at 30 s, `docker compose start cache`
 at 60 s. Run twice: first with no fallback, then with a fallback to Postgres behind a
 circuit breaker ([circuit_breaker.rb](apps/ruby/lib/circuit_breaker.rb)).
+The same fault as an experiment's timeline, before and after the fix, with how to
+read each column: [Read a timeline](EXPERIMENTS.md#read-a-timeline).
 
 | | No fallback | Fallback + circuit breaker |
 | --- | --- | --- |

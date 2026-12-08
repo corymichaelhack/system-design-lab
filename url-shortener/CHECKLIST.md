@@ -267,6 +267,8 @@ first three weekends didn't touch, most important first.
   - Learner review by a Codex agent, batch 1 of 3: requirements as goals with their
     caveats, the sums behind the 100-times counts, the steps before a first experiment,
     panel hints that follow the setup, and about 25 terms defined
+  - Batch 2 of 3: three small diagrams in place of one crowded one, and a worked example
+    of the timeline (`stop-redis` before and after the fix, rerun on one database)
 
 Smaller versions are enough:
 

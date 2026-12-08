@@ -52,33 +52,94 @@ k6's PASS/FAIL verdict is about the load test's targets (every request succeeds,
 under 100 ms), not about the experiment. `stop-primary` shows FAIL because writes are
 meant to get 503 while the primary is down. Read the timeline and the totals.
 
-Every experiment below was last run end to end with this script on December 6, 2026,
-on one database. Since December 7 the links are on 3 shards by default. The
-experiments on the Postgres primary and its replica (`restart-primary`,
-`stop-primary`, `stop-replica`, `lock-writes`, `failover`) still run on one database by
-themselves (`DB_SHARDS=0`), and so do `code-generation.sh`, `click-batching.sh` and
-`cpu-per-request.sh`, which measure it: their results still compare. The others now
-run on the shards; pass `DB_SHARDS=0` to repeat them as measured. `stop-shard` is
-the shards' own. Since December 8 either node can be the primary: these experiments
-act on the node that `runtime/primary` names, and on the other as its standby.
+Which setup the results come from:
+
+- Most results were measured on one database (`DB_SHARDS=0`), before 3 shards became
+  the default on December 7, 2026. With no setting, they now run on the shards. To
+  repeat one as measured, pass `DB_SHARDS=0`.
+- Some always use one database: `restart-primary`, `stop-primary`, `stop-replica`,
+  `lock-writes`, `failover`, and the scripts `code-generation.sh`,
+  `click-batching.sh` and `cpu-per-request.sh`. Their results still compare.
+- `stop-shard` needs the shards.
+- Either node can be the primary (since December 8). The experiments act on the node
+  that `runtime/primary` names.
 
 ## See it
 
 - **Grafana** (http://localhost:3000): every fault is marked on every panel, a red
   line when it starts and a shaded band while it lasts (the "Experiments" annotation
   layer, tag `experiment`). The script prints a link to exactly that time window.
-- **The timeline** ([scripts/timeline.py](scripts/timeline.py)): what users saw, from
-  nginx's access log (successes, errors including the 502s the apps never see,
-  requests nginx retried on another instance, p99), next to what happened inside,
-  from Prometheus (cache hit rate, exact cache misses, transactions per second on each
-  Postgres server, app instances up, the busiest instance's CPU, the p99 wait for a
-  database connection). Below the totals it says when Redis refused cache writes or
+- **The timeline** ([scripts/timeline.py](scripts/timeline.py), and
+  [how to read it](#read-a-timeline)): what users saw, from nginx's access log. That
+  is successes, errors (with the 502s the apps never see), requests nginx retried on
+  another instance, and p99. Next to it is what happened inside, from Prometheus:
+  cache hit rate, exact cache misses, transactions per second on each Postgres
+  server, app instances up, the busiest instance's CPU, and the p99 wait for a
+  database connection. Below the totals it says when Redis refused cache writes or
   the rate limiter couldn't use Redis, which the columns alone don't show.
 - **The control panel** (`python3 panel/server.py`, then http://localhost:8090): the
   architecture as a diagram. Click Redis, a Postgres server or an app instance to stop,
   start, empty or kill it, with live charts of what users see. The same faults as here,
   by hand: use the panel to explore, and this script for numbers you can compare.
   Ctrl-C puts normal settings back.
+
+## Read a timeline
+
+A worked example: `stop-redis` on one database, before and after the fix. Each row is
+5 s. Redis stops at 30 s and starts again at 60 s. These are 7 of the columns.
+
+**Before the fix.** The app from commit `483718d`, with no fallback, on December 6, 2026:
+
+```
+ t(s)  reads/s  read errs  p99 ms  hit %  primary tx/s  replica tx/s
+   25     2000          0       1    100            44             6
+   30      162       2739    2405    100            47             6  <- FAULT: Stop Redis
+   35        0       3396    3014    100            37             6
+   40        0       3353    3116    nan            24             6
+   60     2077        709    3167      0            42             6  <- recovered
+   65     2000          0       1      3           403             6
+```
+
+**After the fix.** The app from commit `17dfe87`, with a fallback to Postgres, on
+December 8, 2026 (`DB_SHARDS=0 ./scripts/experiment.sh stop-redis`):
+
+```
+ t(s)  reads/s  read errs  p99 ms  hit %  primary tx/s  replica tx/s
+   25     2000          0       2    100            53             6
+   30     2000          0       5    100            49             6  <- FAULT: Stop Redis
+   35     2000          0       3     77            46          8.20
+   40     2000          0       2      0            54          1871
+   60     2000          0       5      0            53          2044  <- recovered
+   70     1998          0       2   0.94            49          1790
+```
+
+How to read a row:
+
+- `reads/s` counts successful reads per second. `read errs` counts failed reads in the
+  whole row (5 s).
+- `p99 ms` is the 99th percentile of what clients waited, from nginx's log: 99 of
+  100 requests in the row finished faster.
+- The columns after `p99 ms` come from Prometheus. A rate (`hit %`, `tx/s`) covers
+  the 10 s before its row starts. So it trails the request columns by up to 2 rows.
+  Two columns not shown here differ: `apps up` is the value at the row's start, and
+  `misses` counts the whole row.
+- `-` means no data. Older runs print `nan`. Before the fix, row 40 has no hit
+  rate because the app counted no cache lookups.
+
+Row 30 before the fix, with all four together: 162 good reads per second, and 2,739
+failed reads in the 5 s. 99% of requests finished within 2,405 ms. The hit rate is
+100 because it covers the 10 s before Redis stopped.
+
+Compare three columns, before, during and after the fault:
+
+| Column | The question | Before the fix | After the fix |
+| --- | --- | --- | --- |
+| `read errs` | Did users see errors? | Yes, from 30 s to 60 s | No |
+| `p99 ms` | Did users wait? | 3 s | 2-5 ms |
+| Postgres tx/s | Where did the reads go? | Nowhere: they failed | The standby: 6 to ~2,000 tx/s |
+
+After Redis starts again, it is empty, so the hit rate climbs slowly: 0.94% at 70 s.
+Each read of a code refills one key.
 
 ## Two kinds of "take it out"
 
@@ -116,7 +177,7 @@ stay in history: keeping a buggy path alive behind a switch costs more than a ch
 | CPU per request, 1 vs. 3 instances | Why do 3 instances give 1.8×, not 3×? | `RUBY_REPLICAS=1 RATE=2000 ./scripts/cpu-per-request.sh`, then `./scripts/cpu-per-request.sh` (3 at 6,000), then `RUBY_REPLICAS=1 RATE=2000 BURN=4 ...` | Competition for the Mac's cores: 4 busy loops alone took Ruby from 273 to 366 µs per request (3 instances: 456). Not churn: `keepalive 256` changed nothing | [Why 1.8x](README.md#why-3-instances-gave-18x-not-3x) |
 | Cache on vs. off | What does Redis buy us? | `RATE=5000 READ_REPLICA_ENABLED=false CACHE_ENABLED=false ./scripts/experiment.sh none` vs. the same with the cache on (measured before the replica existed) | Postgres 77% → 6% CPU at 5,000 req/s; same ceiling (the app is the limit) | [Cache-aside](README.md#cache-aside-3-ruby-instances-cache-off-vs-on) |
 | Replica on vs. off | What does the replica buy us? | `RATE=6000 CACHE_ENABLED=false READ_REPLICA_ENABLED=false ./scripts/experiment.sh none` vs. the same with the replica on | Primary 64% → 2% CPU at 6,000 req/s; replica 63% | [Read replica](README.md#read-replica-3-ruby-instances-cache-off-replica-off-vs-on) |
-| `stop-redis` | Does the app fall back to Postgres? | `./scripts/experiment.sh stop-redis` | Before the fix: every read failed, p99 3 s. After: 0 errors; the replica took ~2,100 tx/s while Redis was down | [Stop Redis](README.md#break-it-stop-redis-mid-test) |
+| `stop-redis` | Does the app fall back to Postgres? | `DB_SHARDS=0 ./scripts/experiment.sh stop-redis` (as measured; with no setting it runs on the shards) | One database. Before the fix: every read failed, p99 3 s. After: 0 errors; the standby took ~2,000 tx/s while Redis was down | [Stop Redis](README.md#break-it-stop-redis-mid-test), [Read a timeline](#read-a-timeline) |
 | `flush-redis` | How long until a cold cache recovers? | `./scripts/experiment.sh flush-redis` | p99 stayed under 1 ms; Postgres absorbed every miss | [Cold cache](README.md#break-it-stop-redis-mid-test) |
 | `restart-primary`, `stop-primary` | Do writes recover without restarting the apps? | `./scripts/experiment.sh restart-primary` | Before the fix: never. After: 3 failed writes; first success 55–63 ms after Postgres was ready | [Restart Postgres](README.md#break-it-restart-postgres-mid-test) |
 | `stop-replica` | Do reads move to the primary? | `./scripts/experiment.sh stop-replica` | Before the fix: every read failed. After: 0 of 181,802 failed | [Restart Postgres](README.md#break-it-restart-postgres-mid-test) |

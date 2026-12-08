@@ -94,6 +94,14 @@ the sum behind each count. EXPERIMENTS.md lists the steps before a first run. Th
 panel's Redis hints follow the setup. About 25 terms got a definition. A second
 Codex agent then checked the fixes, and its findings are fixed too.
 
+Learner review, batch 2 of 3: the diagrams and the timeline. The overview diagram
+showed both database setups at once. It is now three small ones: the default
+request path, the shards in detail, and failover in detail. EXPERIMENTS.md has a
+worked example of the timeline: `stop-redis` before and after the fix, both on one
+database. Today's run had 0 errors, and the standby went from 6 to ~2,000 tx/s
+while Redis was down. It also explains why the Prometheus columns trail by up to
+2 rows.
+
 ## What runs now
 
 | Piece | Where | What it does |
@@ -534,6 +542,8 @@ The disk's flush (`pg_test_fsync`, `fdatasync`): 62-69 µs.
 | `insert-ceiling.sh` printed its numbers, then exited 255. The next run exited 1 with no flush line | `grep -m1` closed the pipe early, and `pipefail` failed the script. `docker exec` doesn't stop a process whose client went away, so most likely the first `pg_test_fsync` ran on and deleted the file that the second one used | Read the whole output before grep. Give each run its own test file |
 | The requirements said "Never lose a link that it confirmed" | The lab lost 15 confirmed links in a failover test. The line said what the design wants, not what it does | A goal is not a fact. Say which goals the lab meets, and where it falls short |
 | The panel's "Stop Redis" hint said the replica's transactions jump | The hint was written before the shards became the default | A hint goes stale with a default, like a diagram. The hint now comes from the setting |
+| A learner read a saved `stop-redis` run with every read failing as today's result | It was the old app (`483718d`), run 13 minutes after the fixed one, and nothing on the page said so. Saved runs are git-ignored, so the docs could not link them anyway | Label a before and after with the commit and the setup, and quote the rows in the docs |
+| The timeline showed a 100% hit rate in the row where Redis stopped | The Prometheus columns are rates over the 10 s before the row starts | Say what window each column covers. A rate trails the counts by up to 2 rows |
 
 ## Interview questions this weekend answers
 
