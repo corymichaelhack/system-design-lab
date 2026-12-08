@@ -141,6 +141,28 @@ Compare three columns, before, during and after the fault:
 After Redis starts again, it is empty, so the hit rate climbs slowly: 0.94% at 70 s.
 Each read of a code refills one key.
 
+## Read the dashboard
+
+Grafana (http://localhost:3000) shows the same fault from inside the system. Run
+`DB_SHARDS=0 ./scripts/experiment.sh stop-redis`, open the link that the script
+prints, and look in this order:
+
+1. **The fault marker.** A red line on every chart marks the start, and a shaded
+   band lasts until the recovery.
+2. **Cache hit rate.** It falls to 0 inside the band, and climbs slowly after it.
+3. **Cache lookups by result.** `unavailable` replaces `hit`: the apps could not
+   reach Redis, so they read Postgres.
+4. **Postgres transactions per second, by node and role.** The standby jumps from a few to ~2,000.
+   The shards have no exporter, so this chart shows only `db` and `db-replica`.
+   That is why this run uses `DB_SHARDS=0`. The control panel shows each shard's
+   transactions.
+5. **Responses by status** and **5xx error share.** No 5xx: users got their
+   redirects.
+
+One trap: **Redirect latency inside the app** stays low even when users wait. It
+starts when the app gets the request, so it leaves out the time in nginx's queue.
+For what users waited, read `p99 ms` in the [timeline](#read-a-timeline).
+
 ## Two kinds of "take it out"
 
 | Question | Command |

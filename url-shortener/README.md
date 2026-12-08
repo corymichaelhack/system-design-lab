@@ -35,8 +35,8 @@ Not in scope: user accounts, custom codes, and changes to a link.
 
 These are the goals. Two of them need a caveat in your answer:
 
-- **Confirmed links.** In one failover test, the standby was 5 s behind, and the
-  failover lost links. Making each write wait for the standby kept them, but at a
+- **Confirmed links.** In one failover test, the standby (the copy that takes over
+  from the primary database) was 5 s behind, and the failover lost links. Making each write wait for the standby kept them, but at a
   cost ([Failover](#failover)).
 - **Guessing.** Random codes meet the goal: a stranger cannot count from one code to
   the next. But they do not make a link private. Anyone with the code can open it.
@@ -234,9 +234,10 @@ What to say:
 
 - **Do the cheapest thing first: stop requests early.** A CDN answers most redirects
   near the user, so they never get to the servers.
-- **Shard because of the time to copy, not the writes.** One Postgres here took
-  9,300 inserts per second on one connection, and 65,000 on 32. That is 5 times the
-  peak. But this laptop's disk flushes in 0.07 ms, and a server disk is slower.
+- **Shard because of the time to copy, not the writes.** The peak at 100 times is
+  12,000 writes per second. One Postgres here took 65,000 inserts per second on 32
+  connections, 5 times that peak. On one connection it took 9,300, less than the
+  peak. And this laptop's disk flushes in 0.07 ms, but a server disk is slower.
 - **With many machines, failures are normal.** Failover must be automatic, and the
   decision must not depend on one machine.
 
@@ -614,22 +615,39 @@ python3 panel/server.py      # from url-shortener/; then open http://localhost:8
 # From the repo root: python3 url-shortener/panel/server.py
 ```
 
-The architecture as a diagram, with what users see updating every second. Start
-some load, then click a box: stop Redis, stop a shard, kill an app instance.
-The design switches change the setup (cache off, a smaller DB pool, a 3 MB cache),
-and "Which codes" sends 90% of reads to 1% of the codes. "Links on" switches
-between 3 shards (the default; each box shows its transactions/s and links) and one
-database with its replica. During `./scripts/add-shard.sh` the diagram follows the
-layout file, shard-3 included. "Codes" switches `CODE_STRATEGY`: shards take only
-random codes, so the others need one database first. There, click the Postgres
-primary for its newest codes and "Scan for links"
-([code generation](#code-generation-four-ways-to-make-a-code)). The two Postgres
-boxes follow the leader record: the top one is the primary, whichever node that is.
-Click it to kill it, switch over, or start the watcher, which then fails over by
-itself ([failover in the panel](#failover-in-the-experiments-the-panel-and-the-dashboard)). Redis turns
-amber when it's up but refusing writes (out of memory). Every action is also
-marked on the Grafana dashboard. Ctrl-C stops the load and puts normal settings and
-every service back.
+The panel draws the architecture, with what users see updating every second.
+
+A first tour, about 3 minutes. It shows what happens when the cache dies:
+
+1. Open http://localhost:8090 and click **Warm cache**. Every code is then in Redis.
+2. Set **Reads per second** to 2000 and click **Start load**.
+3. Under **Last 3 minutes**, find three charts: errors, cache hit rate, and Postgres
+   transactions/s.
+4. Click the **Redis** box, then **Stop Redis**.
+5. Watch for 30 s. Errors stay at 0, and the hit rate falls to 0. The shards'
+   transactions jump, because they now answer every read.
+6. Click **Redis** again, then **Start Redis**. Redis comes back empty, so the hit
+   rate climbs slowly.
+7. Click **Stop load**. Then press Ctrl-C in the terminal. The panel puts normal
+   settings and every service back.
+
+The same fault on the Grafana dashboard: [Read the dashboard](EXPERIMENTS.md#read-the-dashboard).
+
+What else the panel does:
+
+- Click any box to break it: stop a shard, or kill an app instance.
+- The **Design** switches change the setup: cache off, a smaller DB pool, a 3 MB
+  cache. **Which codes** sends 90% of reads to 1% of the codes.
+- **Links on** switches between 3 shards (the default) and one database with its
+  standby. During `./scripts/add-shard.sh`, the diagram shows shard-3 too.
+- **Codes** switches `CODE_STRATEGY`. Shards take only random codes, so the others
+  need one database. There, click the Postgres primary for its newest codes and
+  **Scan for links** ([code generation](#code-generation-four-ways-to-make-a-code)).
+- The two Postgres boxes follow the leader record: the top one is the primary.
+  Click it to kill it, switch over, or start the watcher, which then fails over by
+  itself ([failover in the panel](#failover-in-the-experiments-the-panel-and-the-dashboard)).
+- Redis turns amber when it is up but refuses writes (out of memory).
+- Every action is marked on the Grafana dashboard.
 
 It's a small local server (Python standard library only) that runs a fixed list of
 Docker commands. It listens on 127.0.0.1 only, and it refuses requests from other
@@ -646,6 +664,9 @@ same Mac through nginx on :8080. Mix: 100 reads per write. Pass = read p99 under
 100 ms, write p99 under 200 ms, errors under 1%. Numbers compare one setup with
 another; they aren't absolute capacity.
 
+Each result starts with a short summary: its question, setup, result and lesson.
+The details are folded below it.
+
 Current load tests also require every response-status check to pass. Run
 `./scripts/smoke.sh http://localhost:8080` first for the API contract checks.
 
@@ -658,6 +679,14 @@ k6 sends every request from one IP, so turn the rate limiter off first
 find the new instances); `ceiling.sh` refuses to start while it's on.
 
 ### Baseline: 1 Ruby instance (1 vCPU), no cache
+
+- **Question:** How many reads per second can one app instance serve?
+- **Setup:** 1 Ruby instance with 1 vCPU, no cache, reads from 1,000 to 4,000 per second.
+- **Result:** About 3,300 reads/s. At 3,500, p99 was 111 ms (a fail). Postgres never passed 24% CPU.
+- **Lesson:** The app's single core is the limit. Past the ceiling, nothing errors: requests queue, and latency explodes.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 | Reads/s asked | Achieved req/s | p50 ms | p95 ms | p99 ms | Errors | Ruby CPU | Postgres CPU | Verdict |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -673,7 +702,17 @@ Postgres never passes 24% CPU. Past the ceiling, nothing errors: requests queue,
 so latency explodes (p50 goes from 0.6 ms to 353 ms) and k6 drops 3,301 requests it
 couldn't start on time.
 
+</details>
+
 ### Scale out: 3 Ruby instances (1 vCPU each), no cache
+
+- **Question:** Do 3 app instances serve 3 times the reads?
+- **Setup:** 3 Ruby instances with 1 vCPU each, no cache, reads from 3,000 to 8,000 per second.
+- **Result:** About 6,000 reads/s: 1.8 times one instance, not 3 times.
+- **Lesson:** The instances share the laptop's cores, so each request costs more CPU. nginx first needed `worker_connections` raised from 1024 to 8,192.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 | Reads/s asked | Achieved req/s | p50 ms | p95 ms | p99 ms | Errors | Ruby CPU (each) | Postgres CPU | Verdict |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -706,7 +745,17 @@ What broke on the way:
   would compete with the apps for CPU ([Why 3 instances gave 1.8x](#why-3-instances-gave-18x-not-3x)).
   Deferred until an implementation is fast enough to need it.
 
+</details>
+
 ### Why 3 instances gave 1.8x, not 3x
+
+- **Question:** Why did each request cost about twice the CPU with 3 instances?
+- **Setup:** Fixed rates for 60 s, CPU per request from `scripts/cpu-per-request.sh`, with and without busy loops on other cores.
+- **Result:** 4 busy loops took Ruby from 273 to 366 µs per request. `keepalive 256`, which ended the connection churn, changed nothing: 471 µs against 456-466.
+- **Lesson:** The cause is competition for the Mac's cores, not connection churn. In the cloud this is a noisy neighbour. The ceilings here compare setups. They do not give capacity.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 With three instances each request cost about twice the CPU. Two suspects: nginx
 opening and closing connections to the apps (churn), or the apps competing with
@@ -756,7 +805,17 @@ balancer and the database, so each request costs more as the machine gets busier
 In the cloud the same thing is called a noisy neighbour: VMs sharing a host. The
 ceilings in this README compare setups on this Mac; they aren't capacity.
 
+</details>
+
 ### Cache-aside: 3 Ruby instances, cache off vs. on
+
+- **Question:** What does a Redis cache in front of Postgres give?
+- **Setup:** 3 instances, the cache off and then on, 3,000 to 5,000 reads/s, a hit rate of 99% or more.
+- **Result:** Postgres CPU fell from 77% to 6% at 5,000 requests/s. The ceiling did not move.
+- **Lesson:** The app's CPU is still the limit. The cache gives the database headroom: its load no longer grows with read traffic.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 Both runs back to back in one session, each after a restart, a Redis flush and a
 30 s warm-up at 3,000 req/s. Hit rate during the runs: 99%+ (100k seeded codes,
@@ -786,7 +845,17 @@ What broke on the way:
   also failed at 3,000. A fair A/B (same session, same warm-up) showed no difference.
   The errors were k6 hitting the macOS connection limit once latency exploded.
 
+</details>
+
 ### Break it: stop Redis mid-test
+
+- **Question:** What do users see when Redis stops?
+- **Setup:** 2,000 reads/s for 90 s, with Redis stopped from 30 s to 60 s. One run had no fallback. The other fell back to Postgres behind a circuit breaker.
+- **Result:** No fallback: 16.1% errors and p99 2,929 ms. With the fallback: 0% errors and p99 1.8 ms.
+- **Lesson:** A cache must be optional. Without a fallback, a cache outage was a full outage, and 479 writes reported as failed were saved.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 2,000 reads/s for 90 s; `docker compose stop cache` at 30 s, `docker compose start cache`
 at 60 s. Run twice: first with no fallback, then with a fallback to Postgres behind a
@@ -832,7 +901,17 @@ skewed toward a few popular links, so a real cache would refill much faster. Nea
 ceiling a cold cache would hurt more: a miss costs three round trips (`GET`, `SELECT`,
 `SET`) against one for a hit. Not measured yet.
 
+</details>
+
 ### Read replica: 3 Ruby instances, cache off, replica off vs. on
+
+- **Question:** What does a read replica give?
+- **Setup:** 3 instances, the cache off, the replica off and then on, 3,000 to 6,000 reads/s.
+- **Result:** Primary CPU fell from 64% to 2% at 6,000 requests/s. The replica did the same work itself (63%).
+- **Lesson:** The ceiling stayed at ~6,000 requests/s, because the app is the limit. The replica gives reads room to grow, but its reads are a few milliseconds late.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 Cache off, so every read reaches Postgres and the replica's effect is visible. Back to
 back, each after a restart and a 30 s warm-up, on a quieter host than the cache runs.
@@ -876,7 +955,17 @@ What broke on the way:
   containers at once, so for ~5 s nginx found no upstream and returned 502s. A rolling
   deploy (one instance at a time) avoids that; it comes with Kubernetes in Weekend 4.
 
+</details>
+
 ### Break it: restart Postgres mid-test
+
+- **Question:** Do the apps recover by themselves when Postgres restarts?
+- **Setup:** 2,000 reads/s and 20 writes/s. At 30 s, one Postgres server restarts or stops for 10 s.
+- **Result:** Before the fix, ~1,200 writes failed until the apps restarted. After it, 3 writes failed (503), and writes worked 63 ms after Postgres was ready.
+- **Lesson:** A connection pool must find dead connections and connect again. `/healthz` stays a liveness check, so a database outage does not mark every app unhealthy.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 2,000 reads/s plus 20 writes/s for 90 s, cache on unless noted. At 30 s, one Postgres
 server is restarted (`docker compose restart`, back in under a second) or stopped for
@@ -929,7 +1018,17 @@ Found on the way:
 - **k6 rounded 3 failures to "0.00%"** and still failed the run (the status-check
   threshold allows none). Its summary now prints counts too: `0.00% (3 of 181,802)`.
 
+</details>
+
 ### Rate limiting: one client floods `POST /shorten`
+
+- **Question:** Does one client that floods `POST /shorten` hurt other users?
+- **Setup:** 2,000 reads/s from normal users and one client's flood for 60 s. The limiter off, then on: a burst of 30, then 30 a minute per IP.
+- **Result:** At 3,000 writes/s with no limiter: readers' p99 1,394 ms and 170,644 junk links. With the limiter: p99 26 ms and 59 links.
+- **Lesson:** A limit for each client protects everyone. But a 429 is not free: the refusals used 77% of the apps' CPU, so real systems also limit at the edge.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 2,000 reads/s from normal users plus a flood of writes from one client for 60 s
 ([load/abuse.js](load/abuse.js)), the rate limiter off, then on. The limit: a burst of
@@ -969,7 +1068,17 @@ Checked on the way:
 
 The flood's 290,866 junk links were deleted afterwards.
 
+</details>
+
 ### Break it: kill one app instance
+
+- **Question:** How many requests fail when an app instance dies?
+- **Setup:** One of 3 instances killed at 30 s and started at 60 s, at 2,000, 5,000 and 6,000 reads/s.
+- **Result:** 0 failed requests at every rate. At 6,000, the two survivors were overloaded: p99 1,331 ms.
+- **Lesson:** nginx retries on another instance, so no request fails. But the survivors need room: to lose 1 of N, run each below (N−1)/N at peak.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 `./scripts/experiment.sh kill-app`: `docker kill` one of the three app instances at
 30 s, `docker start` it at 60 s, with a fully warm cache. Request numbers are from
@@ -1004,7 +1113,17 @@ fallback (`RUBY_SRC`, see [EXPERIMENTS.md](EXPERIMENTS.md#old-code-rerun-an-expe
 gave 14.5% errors, p99 3.1 s and 38,564 requests k6 couldn't start, against 16.1%,
 2.9 s and 35,920 originally. On today's code: 0 errors, p99 1.6 ms.
 
+</details>
+
 ### Break it: a database pool smaller than the thread count
+
+- **Question:** What happens when an instance has fewer database connections than threads?
+- **Setup:** 5 threads per instance, the cache off, `DB_POOL` of 5, 2 and 1, at 4,000 and 5,000 reads/s.
+- **Result:** With 1 connection, p99 was 26 ms at 4,000 reads/s and 1,823 ms at 5,000.
+- **Lesson:** The cliff is sharp. Size the pool with Little's law: connections ≥ queries/s × the time each query holds one, plus headroom.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 Each instance runs 5 Puma threads, and `DB_POOL` sets how many of them can hold a
 Postgres connection at once. The cache is off, so every read needs a replica
@@ -1049,7 +1168,17 @@ holds one, plus headroom. All the pools together must stay under Postgres's
 instances it would be 1,000, which is why large deployments put a pooler such as
 PgBouncer between the apps and Postgres.
 
+</details>
+
 ### Hot keys: 90% of reads to 1% of codes
+
+- **Question:** How does the spread of reads change the cache hit rate?
+- **Setup:** 2,000 reads/s and a 3 MB cache with room for ~8,500 of 100,000 codes. Reads even, then 90% of reads to 1% of codes.
+- **Result:** 8% hits with even reads, 91% with hot keys. The replica's work fell from ~1,800 to ~190 transactions/s.
+- **Lesson:** Size a cache from the working set, not the whole dataset. A hot key that expired caused about one extra query per expiry, not a stampede.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 `HOT_SHARE=90` sends 90% of reads to the first 1,000 codes (1%); the other 10% pick
 from all 100,000.
@@ -1118,7 +1247,17 @@ timeline prints both totals when they aren't 0, the control panel turns Redis am
 ("refusing writes") and shows its memory use against its limit, and Grafana has a
 "Cache writes after a miss" panel.
 
+</details>
+
 ### Click tracking: a queue, a worker, and batches that don't form by themselves
+
+- **Question:** Does a queue take the click writes off Postgres?
+- **Setup:** 3,000 redirects/s for 30 s, a Redis Stream and one worker, measured with `./scripts/click-batching.sh`.
+- **Result:** With no wait: 52,230 commits for 90,001 clicks. With a 0.5 s wait after a part-full batch: 116 commits.
+- **Lesson:** A queue makes batches only when the worker falls behind. Wait a moment after a part-full batch (`CLICK_LINGER`, like Kafka's `linger.ms`).
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 Each redirect adds one event to a Redis Stream on its own Redis (`queue`), and the click
 worker adds the events up into Postgres: one upsert per batch of up to 1,000. The
@@ -1159,7 +1298,17 @@ In the runs with the wait, Postgres committed about 2,165 times in all, and only
 of those were the worker's. Most of the rest were k6's 900 new links, two commits each
 (`nextval`, then `INSERT`).
 
+</details>
+
 ### Break it: the click pipeline
+
+- **Question:** Which clicks are lost or counted twice when part of the click pipeline crashes?
+- **Setup:** 2,000 redirects/s for 90 s. One fault at 30 s: kill the worker, crash it in the middle of a batch, or kill the queue's Redis.
+- **Result:** A crash between the commit and the acknowledgment counted 1,000 clicks twice. After the fix: 0. A killed queue Redis lost 0 queued clicks, but 30,052 clicks never got into the queue while it was down.
+- **Lesson:** Save the worker's progress in the same transaction as the counts. Keep the queue on its own Redis with an AOF: the shared Redis lost 107 queued clicks.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 2,000 redirects/s for 90 s, one fault at 30 s. Every run compares the clicks the apps
 queued with the clicks that reached Postgres, after the worker has emptied the stream.
@@ -1216,7 +1365,17 @@ have been ~53,000. The worker recreated the group without a word, so it now logs
 that clicks were lost. The cache also came back empty: hit rate 0, back to 55% by the
 end of the run.
 
+</details>
+
 ### The edge: a second nginx in place of a CDN
+
+- **Question:** What does a second nginx in place of a CDN give, and what does it cost?
+- **Setup:** An edge on `:8081` in front of the load balancer. 3,000 reads/s for 30 s, with redirects cached for 60 s or not cached.
+- **Result:** With 90% of reads on 1% of codes, the edge answered 89.5%, and the apps' CPU fell 85%. But 80,528 clicks were never counted.
+- **Lesson:** Every redirect that the edge answers is a click nobody counts. The origin must believe `X-Forwarded-For` only from the edge, or all clients share one rate limit.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 The edge (`:8081`) passes requests to the origin's load balancer (`:8080`) and, when
 the app allows it, keeps redirects. Everything stays on the laptop: it's nginx, the
@@ -1284,7 +1443,17 @@ varied too much between runs (5 to 36 ms direct) to say more.
   a real CDN, with the origin 100 ms away, waiters would give up before the answer came
   and all go to the origin: the stampede the lock is for.
 
+</details>
+
 #### Rate limiting at the edge
+
+- **Question:** What does refusing a flood at the edge save the apps?
+- **Setup:** 2,000 reads/s and one client's flood of writes for 60 s, to the origin, then through the edge (10 a second per IP, a burst of 50).
+- **Result:** At 6,000 writes/s, readers' p99 was 1,797 ms at the origin and 11.8 ms through the edge. Only 650 flood requests got to the apps.
+- **Lesson:** The apps' limiter stops the links, not the load. A refusal costs ~620 µs of CPU at the origin and ~60 µs at the edge.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 The edge refuses `POST /shorten` past 10 per second per client IP (a burst of 50), with
 a 429 shaped like the app's ([edge/default.conf](edge/default.conf)). That's looser
@@ -1330,7 +1499,17 @@ load test until the switch covered the edge too ([edge/rate-limit/](edge/rate-li
 - Weekend 2 measured 26 ms and 77% CPU for the 3,000 writes/s flood at the origin.
   Since then every redirect also queues a click.
 
+</details>
+
 #### TLS at the edge
+
+- **Question:** What does a TLS handshake cost, with and without keep-alive?
+- **Setup:** 1,000 requests per case, one at a time, to the edge over HTTP and HTTPS, with an ECDSA key and an RSA key.
+- **Result:** With keep-alive, TLS added 7 µs of edge CPU per request. A full handshake cost 399 µs with ECDSA and 819 µs with RSA.
+- **Lesson:** The cost is the handshake, not the encryption. Keep connections open, and use ECDSA keys. Over a network, a new connection also costs round trips.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 The edge also serves HTTPS on `:8443`, HTTP/1.1 like `:8081`, so the two differ only by
 TLS (1.2 or 1.3). Its certificate is self-signed, made by a one-shot `edge-cert` service
@@ -1380,7 +1559,17 @@ the origin; only the connection differs:
   its own connection setup, and the only Python here with modern TLS is x86_64, run
   translated by Rosetta.
 
+</details>
+
 ### Break it: slow dependencies
+
+- **Question:** What happens when a dependency is slow, not down?
+- **Setup:** 2,000 reads/s and 20 writes/s for 90 s. Redis slowed for 30 s, or a table lock held for 30 s, each with the old and the new timeout.
+- **Result:** Slow Redis with a 0.5 s timeout: 27% errors. With 50 ms: 0 errors, p99 2.7 ms. The lock with no statement timeout: 25% errors. With 200 ms: 0.33%.
+- **Lesson:** Slow is worse than dead: no call fails, so the breaker never opens. Set each timeout from the dependency's normal latency.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 A dead dependency fails fast: a stopped Redis refuses connections at once, the breaker
 opens after 3 failures, and users saw 0 errors ([above](#break-it-stop-redis-mid-test)).
@@ -1458,7 +1647,17 @@ each run with the old setting and then the new one:
   concurrent writes per instance (a semaphore, or separate thread pools) protects reads
   whatever the timeout.
 
+</details>
+
 ### Code generation: four ways to make a code
+
+- **Question:** How do four ways to make a code compare?
+- **Setup:** 500 writes/s for 30 s per strategy: sequence, ranges, Snowflake and random. A scanner tries the next 5 numbers after each of 200 known codes.
+- **Result:** All four wrote in ~1 ms at p50. The scanner found a link with 1,000 of 1,000 guesses for sequence and ranges, and 0 for random.
+- **Lesson:** What differs is coordination, not speed. Random 7-character codes need no shared counter, and nobody can walk from one to the next.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 Every code so far was base62 of one Postgres sequence. That's fine on one
 database, but every write asks that one primary for its id, which becomes the
@@ -1554,7 +1753,17 @@ and 0.03% of writes retry at a billion links. Ranges if codes must be as short a
 possible and being walkable is acceptable; Snowflake if ids must sort by time and
 length doesn't matter.
 
+</details>
+
 ### Sharding: which shard holds a code
+
+- **Question:** How many codes move when 3 shards become 4?
+- **Setup:** `scripts/shard_moves.rb` routes 380,001 codes to 3 shards, then to 4, with modulo and with a hash ring. It moves nothing.
+- **Result:** Modulo moved 75.0% of the codes. A ring with 1,000 points per shard moved 25.1%, all to the new shard.
+- **Lesson:** Use a consistent-hash ring with many points per shard. With 1 point per shard, one shard of 3 held 45.1% of the codes.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 One Postgres primary holds every link and takes every write. Sharding splits the
 links across several databases by code, so each holds a part and takes a part of
@@ -1600,7 +1809,17 @@ Where the moving codes go (from the shard in each row, to the shard in each colu
   25.0-25.1%. More points cost a longer table to search: 0.9 µs a lookup, against
   0.5 µs for modulo, where a request takes about 1 ms.
 
+</details>
+
 #### Three shard databases
+
+- **Question:** Does splitting the links over three Postgres databases change what clients wait?
+- **Setup:** 2,000 reads/s with the cache off and 320 writes/s for 30 s. One database, then three shards.
+- **Result:** The read p50 stayed at 0.8 ms. Each shard ran ~780 transactions/s, where one replica ran 2,010.
+- **Lesson:** Sharding moved the work, not the latency. On one laptop the shards share the CPUs. Capacity comes from one machine per shard.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 `DB_SHARDS=3`, the default, puts the links on `shard-0`, `shard-1` and `shard-2`,
 three more Postgres containers, routed by the ring above
@@ -1654,7 +1873,17 @@ p99 ranges are over five runs of each (one run for random codes on one database)
   transactions at most once a second, and an idle one only after 10 s, so the
   script waits 11 s before reading the totals. Without the wait they came up 3-4% short.
 
+</details>
+
 #### One shard down
+
+- **Question:** What fails when one shard of 3 stops?
+- **Setup:** 2,000 reads/s and 20 writes/s, a warm cache, shard-1 stopped from 30 s to 60 s.
+- **Result:** 0 read errors, because the cache answered. 199 writes got 503, about 1 in 3. Click counting stopped on every shard.
+- **Lesson:** One shard down costs a third of the writes, not all of them. Progress saved on each shard made the restart safe: no click was counted twice.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 `./scripts/experiment.sh stop-shard`: 2,000 reads/s and 20 writes/s, the cache warm,
 shard-1 stopped from 30 s to 60 s:
@@ -1677,7 +1906,17 @@ shard-1 stopped from 30 s to 60 s:
   nothing was counted twice. With shard-1 back, the worker counted the 63,189
   waiting clicks in 1.3 s. A stream per shard would have kept the other two counting.
 
+</details>
+
 #### Adding a fourth shard while serving
+
+- **Question:** Can links move from 3 shards to 4 under load, with no errors and no lost click?
+- **Setup:** 1,000 reads/s with the cache off and 110 writes/s for 60 s. The layout changes in steps: move, copy, switch, clean. Three runs per router.
+- **Result:** Ring: 25% of the links moved in 6 s, with 0 errors and all 60,001 clicks counted. Modulo: 75% moved in 8 s.
+- **Lesson:** Change the layout in steps while the apps run. New links get codes that do not move, and the click worker pauses during the copy.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 Changing `DB_SHARDS` and restarting is not enough. Requests fail while the app
 instances start again, and in a rolling restart some instances use 3 shards while
@@ -1750,8 +1989,17 @@ Afterwards: 383,688 links plus every one written during the run (6,601 or 6,602)
   what Vitess and Citus do: copy while writes continue, then replay the changes
   made during the copy, and stop writes only for the final switch.
 
+</details>
 
 ### Failover: either node can be the primary
+
+- **Question:** How can either of the two nodes be the primary?
+- **Setup:** One database (`DB_SHARDS=0`): `db` and `db-replica`, a leader record, and one start script for both nodes.
+- **Result:** The apps follow a new primary with no restart. A new connection costs about 5 ms more when the first node it tries has the wrong role.
+- **Lesson:** The start script is the fence. An old primary runs `pg_rewind` and follows the new one, so two primaries never take writes (split brain).
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 On one database (`DB_SHARDS=0`) the links are on `db`, and `db-replica` streams its
 changes and answers reads. Until now `db-replica` could only follow: when `db` was
@@ -1783,7 +2031,17 @@ down, writes failed until it came back. Now either node can be the primary:
   that `pg_rewind` runs for crash recovery reads only the files (see the
   unplanned failover below).
 
+</details>
+
 #### A planned switchover
+
+- **Question:** How long are writes down when the standby becomes the primary on purpose?
+- **Setup:** 500 reads/s with the cache off and 205 writes/s for 45 s. Two switches per run, three runs.
+- **Result:** No primary for 0.78-0.93 s. Writes down 627-810 ms, 39-140 writes failed, 0 reads failed, and no write was lost.
+- **Lesson:** The safety check is the biggest part of the outage (0.3-0.4 s). After a switch, the reads must move back to the new standby.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 [scripts/switchover.sh](scripts/switchover.sh) swaps the roles with no write lost:
 
@@ -1849,7 +2107,17 @@ that much from run to run.
 - **Every click was counted once.** The worker writes its counts to the primary,
   and in every run the clicks counted equaled the clicks queued.
 
+</details>
+
 #### An unplanned failover: the watcher
+
+- **Question:** How long until the watcher promotes the standby, and what do clients see?
+- **Setup:** The same load. The primary killed, or hung for 2 s or 10 s. The watcher fails over after 3 missed checks, or after 1.
+- **Result:** Killed, with 3 misses: no primary for 3.25-3.27 s, 2.87-2.88 s of it waiting for the misses. 272-503 writes failed, 0 reads.
+- **Lesson:** Noticing is most of the outage. But with 1 miss, a primary that is only slow gets killed. A hung primary is worse than a dead one.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 [scripts/watcher.sh](scripts/watcher.sh) watches the primary and promotes the
 standby when the primary stops answering. Once a second it sends the primary one
@@ -1957,7 +2225,17 @@ server that hangs.
   more watchers (or let the nodes watch each other through etcd, as Patroni does)
   and fail over only when a majority agrees.
 
+</details>
+
 #### Confirmed writes a failover loses
+
+- **Question:** How many writes that got a 201 does a failover lose?
+- **Setup:** The same load, and the primary killed. The standby keeps up, or is 5 s behind, or replication is synchronous. Each 201 is looked up afterwards.
+- **Result:** Keeping up: 0 of 34,072 lost. 5 s behind: 15 lost, and 1,052-1,056 codes given to new links. Sync: 0 lost, but writes down 21.4-26.0 s.
+- **Lesson:** Async replication can lose the last writes and, with a sequence, give their codes out again. Sync with one standby stops every write when that standby is gone.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 Replication here is asynchronous. The primary commits a write to its own disk,
 the app answers 201, and the standby gets the WAL a moment later. If the primary
@@ -2076,7 +2354,17 @@ primary killed:
 - **The apps' Redis breaker opened again** in 2 of these 11 runs, around the
   failover, and dropped 817 and 829 clicks, as in step 2.
 
+</details>
+
 #### Failover in the experiments, the panel and the dashboard
+
+- **Question:** Do the earlier tools still work when either node can be the primary?
+- **Setup:** `./scripts/experiment.sh failover`: 2,000 reads/s with the cache on and 20 writes/s, the primary killed with the watcher running. Two runs.
+- **Result:** Writes down 2.37 s, 46 of 1,800 writes failed, and 0 of 180,001 reads failed. No standby for 30 s afterwards.
+- **Lesson:** Label each node, and read its role from the node. After a failover, the cluster has one copy of the data until a new standby exists.
+
+<details>
+<summary>The details: tables, method, and what went wrong</summary>
 
 Step 4 of 4: the tools from earlier weekends now know that either node can be the
 primary.
@@ -2153,3 +2441,5 @@ What it showed:
   `unavailable` but that Redis had stored. The experiment's summary now says so,
   where before it said "counted twice". The worker's `click_progress` rules out
   double counts.
+
+</details>

@@ -1,5 +1,7 @@
 # Weekend 2: Scale it, measure it, break it
 
+Commits: 17, merged as `79f56f0`. List them with `git log --oneline 79f56f0^1..79f56f0^2`.
+
 Finished December 7, 2026 (started December 6). Three Ruby instances run behind nginx
 with a Redis cache, a Postgres read replica and a per-IP rate limit, measured under load
 with k6, Prometheus and Grafana. Every break-it experiment on the checklist ran (stop

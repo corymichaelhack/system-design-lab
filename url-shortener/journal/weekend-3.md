@@ -1,5 +1,7 @@
 # Weekend 3: Click tracking, the edge and the network (all local)
 
+Commits: 8, merged as `f0ed1ed`. List them with `git log --oneline f0ed1ed^1..f0ed1ed^2`.
+
 Done December 7, 2026 (started the same day). Replanned to run entirely on the laptop: the goal
 is interview prep, and each item that needed real infrastructure (a VPS, Cloudflare, a
 load test over the internet) became a local stand-in that teaches the same lesson.

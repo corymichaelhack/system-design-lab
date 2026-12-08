@@ -15,9 +15,12 @@ Each one must pass `./scripts/smoke.sh` against [CONTRACT.md](CONTRACT.md).
 
 ## Weekend 1: Core service
 
+Commits: 7, merged as `990a56c`. List them with `git log --oneline 990a56c^1..990a56c^2`.
+
 Goal: `POST /shorten` returns a code and `GET /{code}` redirects, all running in Docker Compose.
 
-- [x] Do the back-of-envelope math: ~40 writes/s, ~4,000 reads/s, ~50 GB/month (see [README](README.md))
+- [x] Do the back-of-envelope math: ~40 writes/s, ~4,000 reads/s, ~50 GB/month (the first
+  estimate. Measured in Weekend 4: 18 GB/month, see [README](README.md#back-of-envelope-numbers))
 - [x] Write the API: `POST /shorten {url}` returns `{code}`; `GET /{code}` redirects
 - [x] Create the `urls` table ([db/init/001_schema.sql](db/init/001_schema.sql))
   - Changed from the plan: `code` is `VARCHAR(16)`, not `VARCHAR(10)`
@@ -29,6 +32,8 @@ Goal: `POST /shorten` returns a code and `GET /{code}` redirects, all running in
 - [x] Seed script: `./scripts/seed.sh` loads 100k links and writes `load/codes.json`
 
 ## Weekend 2: Scale it, measure it, break it
+
+Commits: 17, merged as `79f56f0`. List them with `git log --oneline 79f56f0^1..79f56f0^2`.
 
 Record req/s, p99 latency and error rate after every change, in the README's Results section.
 
@@ -111,6 +116,8 @@ Break-it experiments: run each under load and write one line on what happened.
 
 ## Weekend 3: Click tracking, the edge and the network (all local)
 
+Commits: 8, merged as `f0ed1ed`. List them with `git log --oneline f0ed1ed^1..f0ed1ed^2`.
+
 Replanned December 7, 2026. The goal is interview prep, so everything runs on the laptop:
 each item of the original plan that needed real infrastructure (a VPS, Cloudflare, a load
 test over the internet) became a local stand-in that teaches the same lesson.
@@ -184,6 +191,8 @@ Optional (more about the laptop than about design):
   the limit (the apps' CPU) and the cost of sharing cores
 
 ## Weekend 4: Scale the data (all local)
+
+Commits: not merged yet. List them with `git log --oneline main..weekend-4`.
 
 Replaces the original optional Weekend 4. These are the URL-shortener interview staples the
 first three weekends didn't touch, most important first.
@@ -269,6 +278,9 @@ first three weekends didn't touch, most important first.
     panel hints that follow the setup, and about 25 terms defined
   - Batch 2 of 3: three small diagrams in place of one crowded one, and a worked example
     of the timeline (`stop-redis` before and after the fix, rerun on one database)
+  - Batch 3 of 3: a four-line summary on top of each of the 27 results, details folded; the
+    journal's tables folded under key numbers; a panel tour, a Grafana reading order, and
+    each weekend's commits
 
 Smaller versions are enough:
 

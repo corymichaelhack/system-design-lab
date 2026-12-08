@@ -65,7 +65,7 @@
     {
       "id": 2,
       "type": "timeseries",
-      "title": "Redirect latency, measured inside the app",
+      "title": "Redirect latency inside the app (not what users waited)",
       "description": "p50/p95/p99 of GET /:code from the app's own histogram. It starts when Puma hands the request to the app, so it leaves out time spent queued in nginx or waiting for a free Puma thread. Under overload, k6's numbers climb long before these do.",
       "datasource": {
         "type": "prometheus",
@@ -382,7 +382,7 @@
       "id": 8,
       "type": "timeseries",
       "title": "Postgres transactions per second, by node and role",
-      "description": "Committed transactions in the shortener database, per node. The legend says which node was the primary: after a failover, the same node shows up under its new role.",
+      "description": "Committed transactions in the shortener database, per node. The legend says which node was the primary: after a failover, the same node shows up under its new role. Only db and db-replica: the shards have no exporter. The control panel shows each shard's transactions.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"

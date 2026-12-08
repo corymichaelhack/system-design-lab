@@ -1,5 +1,7 @@
 # Weekend 1: Core service
 
+Commits: 7, merged as `990a56c`. List them with `git log --oneline 990a56c^1..990a56c^2`.
+
 Finished December 6, 2026. A working URL shortener in Ruby runs behind nginx in Docker
 Compose and passes all 15 contract checks. 100,000 seeded links are ready for load testing.
 
@@ -23,7 +25,7 @@ client → nginx :8080 → Ruby/Sinatra (1 vCPU, 512 MB) → Postgres 17
 
 | Measure | Value |
 | --- | --- |
-| Expected load (100M links/month) | ~40 writes/s, ~4,000 reads/s, ~50 GB/month |
+| Expected load (100M links/month), the first estimate | ~40 writes/s, ~4,000 reads/s, ~50 GB/month. Weekend 4 measured 18 GB/month: a link takes ~180 B, not 500 |
 | Seed: 100,000 rows with `COPY` | 0.35 s (~282,000 rows/s) |
 | Single request through nginx, no load | 0–5 ms |
 | Seeded codes checked against a second base62 encoder (SQL) | 100,000 checked, 0 mismatches |

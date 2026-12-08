@@ -1,5 +1,7 @@
 # Weekend 4: Scale the data (all local)
 
+Commits: not merged yet. List them with `git log --oneline main..weekend-4`.
+
 In progress, started December 7, 2026. The URL-shortener interview staples the first
 three weekends didn't touch, most important first: code generation, sharding with
 consistent hashing, failover, then the README as an interview walkthrough.
@@ -102,6 +104,12 @@ database. Today's run had 0 errors, and the standby went from 6 to ~2,000 tx/s
 while Redis was down. It also explains why the Prometheus columns trail by up to
 2 rows.
 
+Learner review, batch 3 of 3: less to read before the point. Each of the 27 results
+in the README now opens with four lines: the question, the setup, one result and
+the lesson. The tables and the debugging fold away below. This journal's numbers
+are one table of key numbers, with the full tables folded. The panel has a
+3-minute tour, Grafana has a reading order, and each weekend names its commits.
+
 ## What runs now
 
 | Piece | Where | What it does |
@@ -140,6 +148,26 @@ while Redis was down. It also explains why the Prometheus columns trail by up to
 | Failover in the panel | [panel/](../panel/) | The primary drawn on top, whichever node it is; Kill the primary, Switch over, Start or Stop the watcher (`runtime/watcher.log`; clicking the primary shows its last line). The replication line reads "watched" while it runs |
 
 ## Numbers
+
+The key number of each step. The README's Results has the full story of each one.
+
+| Step | Key number | Details |
+| --- | --- | --- |
+| Code generation | Random codes: no counter calls, and a scanner found 0 of 1,000. Sequence codes: 1,000 of 1,000 | [README](../README.md#code-generation-four-ways-to-make-a-code) |
+| Which shard holds a code | From 3 shards to 4: modulo moves 75.0% of the codes, a ring with 1,000 points 25.1% | [README](../README.md#sharding-which-shard-holds-a-code) |
+| Three shard databases | Each shard ran ~780 transactions/s, where one replica ran 2,010. p50 stayed 0.8 ms | [README](../README.md#three-shard-databases) |
+| Adding a fourth shard | The ring's move took 6 s under load, with 0 errors | [README](../README.md#adding-a-fourth-shard-while-serving) |
+| One shard down | 199 writes got 503, about 1 in 3. 0 read errors | [README](../README.md#one-shard-down) |
+| Planned switchover | Writes down 627-810 ms. 0 reads failed | [README](../README.md#a-planned-switchover) |
+| Unplanned failover | No primary for 3.25-3.27 s with 3 missed checks. Writes down 3.1 s | [README](../README.md#an-unplanned-failover-the-watcher) |
+| Confirmed writes | Standby 5 s behind: 15 links lost, 1,052-1,056 codes given out again. Sync: writes down 21.4-26.0 s | [README](../README.md#confirmed-writes-a-failover-loses) |
+| Failover experiment | Writes down 2.37 s, 46 failed, 0 reads failed | [README](../README.md#failover-in-the-experiments-the-panel-and-the-dashboard) |
+| Sizes | A link takes 147 B on a shard. 5 years of links: 1.1 TB | [README](../README.md#back-of-envelope-numbers) |
+| Insert ceiling | One Postgres: 9,300 inserts/s on 1 connection, 65,000 on 32 | [README](../README.md#7-at-100-times-the-traffic-5-minutes) |
+| `stop-redis`, rerun | 0 errors. The standby went from 6 to ~2,000 tx/s while Redis was down | [EXPERIMENTS](../EXPERIMENTS.md#read-a-timeline) |
+
+<details>
+<summary>The full tables of this weekend</summary>
 
 500 writes/s for 30 s per strategy ([README](../README.md#code-generation-four-ways-to-make-a-code)):
 
@@ -299,6 +327,8 @@ insert its own commit, two runs):
 | 32 | 64,926-64,937 | 0.49 |
 
 The disk's flush (`pg_test_fsync`, `fdatasync`): 62-69 µs.
+
+</details>
 
 ## Decisions and their trade-offs
 
@@ -544,6 +574,7 @@ The disk's flush (`pg_test_fsync`, `fdatasync`): 62-69 µs.
 | The panel's "Stop Redis" hint said the replica's transactions jump | The hint was written before the shards became the default | A hint goes stale with a default, like a diagram. The hint now comes from the setting |
 | A learner read a saved `stop-redis` run with every read failing as today's result | It was the old app (`483718d`), run 13 minutes after the fixed one, and nothing on the page said so. Saved runs are git-ignored, so the docs could not link them anyway | Label a before and after with the commit and the setup, and quote the rows in the docs |
 | The timeline showed a 100% hit rate in the row where Redis stopped | The Prometheus columns are rates over the 10 s before the row starts | Say what window each column covers. A rate trails the counts by up to 2 rows |
+| The Grafana guide first said the timeline shows the shards' transactions | It does not: the shards have no exporter, so neither Prometheus nor the timeline has them. Only the panel asks each shard | Check a claim about a tool against its output. A sharded run's timeline has only the primary and replica columns |
 
 ## Interview questions this weekend answers
 
