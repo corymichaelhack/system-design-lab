@@ -192,7 +192,8 @@ Optional (more about the laptop than about design):
 
 ## Weekend 4: Scale the data (all local)
 
-Commits: not merged yet. List them with `git log --oneline main..weekend-4`.
+Commits: on the branch `weekend-4`, merged into main on December 8, 2026. List them
+with `git log --oneline f0ed1ed..weekend-4`.
 
 Replaces the original optional Weekend 4. These are the URL-shortener interview staples the
 first three weekends didn't touch, most important first.
