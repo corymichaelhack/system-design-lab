@@ -74,6 +74,12 @@ writes (40/s) need one primary; the reads (12,000/s at peak) need 6-7 app
 instances, because the app's CPU, not Postgres, is the limit. And the cache's
 size depends on how reads spread: the same 3 MB gave 8% or 91% hits.
 
+README walkthrough, step 3 of 4: the walkthrough itself, at the top of the README.
+It follows a 35-40 minute interview: requirements, API, numbers, design, deep
+dives, and what can go wrong. Each deep dive gives the choice, its cost, a number,
+and an analogy. Every acronym is spelled out at first use, and a Terms table lists
+them.
+
 ## What runs now
 
 | Piece | Where | What it does |
@@ -454,6 +460,12 @@ Sizes, for the back-of-envelope numbers
 - **Bytes per link measured on the shards, not on `db`.** `db` has an extra id
   column and index, and dead rows from the experiments. A shard's table is what a
   link costs in the design that runs by default.
+- **Acronyms spelled out, an analogy for each deep dive, short sentences.** The
+  README is for learning. A term that the reader does not know stops the reading.
+  The new sections keep sentences to 25 words or fewer (Simplified Technical
+  English).
+- **One place for each number.** The table of parts in the Architecture section
+  repeated the deep dives, so it went.
 
 ## What broke, and what it taught
 

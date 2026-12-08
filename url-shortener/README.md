@@ -1,22 +1,237 @@
 # URL shortener
 
-A Bitly-style shortener, built several times over: Ruby first, then TypeScript, Go
-and Rust. Every implementation follows the same [API contract](CONTRACT.md) and
-shares the same Postgres, Redis and (later) nginx, so they can be swapped or
-load tested side by side.
+A Bitly-style link shortener, built to learn system design for interviews. It runs
+on one laptop with Docker Compose: nginx, Ruby apps, Redis and Postgres. Each part
+was load tested and broken on purpose. The numbers are in [Results](#results).
+
+[CONTRACT.md](CONTRACT.md) fixes the app's API (application programming
+interface), so other languages (TypeScript, Go, Rust) can take the Ruby app's place
+later.
+
+## Interview walkthrough
+
+A 35-40 minute answer to "Design a URL shortener", in the order that interviewers
+expect. Each part says what to tell the interviewer, with a number this lab
+measured. Acronyms are spelled out at first use, and [Terms](#terms) lists them all.
+
+### 1. Requirements (3 minutes)
+
+The system must:
+
+- Make a short link for a long URL (`POST /shorten`).
+- Send a visitor from the short link to the long URL (`GET /{code}`).
+- Count the clicks on each link (`GET /{code}/stats`).
+
+It must also:
+
+- Redirect fast: 99 of 100 redirects in less than 100 ms. This is the p99 (99th
+  percentile) latency.
+- Handle 100 reads for each write.
+- Never lose a link that it confirmed, and never give its code to another URL.
+- Make codes that a stranger cannot guess.
+
+Not in scope: user accounts, custom codes, and changes to a link.
+
+### 2. API (2 minutes)
+
+The API has three requests:
+
+| Request | Answer |
+| --- | --- |
+| `POST /shorten` with `{"url": "https://..."}` | `201 Created` with `{"code": "aUL5BH7", "short_url": ".../aUL5BH7"}`. `400` for a bad URL, `429` when one client sends too many |
+| `GET /aUL5BH7` | `302 Found`, with the long URL in the `Location` header. `404` for an unknown code |
+| `GET /aUL5BH7/stats` | `200 OK` with `{"clicks": 3, "last_click_at": "..."}` |
+
+Why 302 (a temporary redirect) and not 301 (a permanent one): browsers keep a 301
+forever. Then repeat clicks never get to the server, and nobody counts them. The
+full rules are in [CONTRACT.md](CONTRACT.md).
+
+### 3. Numbers (5 minutes)
+
+- 100 million new links a month is about 40 writes per second.
+- At 100 reads per write, that is about 4,000 reads per second. The peak is about 3
+  times more.
+- A link takes about 180 bytes. 5 years of links (6 billion) is about 1.1 TB
+  (terabytes).
+
+What the numbers tell you:
+
+- Writes are few. One database can take them all.
+- Reads are many. Put a cache in front of the database, and add app servers.
+- Storage grows for years. Plan how to split it.
+
+The estimate, next to what this lab measured: [Back-of-envelope numbers](#back-of-envelope-numbers).
+
+### 4. High-level design (5 minutes)
+
+Draw the [architecture diagram](#architecture) in the order that a request travels:
+
+1. The client calls the load balancer, or the edge in front of it. The edge takes
+   the place of a CDN (content delivery network): servers close to the users.
+2. The load balancer sends each request to one of 3 app instances. The apps keep
+   no state, so more instances give more capacity.
+3. An app looks for the link in the Redis cache first, then in the database.
+4. The links are split over 3 Postgres databases (shards) by their code.
+5. Each redirect puts a click event in a queue. A worker counts the events in
+   batches.
+
+Measured: one app instance with 1 vCPU (virtual processor core) took about 3,300
+reads per second. Three took about 6,000, not 9,900, because they share the
+cores of one laptop ([scale out](#scale-out-3-ruby-instances-1-vcpu-each-no-cache)).
+
+### 5. Deep dives (15-20 minutes)
+
+The interviewer picks one or two topics. Each topic gives the choice, its cost, and
+what this lab measured.
+
+#### Short codes
+
+The choice: 7 random characters from 62 (a-z, A-Z, 0-9). That gives 3.5 trillion
+codes.
+
+- A counter (link 1, 2, 3, written in base62) gives shorter codes. But each write
+  asks one database for the next number. And a stranger can walk from one code to
+  the next, like house numbers on a street.
+- A random code needs no counter. The chance that it is in use already is the share
+  of codes in use: 0.17% at 6 billion links. Then the app tries another code.
+- Measured: each method wrote a link in about 1 ms. A scanner guessed the codes next
+  to known ones. It hit a link 1,000 times in 1,000 with counter codes, and 0 times
+  with random codes ([code generation](#code-generation-four-ways-to-make-a-code)).
+
+#### Cache
+
+The choice: cache-aside with Redis. The app looks in Redis first. After a miss, it
+reads Postgres and puts the answer in Redis.
+
+- Analogy: a sticky note on your desk with the numbers that you call most. The phone
+  book (Postgres) has all the others.
+- Measured: at 5,000 requests per second, the cache took Postgres from 77% to 6% CPU
+  (processor) ([cache-aside](#cache-aside-3-ruby-instances-cache-off-vs-on)). With
+  Redis stopped, reads went to Postgres with 0 errors.
+- The cost: a changed link stays old in Redis until its TTL (time to live) ends, or
+  until the app deletes the key.
+- What a cache gives depends on how reads spread. The same 3 MB (megabytes) gave
+  8% hits with even reads, and 91% when 90% of reads went to 1% of the links
+  ([hot keys](#hot-keys-90-of-reads-to-1-of-codes)).
+
+#### Shards
+
+The choice: each code belongs to one of 3 databases. A consistent-hash ring picks
+the database.
+
+- Analogy: a clock face with marks for each shard. A link goes to the first mark
+  after its own place on the clock. A new shard adds marks, and takes only the
+  links just before them.
+- Measured: from 3 shards to 4, the ring moved 25% of the links. Modulo (the hash
+  divided by 3, then by 4) moved 75%. The move ran under load in 6 s, with 0 errors
+  ([adding a shard](#adding-a-fourth-shard-while-serving)).
+- The cost: a question about all links, for example "the most clicked", must ask
+  every shard.
+
+#### Failover
+
+The choice: a standby copies each change from the primary (replication). If the
+primary dies, a watcher makes the standby the new primary.
+
+- Analogy: a co-pilot who copies the pilot. Before the co-pilot takes control, the
+  watcher takes the pilot's keys (fencing). Then two pilots never fly at once (split
+  brain).
+- Measured: the watcher noticed a killed primary after 3 missed checks, 1 s apart.
+  Writes were down for 2.4-3.1 s. While the standby kept up, 0 of 34,072 confirmed
+  writes were lost ([failover](#failover-either-node-can-be-the-primary)).
+- The cost of async (asynchronous) replication: the primary does not wait for the
+  standby. When the standby was 5 s behind, a failover lost those 5 s of writes. It
+  also gave 1,052-1,056 of their codes to new links.
+- Sync (synchronous) replication lost nothing. But after the failover no standby was
+  left, so each write waited for one: writes were down for 21-26 s
+  ([confirmed writes](#confirmed-writes-a-failover-loses)).
+- In this lab, only the one-database setup has a standby. The shards do not have
+  one yet.
+
+#### Clicks
+
+The choice: a redirect never waits for a database write. It adds one event to a
+Redis Stream (a queue), and a worker counts the events in batches.
+
+- Analogy: a shop that counts its till once an hour, not after each coin.
+- Measured: the batches formed only when the worker waited 0.5 s after a part-full
+  batch. Then about 90,000 clicks took 116 database commits, not 52,230
+  ([click tracking](#click-tracking-a-queue-a-worker-and-batches-that-dont-form-by-themselves)).
+- A worker that crashed between its commit and its acknowledgment counted 0 clicks
+  twice. It saves the last event that it counted in the same transaction as the
+  counts ([click pipeline](#break-it-the-click-pipeline)).
+
+#### Abuse
+
+The choice: a token bucket for each client IP (Internet Protocol) address. Each
+write takes a token, and the tokens refill at a fixed rate. An empty bucket gives
+`429 Too Many Requests`.
+
+- Measured: a flood of 3,000 writes per second stored 59 links, not 170,644. The p99
+  of other users' reads went from 1.4 s to 26 ms
+  ([rate limiting](#rate-limiting-one-client-floods-post-shorten)).
+- The edge refused the same flood before it got to the apps: 650 of 180,000 writes
+  got through ([the edge](#the-edge-a-second-nginx-in-place-of-a-cdn)).
+
+### 6. What can go wrong (5 minutes)
+
+Failures that this lab caused on purpose, and the lesson from each one:
+
+| What broke | The lesson |
+| --- | --- |
+| Redis stopped, and every read failed (p99 3 s) | A cache must be optional. On a cache error, read the database. After the fix: 0 errors |
+| Redis became slow, not down, and reads stopped | Keep timeouts short (50 ms, not 0.5 s). A circuit breaker, like a fuse, then stops calls to the slow part for a time |
+| Postgres restarted, and writes failed until the apps restarted | Connect again after a lost connection. After the fix: 3 writes failed |
+| A primary that hung stopped the reads too | Its open connections held every app thread. Short timeouts, or separate pools for reads and writes, keep one slow part from stopping the rest (not built yet) |
+| After a failover, old codes went to new links | The standby's counter was behind too. Random codes prevent it |
+| Sync replication stopped all writes | With one standby, the loss of either node stops every write. Wait for any 1 of 2 standbys instead (not built yet) |
+| A crash counted a batch of clicks twice | Save the progress in the same transaction as the counts |
+
+## Terms
+
+| Term | Meaning |
+| --- | --- |
+| AOF | Append-only file. Redis writes each change to a file (here, once a second), so a restart keeps the data |
+| API | Application programming interface: the requests that a service accepts, and its answers |
+| async, sync replication | Asynchronous: the primary confirms a write before the standby has it. Synchronous: the primary waits for the standby first |
+| base62 | A number written with 62 characters (0-9, a-z, A-Z), so that it is short in a URL |
+| cache-aside | The app reads the cache first, and fills it from the database after a miss |
+| CDN | Content delivery network: servers near the users that answer for the main servers |
+| circuit breaker | After repeated errors, the app stops calls to a part for a time, then tries again. Like a fuse |
+| consistent hashing, hash ring | A way to place keys on shards, so that a new shard moves only its share of the keys |
+| CPU, vCPU | Central processing unit: a processor. A vCPU (virtual CPU) is one processor core for a container or a virtual machine |
+| failover, switchover | The standby becomes the primary: after a failure (failover), or on purpose, with nothing lost (switchover) |
+| fencing | Stopping the old primary for certain before a new primary takes writes |
+| hash, MD5 | A function that turns a key into a number that looks random. MD5 (message digest 5) is one such function |
+| HTTP, HTTPS, TLS | Hypertext Transfer Protocol: how the web sends requests. HTTPS is HTTP over TLS (Transport Layer Security), which encrypts it |
+| IP address | Internet Protocol address: the network address of a client |
+| k6, nginx, Prometheus, Grafana | The load-testing tool, the web server (load balancer and edge), the metrics store, and its dashboards |
+| LRU | Least recently used: when the cache is full, Redis removes the keys that were used longest ago |
+| MB, GB, TB | Megabyte, gigabyte, terabyte: about a million, a billion, a trillion bytes |
+| p50, p99 | Percentiles of latency: 50% (or 99%) of requests finished faster than this |
+| primary, standby, replica | The primary takes the writes. A standby copies its changes and can take over. A read replica is a standby that also answers reads |
+| req/s | Requests per second |
+| shard | One of several databases that each hold part of the data |
+| split brain | Two primaries take writes at the same time, and their data cannot be joined again |
+| Redis Stream, `XADD` | A queue in Redis. `XADD` adds an event. `XREADGROUP` reads events for a group of workers. `XACKDEL` marks them done and deletes them |
+| token bucket | A rate limit: a bucket of tokens that refills at a fixed rate. Each request takes one token |
+| TTL | Time to live: how long a cached answer stays before it expires |
+| upsert | Add a row, or change it if it exists already |
+| WAL | Write-ahead log: Postgres writes each change here first. Replication sends the WAL to the standby |
 
 ## Architecture
 
-Solid boxes run today. Dashed boxes arrive in later weekends; the label says when.
-Dotted arrows are the other setup (`DB_SHARDS=0`), files, and monitoring.
-The links live on 3 shards by default (`DB_SHARDS=3`). The pair `db` and
-`db-replica` holds them instead with `DB_SHARDS=0`: one database and its standby,
-where either node can be the primary.
+Solid boxes run today, and dashed boxes come later. Dotted arrows show the other
+setup (`DB_SHARDS=0`), files, and monitoring.
+
+By default, the links are on 3 shards (`DB_SHARDS=3`). With `DB_SHARDS=0`, they are
+on one database, `db`, with its standby, `db-replica`. Either of the two can be
+the primary.
 
 ```mermaid
 flowchart TB
   client([Client<br/>browser or k6])
-  edge["Edge: nginx in place of a CDN<br/>:8081 HTTP, :8443 HTTPS<br/>limits writes per client; caches<br/>redirects only if EDGE_CACHE_SECONDS > 0"]
+  edge["Edge: nginx in place of a CDN<br/>:8081 HTTP, :8443 HTTPS<br/>limits writes per client.<br/>Caches redirects only if<br/>EDGE_CACHE_SECONDS > 0"]
   lb["Load balancer: nginx, :8080<br/>tries another instance<br/>if a connect fails"]
 
   subgraph apps ["App instances (any language)"]
@@ -26,7 +241,7 @@ flowchart TB
 
   cache[("Redis: cache<br/>cache-aside, 256 MB LRU<br/>rate-limit buckets")]
   queue[["Redis: queue<br/>clicks stream<br/>noeviction, AOF every 1 s"]]
-  worker["Click worker<br/>batches of up to 1,000;<br/>waits 0.5 s after a partial one"]
+  worker["Click worker<br/>batches of up to 1,000,<br/>waits 0.5 s after a part-full one"]
 
   subgraph shards ["Links by code: DB_SHARDS=3, the default"]
     s0[("shard-0")]
@@ -40,16 +255,16 @@ flowchart TB
     replica[("db-replica<br/>its standby, answers reads")]
   end
 
-  layout[/"runtime/shard-layout<br/>the shards in use;<br/>apps read it every second"/]
+  layout[/"runtime/shard-layout<br/>the shards in use,<br/>apps read it every second"/]
   record[/"runtime/primary<br/>the leader record"/]
-  watcher["scripts/watcher.sh<br/>checks the primary every second;<br/>3 misses: fence, record, promote"]
+  watcher["scripts/watcher.sh<br/>checks the primary every second.<br/>3 misses: fence, record, promote"]
   metrics["Prometheus + Grafana<br/>:9090, :3000"]
 
   client -- "through the edge" --> edge
   edge -- "misses, with the client<br/>in X-Forwarded-For" --> lb
   client -- "direct" --> lb
   lb --> apps
-  apps -- "~4,000 reads/s GET /code;<br/>rate limit per IP on writes" --> cache
+  apps -- "~4,000 reads/s GET /code,<br/>rate limit per IP on writes" --> cache
   apps -- "cache misses and ~40 writes/s:<br/>the code's shard (hash ring)" --> shards
   apps -. "DB_SHARDS=0: writes to the primary,<br/>misses to the standby" .-> pair
   apps -. "follows" .-> layout
@@ -64,20 +279,6 @@ flowchart TB
 
   classDef later stroke-dasharray: 5 5
 ```
-
-What each part is for, and what we measured (one laptop, so numbers compare one
-setup with another; they aren't capacity):
-
-| Part | Why it's there | Measured | Details |
-| --- | --- | --- | --- |
-| Edge | Refuses floods before they reach the origin; could answer redirects | A 3,000 writes/s flood: 650 of 180,000 reached the apps, readers' p99 94 → 8 ms. Caching hot redirects answered 89.5% at the edge, but those clicks were never counted: off by default | [The edge](#the-edge-a-second-nginx-in-place-of-a-cdn) |
-| Load balancer + 3 app instances | Stateless apps, so more instances means more reads | ~3,300 reads/s with one instance, ~6,000 with three (1.8×: the Mac's cores). One instance killed at 6,000 req/s: 0 requests failed, but p99 1.3 s on the two left | [Scale out](#scale-out-3-ruby-instances-1-vcpu-each-no-cache), [Kill an instance](#break-it-kill-one-app-instance) |
-| Redis cache | Reads outnumber writes 100 to 1, and a link's answer doesn't change | Postgres CPU 77% → 6% at 5,000 req/s. Redis stopped: 0 errors, reads fall back to Postgres | [Cache-aside](#cache-aside-3-ruby-instances-cache-off-vs-on), [Stop Redis](#break-it-stop-redis-mid-test) |
-| Rate limiter | One client can't fill the database or slow the readers | A 3,000 writes/s flood: 59 links stored instead of 170,644; readers' p99 1.4 s → 26 ms | [Rate limiting](#rate-limiting-one-client-floods-post-shorten) |
-| Random codes | No shared counter, and nobody can walk from one code to the next | ~1 ms per write; a scanner found 0 of 1,000 guesses (sequence codes: 1,000 of 1,000) | [Code generation](#code-generation-four-ways-to-make-a-code) |
-| Shards + hash ring | No one database takes every write | ~780 transactions/s each, where one database's replica ran 2,010. Adding a 4th under load: the ring moved 25% of the links in 6 s, 0 errors | [Sharding](#sharding-which-shard-holds-a-code), [Adding a shard](#adding-a-fourth-shard-while-serving) |
-| Standby + watcher | The data survives a dead primary, and writes come back by themselves | Switchover: writes down 0.6-0.8 s. Primary killed: 2.4-3.1 s, and 0 of 34,072 confirmed writes lost while the standby kept up | [Failover](#failover-either-node-can-be-the-primary) |
-| Click queue + worker | A redirect doesn't wait for a database write | 90,001 clicks: 116 commits, not 52,230. A crash between commit and ack: 0 counted twice | [Click tracking](#click-tracking-a-queue-a-worker-and-batches-that-dont-form-by-themselves), [Click pipeline](#break-it-the-click-pipeline) |
 
 ### Request flows
 
@@ -103,10 +304,10 @@ sequenceDiagram
   A-->>C: 201 {"code": "aUL5BH7", "short_url": ".../aUL5BH7"}
 ```
 
-On one database (`DB_SHARDS=0`) the code is base62 of the table's sequence by
-default (`CODE_STRATEGY=sequence`): `nextval`, then the `INSERT`, on the primary.
+On one database (`DB_SHARDS=0`), the code comes from a counter by default
+(`CODE_STRATEGY=sequence`).
 
-Following a short link (cache-aside; the exact rules are in [CONTRACT.md](CONTRACT.md#caching)):
+Following a short link (cache-aside, with the rules in [CONTRACT.md](CONTRACT.md#caching)):
 
 ```mermaid
 sequenceDiagram
@@ -130,10 +331,10 @@ sequenceDiagram
   Note over Q,S: later, the click worker counts the event into the code's shard
 ```
 
-On one database a miss asks the standby, then the primary if the standby doesn't
-have the link yet (it may be a few ms behind).
+On one database, a miss asks the standby first. If the standby does not have the
+link yet, the app asks the primary.
 
-The primary dies (`DB_SHARDS=0`; [details](#an-unplanned-failover-the-watcher)):
+The primary dies (`DB_SHARDS=0`, [details](#an-unplanned-failover-the-watcher)):
 
 ```mermaid
 sequenceDiagram
@@ -154,6 +355,42 @@ sequenceDiagram
   A->>S: next connect: target_session_attrs=read-write finds it
   Note over P,S: when db starts again, its start script reads the record,<br/>runs pg_rewind, and follows db-replica as its standby
 ```
+
+## Back-of-envelope numbers
+
+The interview estimate, next to what this lab measured. The lab runs on one laptop,
+so its numbers check the estimate. They do not give capacity.
+
+Assumptions:
+
+- 100 million new links a month, and 100 reads per write.
+- 5 years of links: 6 billion.
+- A peak 3 times the average.
+- URLs of about 100 bytes.
+
+| | Estimate | Measured | So |
+| --- | --- | --- | --- |
+| Writes | 40/s, 120/s at peak | One Postgres took 500 writes/s, ~1 ms each | One primary takes all the writes |
+| Reads | 4,000/s, 12,000/s at peak | One app (1 vCPU): ~3,300 reads/s alone, ~2,000 when 3 share the laptop | 6 app instances at peak, plus 1 spare |
+| A link on disk | 500 B | 147 B on a shard: a 67 B URL plus ~80 B of row and index | ~180 B with 100 B URLs |
+| Storage | 50 GB a month, 3 TB in 5 years | 18 GB a month, 1.1 TB in 5 years (twice that with a standby) | One Postgres can hold it. A copy of it takes hours |
+| Codes | 62^7 = 3.5 trillion. 6 billion links use 0.17% | The chance that a new code is in use already equals the share in use | 1 write in ~590 tries a second code. 1 guess in ~590 finds a link |
+| Cache | One month of links: 100M × ~180 B = 18 GB | 177 B per cached link | One Redis server holds a month of links |
+| Bandwidth | 4,000 × 0.5 KB = 2 MB/s | A redirect: 349 B of headers, no body | 1.4 MB/s, 4.2 MB/s at peak: small |
+| Clicks | 4,000 events/s | 14 B per event in the queue (only the code). ~776 events per batch | ~5 batches/s. Full events (~200 B: time, referrer, browser) need a log on disk, such as Kafka |
+
+What the measurements changed:
+
+- The app's CPU limits the reads, not Postgres. More reads need more app instances
+  first.
+- A link takes a third of the estimate. Shard because of the time to copy a
+  database, not its size: at 200 MB/s, 1.1 TB takes about 1.5 hours.
+- The share of codes in use is also the chance that a stranger guesses a link.
+- The size of a cache depends on how the reads spread. The same 3 MB gave 8% or 91%
+  hits.
+
+How: `pg_total_relation_size` divided by the rows, Redis `used_memory` and
+`MEMORY USAGE`, a scratch stream of 100,000 events, and `curl -D -`.
 
 ## Layout
 
@@ -295,45 +532,6 @@ web pages: every action needs a custom header, and the `Host` header must be its
 The panel is for exploring. For numbers you can compare, use
 [scripts/experiment.sh](scripts/experiment.sh) ([EXPERIMENTS.md](EXPERIMENTS.md)): it
 runs the same faults on a schedule, from the same warm start every time.
-
-## Back-of-envelope numbers
-
-The interview math first, then what this lab measured. The measured column checks
-the estimate's assumptions; it isn't capacity (one laptop shares its cores with
-everything).
-
-Assumed: 100M new links a month, 100 reads per write, links kept 5 years (6B
-links), the peak 3× the average, and real URLs of about 100 bytes (ours average
-58-75).
-
-| | Estimate | Measured here | So |
-| --- | --- | --- | --- |
-| Writes | 100M / 2.6M s a month ≈ 40/s; peak ~120/s | One Postgres took 500 writes/s at ~1 ms each ([code generation](#code-generation-four-ways-to-make-a-code)) | One primary is enough for the writes. Shards are for the size, and for 100× |
-| Reads | 100 × 40 = 4,000/s; peak ~12,000/s | One 1-vCPU app instance: ~3,300 reads/s alone; ~2,000 each when 3 share this Mac ([scale out](#scale-out-3-ruby-instances-1-vcpu-each-no-cache)) | 12,000 / 2,000 = 6 instances, plus 1, so that losing one doesn't overload the rest. One of 3 killed at 6,000 req/s: p99 1.3 s on the two left |
-| Storage per link | ~500 B | 147 B on a shard: a 67 B URL and ~80 B of row, index and page overhead. 190 B on `db` (an `id` and a second index). A click count: 85 B per clicked link | ~180 B with 100 B URLs: the estimate was 2.8× too high |
-| Storage growth | 100M × 500 B = 50 GB a month; 3 TB in 5 years | 100M × 180 B = 18 GB a month; 1.1 TB in 5 years, twice that with a standby | One Postgres can hold it. But a new standby copies all of it: at 200 MB/s, 1.1 TB is ~1.5 h with no standby. 3 shards: ~360 GB each |
-| Code space | 62^7 = 3.5 trillion codes; 6B links fill 0.17% | A random code is taken with probability = the fill; tries per code = 1 / (1 − fill), measured to two decimals ([code generation](#code-generation-four-ways-to-make-a-code)) | 7 random characters: 1 write in ~590 retries once, and 1 scanner guess in ~590 finds a link. 6 characters: 1 in 9.5 |
-| Cache memory | Cache one month of links: 100M × ~180 B ≈ 18 GB | 17.7 MB for 100,000 cached links: 177 B each, with 75 B URLs. Hit rate with room for 8.7% of the links: 8% with uniform reads, 91% with 90% of reads on 1% of the links ([hot keys](#hot-keys-90-of-reads-to-1-of-codes)) | One Redis node holds a month of links. What a cache buys depends on the skew: with uniform reads it would need every link |
-| Bandwidth | 4,000 × ~0.5 KB ≈ 2 MB/s | A redirect: 349 B of headers, no body | 1.4 MB/s out (11 Mbit/s), 4.2 MB/s at peak: not a limit |
-| Clicks | 4,000 events/s | 14 B per event in the Redis stream (only the code). Batches of ~776: 116 commits for 90,001 clicks ([click tracking](#click-tracking-a-queue-a-worker-and-batches-that-dont-form-by-themselves)) | ~5 batches/s. A 10-minute worker outage queues 2.4M events, 34 MB. A full event (time, referrer, user agent: ~200 B) is 69 GB a day: a log on disk (Kafka), not Redis memory |
-
-What the measurements changed:
-
-- **The read path's limit is the app's CPU, not the database.** At the one-instance
-  ceiling Postgres was at 18-24% CPU. At 5,000 req/s on three instances, the cache
-  took it from 77% to 6%. More reads need more app instances first.
-- **Storage per link is a third of the estimate,** but storage still decides when
-  to shard: not the bytes on disk, but the time to copy them to a new standby or a
-  new shard.
-- **The fill of the code space is also a security number.** It is the chance that
-  a random guess finds someone's link.
-- **The cache's size depends on how reads spread, not on how many links there
-  are.** The same 3 MB gave 8% or 91% hits.
-
-Measured with: `pg_total_relation_size` / row count on `db` and the shards;
-Redis `used_memory` with 100,000 cached links and `MEMORY USAGE` of 2,000 of
-them; 100,000 `XADD`s to a scratch stream (`MEMORY USAGE`, then deleted);
-`curl -D -` for a redirect.
 
 ## Results
 
@@ -1792,8 +1990,9 @@ primary.
 - **`timeline.py` follows the roles too.** "primary tx/s" and "replica tx/s" are
   the transactions of whichever node had that role at the time.
 - **The panel draws the roles.** The top Postgres box is the primary that the
-  leader record names, whichever node that is. Its actions add Kill the primary, Switch over, and Start or Stop
-  the watcher. The watcher's output goes to `runtime/watcher.log`, and clicking the
+  leader record names, whichever node that is. Its actions add Kill the primary,
+  Switch over, and Start or Stop the watcher. The watcher's output goes to
+  `runtime/watcher.log`, and clicking the
   primary shows its last line. Switch over is refused while the watcher runs, as
   `switchover.sh` refuses. Ctrl-C stops a watcher that the panel started, and
   leaves the roles as they are.

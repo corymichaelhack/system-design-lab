@@ -256,6 +256,10 @@ first three weekends didn't touch, most important first.
     shard (the estimate said 500), a cached link 177 B, a click event 14 B, a redirect 349 B
     of headers. 40 writes/s needs one primary; 12,000 reads/s at peak needs 6 app instances
     plus 1; 1.1 TB in 5 years, and the time to copy it is what argues for shards
+  - Step 3 of 4, the walkthrough at the top of the README: requirements, API, numbers,
+    design, six deep dives (each with its cost, a number and an analogy), and what can go
+    wrong. Acronyms spelled out at first use, plus a Terms table. Shorter Architecture and
+    numbers sections, in simple English
 
 Smaller versions are enough:
 
