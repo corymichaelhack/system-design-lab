@@ -8,6 +8,12 @@ measured, not memorized.
 | --- | --- | --- | --- |
 | [URL shortener](url-shortener/) | Weekend 1 done ([checklist](url-shortener/CHECKLIST.md)) | Ruby; TypeScript, Go, Rust planned | 1 → 3 Ruby instances: 3,300 → 6,000 reads/s |
 
+## Testing design lab
+
+[`design-lab/`](design-lab/) is a drag-and-drop bench in the browser. You build a
+design from blocks, send load through it and break it, before you run anything. It is
+a model that uses the numbers measured here. Open `design-lab/index.html`.
+
 ## Prerequisites
 
 - Docker Desktop or OrbStack (every service and every language runs in a container,

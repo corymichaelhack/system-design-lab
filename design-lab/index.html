@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Testing Design Lab</title>
+<meta name="claude:search" content="A drag-and-drop bench for practising system design on a URL shortener. Drag blocks such as a load balancer, app servers, a Redis cache, Postgres, a standby, a click queue and a watcher onto a canvas, wire them, run load through them and break them, while live charts show requests, errors, p99 latency, cache hit rate and database load. Fourteen missions follow a lab's measured experiments. A system design simulator and architecture sandbox with an interview-prep walkthrough.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Semi+Condensed:wght@500;600;700&family=Big+Shoulders+Display:wght@700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="lab.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="mark">Testing Design Lab</span>
+    <button class="problem" id="problem-open" type="button" aria-haspopup="dialog">
+      <span id="problem-name">URL shortener</span>
+      <svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg>
+    </button>
+  </div>
+  <p class="brief" id="brief"></p>
+  <dl class="numbers" id="numbers"></dl>
+</header>
+
+<ul class="goals" id="goals" aria-label="What the design must do"></ul>
+
+<main>
+  <section class="work">
+    <aside class="rail card" id="rail" aria-label="Missions"></aside>
+
+    <div class="benchcol">
+      <section class="bench card" aria-label="The bench">
+        <div class="loadbar">
+          <button class="btn primary" id="run" type="button">Stop load</button>
+          <label class="field grow" for="rate">
+            <span>Reads per second <output id="rate-out" for="rate">1,000</output></span>
+            <input id="rate" type="range" min="500" max="14000" step="500" value="1000">
+          </label>
+          <label class="field" for="hot">
+            <span>Which codes</span>
+            <select id="hot">
+              <option value="0">Every code equally likely</option>
+              <option value="1">Hot keys: 90% to 1% of codes</option>
+            </select>
+          </label>
+          <button class="btn" id="warm" type="button" title="Read every code once, so the cache starts full">Warm cache</button>
+          <span class="spacer"></span>
+          <span class="clock" id="clock" title="Seconds of load on this bench">00:00</span>
+          <label class="field" for="preset">
+            <span>Start from</span>
+            <select id="preset"><option value="">Choose a bench…</option></select>
+          </label>
+        </div>
+
+        <div class="tray" id="tray" role="group" aria-label="Blocks: drag one onto the bench, or click to add it">
+          <span class="tray-label">Blocks</span>
+        </div>
+
+        <div class="stagewrap" id="stagewrap">
+          <div class="stage" id="stage">
+            <svg id="wires" aria-hidden="true"></svg>
+            <canvas id="pulses" aria-hidden="true"></canvas>
+            <div id="nodes"></div>
+          </div>
+          <ul class="notices" id="notices" aria-live="polite"></ul>
+          <ul class="key" aria-label="What travels on the wires">
+            <li><i class="k-read"></i>reads</li>
+            <li><i class="k-write"></i>writes</li>
+            <li><i class="k-event"></i>events and copies</li>
+            <li><i class="k-bad"></i>failing</li>
+          </ul>
+          <div class="toast" id="toast" role="status" hidden></div>
+        </div>
+      </section>
+
+      <section class="inspector card" id="inspector" aria-live="polite" aria-label="The selected block"></section>
+    </div>
+  </section>
+
+  <section class="tiles" id="tiles" aria-label="Right now"></section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Last 3 minutes</h2>
+      <p class="hint">Dashed lines mark what you did. Top row: what users see. Bottom row: what happens inside.</p>
+    </div>
+    <div class="charts" id="charts"></div>
+  </section>
+
+  <section class="two">
+    <div class="card">
+      <div class="card-head"><h2>What you did</h2><button class="btn small" id="clear-log" type="button">Clear</button></div>
+      <ol class="log" id="log"><li class="hint">Nothing yet. Select a block and break it.</li></ol>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Run it for real</h2></div>
+      <p class="hint">The bench is a model. The Docker lab is the measurement. This is your bench as a reference run, from the <code>url-shortener</code> folder:</p>
+      <div class="cmd"><code id="cmd"></code><button class="btn small" id="cmd-copy" type="button">Copy</button></div>
+      <ul class="cannot" id="cannot"></ul>
+      <p class="hint">Each fault in the log shows its own command.</p>
+    </div>
+  </section>
+
+  <details class="card model">
+    <summary>How the bench works: a model, and where its numbers come from</summary>
+    <p>Nothing here sends a request. The bench follows the load through whatever you wired, with arithmetic: how full each part is, where a read goes after a cache miss, what waits and what fails. Its constants are the lab's measurements, taken on one laptop (an Apple M3 Pro, everything in Docker). So it shows what to expect and what to look for. The numbers that count are the ones you measure.</p>
+    <div class="tablewrap"><table class="cal" id="cal"></table></div>
+    <p class="hint">Where the lab has no measurement, the bench says so: more than 3 app instances, and anything past about 6,000 reads a second, only extend the laptop's numbers.</p>
+  </details>
+</main>
+
+<dialog id="problems" aria-labelledby="problems-title">
+  <div class="dialog-head"><h2 id="problems-title">Design problems</h2><button class="btn small" id="problems-close" type="button">Close</button></div>
+  <p class="hint">The same blocks answer most interview problems. A problem is a set of goals, missions and measured numbers on top of them.</p>
+  <ul class="problems" id="problem-list"></ul>
+</dialog>
+
+<script src="js/blocks.js"></script>
+<script src="js/model.js"></script>
+<script src="js/url-shortener.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
