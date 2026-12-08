@@ -133,15 +133,20 @@ class RandomCodes
     @attempts = attempts
     @on_collision = on_collision
     @random = random # SecureRandom.alphanumeric draws from the same 62 characters as base62
-    # The id still comes from the table's own sequence, but only as a row id: in a
-    # sharded database each shard would have its own.
-    @sql = "INSERT INTO #{table} (code, long_url) VALUES ($1, $2) ON CONFLICT (code) DO NOTHING RETURNING id"
+    # On one database the row still gets an id from the table's own sequence, but
+    # only as a row id. A shard's table has no id: the code is its key.
+    @sql = "INSERT INTO #{table} (code, long_url) VALUES ($1, $2) ON CONFLICT (code) DO NOTHING RETURNING code"
   end
 
-  def insert(conn, long_url)
+  def insert(conn, long_url) = attempt { |code| conn.exec_params(@sql, [code, long_url]).ntuples == 1 }
+
+  # Hands new codes to the block until it stores one (returns true), and returns
+  # that code. Sharded, the code decides the shard, so it must exist before the
+  # insert; the block puts each code on its own shard (ShardedUrlStore).
+  def attempt
     @attempts.times do
       code = @random.call(@length)
-      return code if conn.exec_params(@sql, [code, long_url]).ntuples == 1
+      return code if yield(code)
 
       @on_collision.call # taken: nothing was inserted, so trying again is safe
     end

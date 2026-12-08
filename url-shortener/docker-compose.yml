@@ -2,6 +2,27 @@
 # Clients use nginx on :8080, which forwards to the app instances.
 name: url-shortener
 
+# One shard of the links (DB_SHARDS, CONTRACT.md "Sharding"): a Postgres of its own,
+# with db/shards' schema. The shards always run; the apps use them only when
+# DB_SHARDS is set. No replicas yet: the cache takes most reads.
+x-shard: &shard
+  image: postgres:17
+  environment:
+    POSTGRES_USER: ${POSTGRES_USER:-app}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
+    POSTGRES_DB: ${POSTGRES_DB:-shortener}
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+
+# Every shard's URL, in order: shard-0, shard-1, ... The apps use the first DB_SHARDS.
+x-shard-urls: &shard-urls "\
+  postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@shard-0:5432/${POSTGRES_DB:-shortener},\
+  postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@shard-1:5432/${POSTGRES_DB:-shortener},\
+  postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@shard-2:5432/${POSTGRES_DB:-shortener}"
+
 services:
   db:
     image: postgres:17
@@ -47,6 +68,30 @@ services:
       timeout: 3s
       retries: 10
       start_period: 60s   # the first start copies the whole database
+
+  shard-0:
+    <<: *shard
+    ports:
+      - "127.0.0.1:15440:5432"   # localhost only
+    volumes:
+      - shard0data:/var/lib/postgresql/data
+      - ./db/shards:/docker-entrypoint-initdb.d:ro   # runs only on the first start
+
+  shard-1:
+    <<: *shard
+    ports:
+      - "127.0.0.1:15441:5432"
+    volumes:
+      - shard1data:/var/lib/postgresql/data
+      - ./db/shards:/docker-entrypoint-initdb.d:ro
+
+  shard-2:
+    <<: *shard
+    ports:
+      - "127.0.0.1:15442:5432"
+    volumes:
+      - shard2data:/var/lib/postgresql/data
+      - ./db/shards:/docker-entrypoint-initdb.d:ro
 
   cache:
     image: redis:8
@@ -109,6 +154,12 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-shortener}
       CLICKS_REDIS_URL: ${CLICKS_REDIS_URL:-redis://queue:6379}
       CLICK_WORKER_NAME: counter-1   # the same after every restart: see bin/click_worker
+      # Sharding (CONTRACT.md, "Sharding"): DB_SHARDS=3 splits the links across
+      # shard-0..2 by code; 0 keeps one database. SHARD_ROUTER: ring or modulo.
+      DB_SHARDS: ${DB_SHARDS:-0}
+      DATABASE_SHARD_URLS: *shard-urls
+      SHARD_ROUTER: ${SHARD_ROUTER:-ring}
+      SHARD_VNODES: ${SHARD_VNODES:-1000}
       CLICK_BATCH: ${CLICK_BATCH:-1000}
       CLICK_LINGER: ${CLICK_LINGER:-0.5}
     cpus: 1
@@ -122,6 +173,12 @@ services:
       - no-new-privileges:true
     depends_on:
       db:
+        condition: service_healthy
+      shard-0:
+        condition: service_healthy
+      shard-1:
+        condition: service_healthy
+      shard-2:
         condition: service_healthy
       queue:
         condition: service_healthy
@@ -156,8 +213,15 @@ services:
       REDIS_TIMEOUT: ${REDIS_TIMEOUT:-0.05}
       DB_STATEMENT_TIMEOUT: ${DB_STATEMENT_TIMEOUT:-0.2}
       # How new links get their codes: sequence, ranges, snowflake or random
-      # (CONTRACT.md, "Code generation"); CODE_LENGTH is for random codes.
-      CODE_STRATEGY: ${CODE_STRATEGY:-sequence}
+      # (CONTRACT.md, "Code generation"); CODE_LENGTH is for random codes. Empty:
+      # sequence on one database, random when sharded (the only one that works).
+      CODE_STRATEGY: ${CODE_STRATEGY:-}
+      # Sharding (CONTRACT.md, "Sharding"): DB_SHARDS=3 splits the links across
+      # shard-0..2 by code; 0 keeps one database. SHARD_ROUTER: ring or modulo.
+      DB_SHARDS: ${DB_SHARDS:-0}
+      DATABASE_SHARD_URLS: *shard-urls
+      SHARD_ROUTER: ${SHARD_ROUTER:-ring}
+      SHARD_VNODES: ${SHARD_VNODES:-1000}
       CODE_LENGTH: ${CODE_LENGTH:-7}
       # Cache-aside settings. CACHE_ENABLED=false docker compose up -d ruby turns it off.
       CACHE_ENABLED: ${CACHE_ENABLED:-true}
@@ -200,6 +264,12 @@ services:
       db:
         condition: service_healthy
       db-replica:
+        condition: service_healthy
+      shard-0:
+        condition: service_healthy
+      shard-1:
+        condition: service_healthy
+      shard-2:
         condition: service_healthy
       cache:
         condition: service_healthy
@@ -354,6 +424,9 @@ networks:
 volumes:
   pgdata:
   pgreplica:
+  shard0data:
+  shard1data:
+  shard2data:
   queuedata:
   promdata:
   edgetls:     # the edge's TLS certificate and key (edge-cert)

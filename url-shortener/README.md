@@ -106,6 +106,7 @@ url-shortener/
   docker-compose.yml   shared Postgres + Redis, plus one service per app
   db/init/             schema and replication setup, applied the first time the database starts
   db/replica/start.sh  first start of the read replica: copies the primary, then streams
+  db/shards/           each shard's schema: links keyed by code, their click counts (DB_SHARDS)
   apps/                one folder per language, added step by step
     ruby/              Sinatra + Puma, 3 instances behind nginx (RUBY_REPLICAS)
     ruby/bin/click_worker  counts clicks from the queue into Postgres, in batches
@@ -128,6 +129,8 @@ url-shortener/
   scripts/code_report.rb      what one strategy made: lengths, a scanner's hits (code-generation.sh)
   scripts/code_collisions.rb  random codes filling their space: tries per code against the math
   scripts/shard_moves.rb  from 3 shards to 4: the codes that move, modulo against a consistent-hash ring
+  scripts/shard_backfill.rb  copies the links and click counts on db to the shards (before DB_SHARDS=3)
+  scripts/sharding.sh  one database against three shards, under reads and writes
   scripts/timeline.py  what users saw and what happened inside, in 5 s rows
   load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
   load/abuse.js        k6 abuse test: normal reads plus one client flooding POST /shorten
@@ -153,6 +156,7 @@ docker compose exec db psql -U app -d shortener -c '\d urls'
 | 8443 | Edge over HTTPS | The same, over TLS. Self-signed: `curl -k`, `./scripts/smoke.sh https://localhost:8443` |
 | 15432 | Postgres primary | `psql`, or a GUI client |
 | 15433 | Postgres read replica | Read-only queries; writes are refused |
+| 15440-15442 | Postgres shards 0-2 | Used only with `DB_SHARDS=3`; each holds about a third of the links |
 | 16379 | Redis: cache | `redis-cli -p 16379` |
 | 16380 | Redis: queue (clicks) | `redis-cli -p 16380 XLEN clicks` |
 | 3000 | Grafana | The "URL shortener" dashboard opens as the home page, no login |
@@ -1179,3 +1183,53 @@ Where the moving codes go (from the shard in each row, to the shard in each colu
   took only 5.0%. With 100, the fourth took 31.3%. With 1,000, every shard held
   25.0-25.1%. More points cost a longer table to search: 0.9 µs a lookup, against
   0.5 µs for modulo, where a request takes about 1 ms.
+
+#### Three shard databases
+
+`DB_SHARDS=3` puts the links on `shard-0`, `shard-1` and `shard-2`, three more
+Postgres containers, routed by the ring above ([CONTRACT.md](CONTRACT.md#sharding)).
+Each shard's `urls` table has the code as its key, with no id and no sequence:
+codes are random, so a shard needs nothing from any other database to store a link.
+A code's click counts live on its shard, and the click worker writes one upsert per
+shard, each with its own "counted up to here" row. That keeps counting exactly once
+without a transaction across databases.
+
+```sh
+docker compose run --rm --no-deps -T -e DB_SHARDS=3 -v ./apps/ruby:/app:ro \
+  -v ./scripts/shard_backfill.rb:/shard_backfill.rb:ro ruby ruby /shard_backfill.rb
+DB_SHARDS=3 docker compose up -d ruby click-worker
+```
+
+The backfill copies what is on the one database to the shards:
+
+```
+urls            380,001 read,   380,001 copied (shard-0 126,626, shard-1 126,269, shard-2 127,106) in 2.7 s, 143,264 rows/s
+click_counts    100,237 read,   100,237 copied (shard-0 33,281, shard-1 33,173, shard-2 33,783) in 0.5 s, 187,679 rows/s
+```
+
+`./scripts/sharding.sh`: 2,000 reads/s with the cache off (so every lookup reaches
+Postgres) and 320 writes/s, for 30 s, through the load balancer:
+
+| | Reads p50 / p99 | Writes p50 / p99 | Errors | Transactions/s on each database |
+| --- | --- | --- | --- | --- |
+| One database, sequence codes | 0.8 / 5.2-40.4 ms | 1.1 / 6.6-41.2 ms | 0 | primary 653, replica 2,010 |
+| One database, random codes | 0.8 / 6.7 ms | 1.0 / 6.7 ms | 0 | primary 332, replica 2,010 |
+| Three shards | 0.8 / 5.1-6.7 ms | 1.0 / 5.9-7.4 ms | 0 | 773, 771, 790 |
+
+p99 ranges are over five runs of each (one run for random codes on one database).
+
+- **Sharding moved the work, not the latency.** Each shard ran a third of the reads
+  and a third of the writes, about 780 transactions/s, where one replica ran 2,010
+  and the primary every write. p50 didn't change. On one laptop the shards share the
+  same CPUs and disk, so there is no capacity to gain: that comes from putting each
+  shard on its own machine.
+- **The long tails went away with random codes on one database too.** With
+  sequence codes, one database's p99 ranged from 5.2 ms to 40.4 ms between runs;
+  with random codes it was 6.7 ms, inside the shards' range. So they came with the
+  codes, not with having one database (one run: a hint, not proof). A sequence
+  write is two transactions, `nextval` then the `INSERT` (653/s on the primary for
+  320 writes/s); a random one is one (332/s).
+- **Count what the database counts.** Postgres reports each connection's
+  transactions at most once a second, and an idle one only after 10 s, so the
+  script waits 11 s before reading the totals. Without the wait they came up 3-4% short.
+

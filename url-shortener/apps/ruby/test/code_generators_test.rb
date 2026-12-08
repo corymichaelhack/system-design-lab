@@ -128,6 +128,27 @@ class CodeGeneratorsTest < Minitest::Test
     assert_raises(RandomCodes::NoFreeCode) { codes.insert(conn, "https://example.com/new") }
   end
 
+  # Sharded: the code picks the shard, so it has to exist before the insert.
+  def test_attempt_hands_each_new_code_to_the_block_until_one_is_stored
+    picks = %w[aaaaaaa bbbbbbb]
+    tried = []
+    codes = RandomCodes.new(length: 7, on_collision: -> { @collisions += 1 }, random: ->(_) { picks.shift })
+
+    code = codes.attempt { |c| tried << c; c == "bbbbbbb" }
+
+    assert_equal "bbbbbbb", code
+    assert_equal %w[aaaaaaa bbbbbbb], tried
+    assert_equal 1, @collisions
+  end
+
+  def test_attempt_gives_up_after_its_attempts
+    codes = RandomCodes.new(length: 7, attempts: 3, random: ->(_) { "aaaaaaa" })
+    tries = 0
+
+    assert_raises(RandomCodes::NoFreeCode) { codes.attempt { tries += 1; false } }
+    assert_equal 3, tries
+  end
+
   def test_random_codes_must_be_6_to_16_characters
     assert_raises(ArgumentError) { build("random", length: 5) }
     assert_raises(ArgumentError) { build("random", length: 17) }

@@ -206,8 +206,12 @@ first three weekends didn't touch, most important first.
   - Step 1 of 4, the router: of the 380,001 codes, 3 shards to 4 moves 75.0% with modulo (50.0%
     between the old shards) and 25.1% with a 1,000-point ring, all to the new shard
     (`scripts/shard_moves.rb`)
-  - Next: 3 shard databases behind `DB_SHARDS=3` (2), add a fourth while serving (3), the
-    panel and experiments learn shards and it becomes the default (4)
+  - Step 2 of 4, three shard databases behind `DB_SHARDS=3`: links keyed by code, random codes,
+    click counts per shard with per-shard progress (no transaction across databases).
+    `scripts/shard_backfill.rb` copied 380,001 links in 2.7 s. At 2,000 reads/s (cache off) +
+    320 writes/s, each shard ran ~780 transactions/s; p50 unchanged (`./scripts/sharding.sh`)
+  - Next: add a fourth while serving (3), the panel and experiments learn shards and it
+    becomes the default (4)
 - [ ] Failover: promote the replica when the primary dies. How long are writes down, and how
   many confirmed writes are lost with async replication?
 - [ ] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test

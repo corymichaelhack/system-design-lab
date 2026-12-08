@@ -53,3 +53,41 @@ class HashRing
     @points[@positions.bsearch_index { _1 >= h } || 0].last
   end
 end
+
+# The shard settings, shared by the app and the click worker:
+#
+#   DB_SHARDS            how many shards; 0 (the default) means one database, no sharding
+#   DATABASE_SHARD_URLS  comma-separated connection URLs; the first DB_SHARDS are used,
+#                        named shard-0, shard-1, ... by position
+#   SHARD_ROUTER         ring (the default) or modulo
+#   SHARD_VNODES         points per shard on the ring (default 1000)
+#
+# Listing more URLs than DB_SHARDS uses lets one setting add a shard: 3 to 4.
+class ShardConfig
+  ROUTERS = %w[ring modulo].freeze
+
+  attr_reader :router, :urls # urls: { "shard-0" => "postgres://..." }
+
+  def initialize(router, urls)
+    @router = router
+    @urls = urls
+  end
+
+  # nil when DB_SHARDS is 0 or unset.
+  def self.from_env(env)
+    count = Integer(env.fetch("DB_SHARDS", "0"))
+    return nil unless count.positive?
+
+    all = env.fetch("DATABASE_SHARD_URLS").split(",").map(&:strip)
+    raise ArgumentError, "DB_SHARDS=#{count}, but DATABASE_SHARD_URLS lists #{all.size}" if count > all.size
+
+    urls = all.first(count).each_with_index.to_h { |url, i| ["shard-#{i}", url] }
+    router =
+      case (kind = env.fetch("SHARD_ROUTER", "ring"))
+      when "ring" then HashRing.new(urls.keys, vnodes: Integer(env.fetch("SHARD_VNODES", "1000")))
+      when "modulo" then ModuloRouter.new(urls.keys)
+      else raise ArgumentError, "SHARD_ROUTER must be one of #{ROUTERS.join(', ')}, not #{kind.inspect}"
+      end
+    new(router, urls)
+  end
+end

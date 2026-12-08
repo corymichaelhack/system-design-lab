@@ -19,6 +19,13 @@ Routing the 380,001 real codes from 3 shards to 4: modulo moves 75.0% of them, t
 thirds of those between shards that were already there; a ring with 1,000 points
 per shard moves 25.1%, all to the new shard.
 
+Sharding, step 2 of 4: three shard databases behind `DB_SHARDS=3`. Each shard's
+table is keyed by code, with no id; codes are random; a code's click counts live on
+its shard. A backfill copied the 380,001 links in 2.7 s. Under 2,000 reads/s with
+the cache off plus 320 writes/s, each shard ran about 780 transactions/s, where one
+replica had run 2,010; p50 didn't move. On one laptop that's all sharding can show:
+the work moves, the CPUs stay the same.
+
 ## What runs now
 
 | Piece | Where | What it does |
@@ -32,6 +39,11 @@ per shard moves 25.1%, all to the new shard.
 | Control panel | [panel/](../panel/), [scripts/code_scan.rb](../scripts/code_scan.rb) | A "Codes" switch, counter calls/s on the Postgres primary with a chart, its newest codes, and "Scan for links" |
 | Shard routers | [apps/ruby/lib/shard_router.rb](../apps/ruby/lib/shard_router.rb) | `ShardHash` (first 4 bytes of MD5), `ModuloRouter`, `HashRing` (points per shard at the hash of `name#n`); not used by the app yet |
 | Shard moves | [scripts/shard_moves.rb](../scripts/shard_moves.rb) | Routes every code in Postgres to 3 shards, then 4: how even, and how many move |
+| Shards | `shard-0`..`shard-2` in [docker-compose.yml](../docker-compose.yml), [db/shards/001_schema.sql](../db/shards/001_schema.sql) | Three more Postgres containers, always running; used only with `DB_SHARDS=3` |
+| Sharded store | [apps/ruby/lib/sharded_url_store.rb](../apps/ruby/lib/sharded_url_store.rb), `ShardConfig` in [shard_router.rb](../apps/ruby/lib/shard_router.rb) | One `UrlStore` per shard; makes a random code, then stores it on its shard (`RandomCodes#attempt`) |
+| Sharded click counting | [apps/ruby/lib/click_counter.rb](../apps/ruby/lib/click_counter.rb) | One upsert per shard, each with its own `click_progress` row |
+| Backfill | [scripts/shard_backfill.rb](../scripts/shard_backfill.rb) | Copies db's links and click counts to their shards, 10,000 rows a batch; safe to run again |
+| Comparison | [scripts/sharding.sh](../scripts/sharding.sh) | Each `DB_SHARDS` setting under reads (cache off) and writes: latency, and transactions/s on each database |
 
 ## Numbers
 
@@ -64,6 +76,17 @@ From 3 shards to 4, the 380,001 codes in Postgres ([README](../README.md#shardin
 
 A lookup takes 0.5 µs with modulo and 0.9 µs on the 1,000-point ring.
 
+Backfill to 3 shards: 380,001 links in 2.7 s (126,626 / 126,269 / 127,106) and
+100,237 click counts in 0.5 s; a second run copied 0.
+
+2,000 reads/s with the cache off and 320 writes/s, 30 s ([README](../README.md#three-shard-databases)):
+
+| | Reads p50 / p99 | Writes p50 / p99 | Transactions/s |
+| --- | --- | --- | --- |
+| One database, sequence codes (5 runs) | 0.8 / 5.2-40.4 ms | 1.1 / 6.6-41.2 ms | primary 653, replica 2,010 |
+| One database, random codes (1 run) | 0.8 / 6.7 ms | 1.0 / 6.7 ms | primary 332, replica 2,010 |
+| Three shards (5 runs) | 0.8 / 5.1-6.7 ms | 1.0 / 5.9-7.4 ms | 773 / 771 / 790 |
+
 ## Decisions and their trade-offs
 
 - **The default stays `sequence` until sharding.** Every earlier result was measured
@@ -89,9 +112,9 @@ A lookup takes 0.5 µs with modulo and 0.9 µs on the 1,000-point ring.
 - **`ON CONFLICT (code) DO NOTHING`, not catching the unique violation.** No error to
   handle and no failed statement; an empty result means "taken, try another". After
   5 taken in a row the space is too full, and the app answers 500.
-- **Random links still get a row id from the table's sequence.** It's internal and
-  never leaves the database; a sharded table would have one per shard, or use the
-  code as its key.
+- **Random links still get a row id from the table's sequence, on one database.**
+  It's internal and never leaves the database. A shard's table has no id: the code
+  is its key, so a shard needs no sequence at all.
 
 - **Sharding comes in as a setting, and becomes the default last.** Steps: the
   router (1), three shard databases behind `DB_SHARDS` (2), adding a fourth while
@@ -110,12 +133,39 @@ A lookup takes 0.5 µs with modulo and 0.9 µs on the 1,000-point ring.
   (Redis Cluster's 16,384): as good, with a table to keep instead of points to
   compute; it comes back with the Redis cluster.
 
+- **Each shard is a `UrlStore` of its own; `ShardedUrlStore` only routes.** Same
+  methods as `UrlStore`, so the cache and the app didn't change. The code has to
+  exist before the insert (it picks the shard), so `RandomCodes#attempt` hands each
+  new code to a block that stores it on its shard; a taken code's replacement may
+  land on another shard.
+- **Shards are named by their place in `DATABASE_SHARD_URLS`.** The apps use the
+  first `DB_SHARDS`, so the list can name a shard before it's used: step 3 adds one
+  by changing one number.
+- **Click counting: a progress row per shard, not a transaction across shards.**
+  Two-phase commit would make a batch atomic across databases, at the price of a
+  coordinator and locks held while it waits. Per-shard progress makes each shard's
+  part safe to repeat instead: if shard-0 commits and shard-1 fails, the retry skips
+  what shard-0 recorded. The cost: one stream for all shards, so a batch is
+  acknowledged only when every shard has it, and with one shard down counting stops
+  everywhere (nothing is lost; it waits). A stream per shard would fix that.
+- **Unset, `CODE_STRATEGY` means sequence on one database and random on shards.**
+  Asking for another strategy with `DB_SHARDS` stops the app at startup, saying why.
+- **The shards always run, without replicas.** Three idle Postgres containers cost
+  little, and the apps need them only with `DB_SHARDS`. Replicas would double them;
+  the cache takes most reads, and failover is the next checklist item.
+- **The backfill reads by key (`WHERE id > last`), not `OFFSET`,** so every batch
+  costs the same, and inserts with `ON CONFLICT DO NOTHING`, so it can run again.
+
 ## What broke, and what it taught
 
 | Symptom | Cause | Lesson |
 | --- | --- | --- |
 | The scanner found 457 of 1,000 for `ranges`, where nearly all should hit | It counted distinct links found, and neighbouring samples guess the same codes | Count what you mean (each guess), and check the counter on a case you can work out: blocks of 10 must give 70%, and then it did |
 | I guessed Snowflake codes would reach 11 characters in 2029 | A guess | Computed: May 2032. Compute it |
+| A new sharded click test found nothing counted on shard-0 | The test: a fresh counter first reads every shard's progress, so with shard-1 down it failed before writing anything | Start the test from a running counter, as the one-database tests do. The behaviour is right: no counting until every shard answers |
+| The first one-database run had a p99 of 40.4 ms and dropped 14 writes | A stall in that run; later runs gave 5.2-10.1 ms | One run is an anecdote. Run again, in the other order, before explaining a difference |
+| Transactions came up 3-4% short of the requests | Postgres reports a connection's counts at most once a second, and an idle one only after 10 s | Wait 11 s before reading `pg_stat_database`; then 2,320 requests/s showed as 2,334 transactions/s |
+| A check of six new codes looked at only the first | `docker compose exec` inside a `while read` loop read the loop's input | Give commands inside such loops `< /dev/null` |
 | The ring test said codes moved between every pair of shards | The test, not the ring: in `(to = x) unless to == y`, Ruby checks the condition first, while `to` is still nil | Make the tests fail on purpose too: with modulo swapped into the ring, the 5 ring tests failed, so they can catch it |
 
 ## Interview questions this weekend answers
@@ -149,16 +199,22 @@ A lookup takes 0.5 µs with modulo and 0.9 µs on the 1,000-point ring.
 - *Why virtual nodes?* One point per shard cuts the ring into a few arcs of random
   length: one shard of 3 held 45%. 1,000 points per shard brought every shard
   within 0.2 points of even, for 0.4 µs more per lookup.
+- *How do you keep codes unique across shards?* Let the code pick the shard. A code
+  can only ever be on one shard, so that shard's primary key is a global uniqueness
+  check, with no coordination between shards.
+- *How do you count clicks exactly once across shards?* Not with one transaction
+  across databases. Each shard records, with its counts, the last event it counted;
+  a retry skips what each shard already has.
+- *Does sharding make it faster?* It moves work: each of 3 shards ran a third of the
+  transactions. On one machine p50 didn't change. Capacity comes from giving each
+  shard its own machine, and it costs queries across shards and a harder failover.
 
 ## Next: the rest of sharding
 
-2. Three shard databases behind `DB_SHARDS=3`. Each shard's table has `code` as its
-   primary key; codes are random; click counts live with their link, and the click
-   worker keeps one "counted up to here" marker per shard, so each shard counts a
-   click exactly once with no transaction across databases. A load test: one
-   database against three.
 3. Add a fourth shard while serving: new writes go to the new layout, reads try the
    new owner and then the old one, and a script copies the codes that move. Rows
    moved, time taken and errors under load, with modulo and with the ring.
 4. The panel, `experiment.sh` and the other scripts learn shards; sharding and
-   random codes become the default.
+   random codes become the default. `smoke.sh` first: on shards its 18 API checks
+   pass, then its expiry fixture (an `UPDATE` on `db`) finds no row, and its replica
+   and dropped-connection checks look only at `db`.

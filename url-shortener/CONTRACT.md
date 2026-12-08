@@ -114,7 +114,7 @@ offers one must make codes the same way:
 | `sequence` (default) | Steps 1-3 above | One per link | 6 characters for the first 56 billion; consecutive |
 | `ranges` | `SELECT nextval('url_id_blocks')` reserves ids N to N+999 (that sequence counts in thousands, from 10^10). Hand them out in order from memory, then reserve another block. Steps 2-3 | One per 1,000 links per instance | 6 characters; an instance that stops loses the rest of its block |
 | `snowflake` | id = (milliseconds since 2026-01-01T00:00:00Z) << 22 \| worker << 12 \| counter. The worker is `nextval('snowflake_workers') % 1024`, taken once per process on its first write. The counter starts at 0 each millisecond; after 4,096 ids in one, wait for the next. If the clock steps back up to 10 ms, wait until it passes the last id's time; further back, refuse (500). Steps 2-3 | One per process | 10 characters (11 from May 2032); ordered by time |
-| `random` | `CODE_LENGTH` (6-16, default 7) characters from the base62 alphabet, from a cryptographically secure generator. `INSERT INTO urls (code, long_url) VALUES ($1, $2) ON CONFLICT (code) DO NOTHING RETURNING id`; no row back means the code was taken: try another, up to 5 times in all, then answer 500 | None | `CODE_LENGTH` characters; no order to guess |
+| `random` | `CODE_LENGTH` (6-16, default 7) characters from the base62 alphabet, from a cryptographically secure generator. `INSERT INTO urls (code, long_url) VALUES ($1, $2) ON CONFLICT (code) DO NOTHING RETURNING code`; no row back means the code was taken: try another, up to 5 times in all, then answer 500 | None | `CODE_LENGTH` characters; no order to guess |
 
 The sequences for `ranges` and `snowflake` are in
 [db/init/005_code_generation.sql](db/init/005_code_generation.sql).
@@ -131,6 +131,48 @@ The sequences for `ranges` and `snowflake` are in
 - **If the replica can't be reached, read from the primary.** After 3 failures in a
   row, skip the replica for 5 s, then try it again (a circuit breaker, as for Redis).
   Log once when the circuit opens and once when it closes.
+
+## Sharding
+
+`DB_SHARDS=N` (N > 0) puts the links on N databases, the shards, in place of
+`DATABASE_URL` and its replica. Unset or `0`: one database, as above.
+
+- **The shards** are the first N URLs in `DATABASE_SHARD_URLS` (comma-separated),
+  named `shard-0`, `shard-1`, ... by position. Each has the schema in
+  [db/shards/001_schema.sql](db/shards/001_schema.sql): `urls` keyed by `code`, with no
+  id and no sequence, plus `click_counts` and `click_progress`. No replicas.
+- **The hash of a code** is the first 4 bytes of its MD5, read as an unsigned
+  big-endian number: `MD5("abc")` = `90015098...`, so 2416005272. In SQL:
+  `('x' || substr(md5(code), 1, 8))::bit(32)::bigint`.
+- **Which shard holds a code** (`SHARD_ROUTER`):
+  - `ring` (default): each shard has `SHARD_VNODES` (1000) points at the hash of
+    `"<name>#<n>"`, n from 0. Sort the points by position, then name. A code belongs
+    to the first point at or after its hash; past the last point, to the first.
+  - `modulo`: shard number hash mod N.
+- **Writes need random codes.** Unset, `CODE_STRATEGY` means `random` when sharded;
+  any other strategy refuses to start, since it makes codes from one shared counter.
+  Make a code, then store it on its shard: `INSERT INTO urls (code, long_url) VALUES
+  ($1, $2) ON CONFLICT (code) DO NOTHING RETURNING code`. Taken: make another, which
+  may go to another shard; 5 tries in all, then 500.
+- **Reads ask the code's shard only:** lookups, redirects and stats. A shard that
+  can't be reached is a 503 for its codes (the cache still answers the ones it has);
+  the other shards' codes are unaffected.
+- **Click counts live on the code's shard.** The worker splits each batch by shard
+  and writes one upsert per shard, in name order, each recording this consumer's
+  progress on that shard (see [Click tracking](#click-tracking)).
+- **From one database to shards:** [scripts/shard_backfill.rb](scripts/shard_backfill.rb)
+  copies every link and click count to its shard. Run it before switching
+  `DB_SHARDS` on; links made on one side afterwards aren't on the other.
+
+To check an implementation's routing:
+
+| Code | Hash | Ring, 3 shards | Ring, 4 shards | Modulo, 3 shards |
+| --- | --- | --- | --- | --- |
+| `100000` | 351150826 | shard-2 | shard-3 | shard-1 |
+| `aUL5BH` | 1850918077 | shard-1 | shard-3 | shard-1 |
+| `6H7OVg6` | 12922974 | shard-1 | shard-3 | shard-0 |
+| `1x3W1WZ` | 789112395 | shard-2 | shard-2 | shard-0 |
+| `gdevGpr` | 3906559373 | shard-1 | shard-1 | shard-2 |
 
 ## Database connections
 
@@ -248,6 +290,13 @@ share one queue and one worker.
   them again, and logs how many. This relies on each consumer getting its events in ID
   order. Moving events between consumers (`XAUTOCLAIM`) would need them checked
   against the progress of the consumer that first read them.
+- **Sharded (`DB_SHARDS`), one upsert per shard.** A code's counts go to the shard
+  that holds its link, and each shard keeps its own `click_progress` row, written by
+  that shard's upsert. No transaction spans two databases: if one shard commits and
+  the next fails, the retry finds the first shard's events at or below its recorded
+  ID and counts only the rest. The batch is acknowledged once every shard has it, so
+  with one shard down, counting stops for every shard until it's back (the clicks
+  wait in the stream).
 - **If the stream and group are gone** (a Redis with nothing on disk restarted), the
   worker creates them again and logs that the clicks waiting on it are lost.
 - **The queue is measured from outside the worker** by `queue-exporter`
@@ -296,7 +345,11 @@ still reaches the origin directly.
 | `DATABASE_REPLICA_URL` | `postgres://app:app@db-replica:5432/shortener` | Read replica connection |
 | `READ_REPLICA_ENABLED` | `true` | `false` sends lookups to the primary, for before/after load tests |
 | `REDIS_URL` | `redis://cache:6379` | Redis connection |
-| `CODE_STRATEGY` | `sequence` | How new links get their codes: `sequence`, `ranges`, `snowflake` or `random` (see [Code generation](#code-generation)) |
+| `CODE_STRATEGY` | (unset) | How new links get their codes: `sequence`, `ranges`, `snowflake` or `random` (see [Code generation](#code-generation)). Unset: `sequence` on one database, `random` when sharded |
+| `DB_SHARDS` | `0` | Shards to spread the links over; `0` is one database (see [Sharding](#sharding)) |
+| `DATABASE_SHARD_URLS` | `postgres://app:app@shard-0:5432/shortener,...` | Every shard's connection, in order; the first `DB_SHARDS` are used |
+| `SHARD_ROUTER` | `ring` | Which shard holds a code: `ring` (consistent hashing) or `modulo` |
+| `SHARD_VNODES` | `1000` | Points per shard on the ring |
 | `CODE_LENGTH` | `7` | Characters in a random code (6-16); `random` only |
 | `REDIS_TIMEOUT` | `0.05` | Seconds a Redis call (connect, read or write) may take before it fails; both Redis connections |
 | `DB_STATEMENT_TIMEOUT` | `0.2` | Seconds a Postgres statement may run before Postgres cancels it and the app answers 503; `0` for no limit |

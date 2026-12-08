@@ -79,6 +79,38 @@ class ShardRouterTest < Minitest::Test
     shares.each_value { |share| assert_in_delta 1 / 3r, share, 0.05 }
   end
 
+  URLS = %w[shard-0 shard-1 shard-2 shard-3].map { "postgres://app@#{_1}:5432/shortener" }.join(",")
+
+  def test_without_db_shards_there_is_one_database
+    assert_nil ShardConfig.from_env({})
+    assert_nil ShardConfig.from_env("DB_SHARDS" => "0", "DATABASE_SHARD_URLS" => URLS)
+  end
+
+  def test_db_shards_takes_that_many_urls_from_the_list_and_names_them_by_position
+    config = ShardConfig.from_env("DB_SHARDS" => "3", "DATABASE_SHARD_URLS" => URLS)
+
+    assert_equal THREE, config.urls.keys
+    assert_equal "postgres://app@shard-2:5432/shortener", config.urls["shard-2"]
+    assert_instance_of HashRing, config.router
+    assert_equal [THREE, 1000], [config.router.shards, config.router.vnodes]
+  end
+
+  def test_the_router_and_its_points_per_shard_can_be_set
+    modulo = ShardConfig.from_env("DB_SHARDS" => "4", "DATABASE_SHARD_URLS" => URLS, "SHARD_ROUTER" => "modulo")
+    ring = ShardConfig.from_env("DB_SHARDS" => "2", "DATABASE_SHARD_URLS" => URLS, "SHARD_VNODES" => "10")
+
+    assert_instance_of ModuloRouter, modulo.router
+    assert_equal FOUR, modulo.router.shards
+    assert_equal 10, ring.router.vnodes
+  end
+
+  def test_more_shards_than_urls_or_an_unknown_router_stops_the_app_at_startup
+    assert_raises(ArgumentError) { ShardConfig.from_env("DB_SHARDS" => "5", "DATABASE_SHARD_URLS" => URLS) }
+    assert_raises(ArgumentError) do
+      ShardConfig.from_env("DB_SHARDS" => "3", "DATABASE_SHARD_URLS" => URLS, "SHARD_ROUTER" => "jump")
+    end
+  end
+
   def test_shards_must_be_named_once_each
     assert_raises(ArgumentError) { ModuloRouter.new([]) }
     assert_raises(ArgumentError) { HashRing.new(%w[shard-0 shard-0], vnodes: 8) }

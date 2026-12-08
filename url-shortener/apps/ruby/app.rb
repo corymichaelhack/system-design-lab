@@ -4,6 +4,8 @@ require "time"
 require "uri"
 require "redis-client"
 require_relative "lib/url_store"
+require_relative "lib/sharded_url_store"
+require_relative "lib/shard_router"
 require_relative "lib/cached_url_store"
 require_relative "lib/rate_limiter"
 require_relative "lib/click_recorder"
@@ -25,13 +27,18 @@ class Shortener < Sinatra::Base
       PgPool.new(url, size: pool_size, statement_timeout: statement_timeout,
                       on_wait: ->(seconds) { Metrics::POOL_WAIT.observe(seconds, labels: { pool: name }) })
     end
-    primary = new_pool.call(ENV.fetch("DATABASE_URL"), "primary")
-    # READ_REPLICA_ENABLED=false sends lookups to the primary, for comparisons.
-    replica_url = ENV["DATABASE_REPLICA_URL"] if ENV.fetch("READ_REPLICA_ENABLED", "true") == "true"
-    replica = replica_url && new_pool.call(replica_url, "replica")
-    # How new links get their codes: sequence (the default), ranges, snowflake or
-    # random (CONTRACT.md, "Code generation"). CODE_LENGTH is for random codes.
-    strategy = ENV.fetch("CODE_STRATEGY", "sequence")
+    # DB_SHARDS: the links split across several databases by code (CONTRACT.md,
+    # "Sharding"). Unset or 0: one database and its read replica.
+    shards = ShardConfig.from_env(ENV)
+    # How new links get their codes: sequence, ranges, snowflake or random
+    # (CONTRACT.md, "Code generation"). CODE_LENGTH is for random codes. Unset:
+    # sequence on one database; sharded, random, the only one with no shared counter.
+    strategy = ENV.fetch("CODE_STRATEGY", "")
+    strategy = shards ? "random" : "sequence" if strategy.empty?
+    if shards && strategy != "random"
+      raise ArgumentError, "DB_SHARDS needs CODE_STRATEGY=random, not #{strategy}: " \
+                           "the others make every code from one shared counter"
+    end
     Metrics::CODE_COUNTER_CALLS.init_label_set(strategy: strategy)
     Metrics::CODE_COLLISIONS.init_label_set(strategy: strategy)
     codes = CodeGenerators.build(
@@ -40,7 +47,20 @@ class Shortener < Sinatra::Base
       on_counter: -> { Metrics::CODE_COUNTER_CALLS.increment(labels: { strategy: strategy }) },
       on_collision: -> { Metrics::CODE_COLLISIONS.increment(labels: { strategy: strategy }) }
     )
-    store = UrlStore.new(primary: primary, replica: replica, codes: codes)
+    store =
+      if shards
+        # One pool per shard, DB_POOL connections each, and no replicas.
+        ShardedUrlStore.new(
+          shards: shards.urls.to_h { |name, url| [name, UrlStore.new(primary: new_pool.call(url, name))] },
+          router: shards.router, codes: codes
+        )
+      else
+        primary = new_pool.call(ENV.fetch("DATABASE_URL"), "primary")
+        # READ_REPLICA_ENABLED=false sends lookups to the primary, for comparisons.
+        replica_url = ENV["DATABASE_REPLICA_URL"] if ENV.fetch("READ_REPLICA_ENABLED", "true") == "true"
+        replica = replica_url && new_pool.call(replica_url, "replica")
+        UrlStore.new(primary: primary, replica: replica, codes: codes)
+      end
 
     cache_enabled = ENV.fetch("CACHE_ENABLED", "true") == "true"
     rate_limit_enabled = ENV.fetch("RATE_LIMIT_ENABLED", "true") == "true"

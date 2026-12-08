@@ -33,6 +33,13 @@ class UrlStore
     @primary.with { |conn| @codes.insert(conn, long_url) }
   end
 
+  # Stores a link under a code made beforehand, on the primary. Returns false if
+  # the code is taken (nothing stored). For a shard, where the code decides the
+  # shard before anything is written (ShardedUrlStore).
+  def insert(code, long_url)
+    @primary.with { |conn| conn.exec_params(INSERT, [code, long_url]).ntuples == 1 }
+  end
+
   # Returns the long URL, or nil if the code is unknown or expired.
   def find(code)
     lookup(code)&.fetch(:long_url)
@@ -58,6 +65,8 @@ class UrlStore
   def stats(code) = read { |pool| stats_on(pool, code) }
 
   private
+
+  INSERT = "INSERT INTO urls (code, long_url) VALUES ($1, $2) ON CONFLICT (code) DO NOTHING RETURNING code".freeze
 
   # Runs a read on the replica, and on the primary if the replica returned nil.
   def read(&query)
