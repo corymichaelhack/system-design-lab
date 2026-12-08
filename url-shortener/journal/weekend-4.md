@@ -34,6 +34,14 @@ writes down for 0.6-0.8 s, failed 39-140 writes with 503, failed no read, and lo
 no click. It also showed that reads stayed on the promoted node; the read pool now
 moves back to the standby.
 
+Failover, step 2 of 4: a watcher promotes the standby when the primary stops
+answering. It checks every second; after 3 missed checks it fences the primary
+(`docker kill`), writes the record and promotes. A killed primary cost 3.3 s with
+no primary, 2.9 s of it noticing; with 1 miss, 1.2 s. A primary that hangs is
+worse: its connections stay open, every app thread waits on it, and reads stop
+too, though few requests fail. And 1 miss turns a 2 s hang the primary would come
+back from into a 4 s failover.
+
 ## What runs now
 
 | Piece | Where | What it does |
@@ -63,7 +71,8 @@ moves back to the standby.
 | Node start | [db/node/start.sh](../db/node/start.sh) | Both nodes: the named one starts as the primary, the other as its standby, after `pg_rewind` if it was a primary (the fence), or a new copy if that fails |
 | Finding the primary | [docker-compose.yml](../docker-compose.yml) | Both nodes in each connection string: `target_session_attrs=read-write` for writes, `prefer-standby` for reads |
 | Switchover | [scripts/switchover.sh](../scripts/switchover.sh) | Checkpoint, stop the primary, check the standby has its last checkpoint, write the record, promote, start the old primary as a standby |
-| Failover under load | [scripts/failover.sh](../scripts/failover.sh) | `switchover`: there and back under reads and writes; writes down, failures, slowest request, clicks queued against counted |
+| Watcher | [scripts/watcher.sh](../scripts/watcher.sh) | Checks the primary every second from this machine; after 3 missed checks: the standby answers? then fence (`docker kill`), write the record, promote |
+| Failover under load | [scripts/failover.sh](../scripts/failover.sh) | `switchover`: there and back; `kill`: the primary dies, the watcher fails over, the old primary rejoins; `pause`: the primary hangs for `PAUSE` s. Writes down, failures, slow requests, clicks queued against counted |
 
 ## Numbers
 
@@ -141,6 +150,24 @@ down, and 2-5 requests per switch waited out the 2 s connect timeout: host noise
 Where reads went at 300 reads/s, cache off (transactions/s, standby / primary):
 before 309 / 14; after a switch, before the fix about 5 / 322, for good; with it,
 0-6 s after 157-167 / 158-165, then 308-313 / 14-17.
+
+An unplanned failover by the watcher, the same load
+([README](../README.md#an-unplanned-failover-the-watcher)):
+
+| | Kill, 3 misses (3 runs) | Kill, 1 miss | Hang 10 s, 3 misses (4 runs) | Hang 2 s, 3 misses | Hang 2 s, 1 miss |
+| --- | --- | --- | --- | --- | --- |
+| No primary | 3.25-3.27 s | 1.20 s | 4.42-4.51 s | no failover | 2.32 s |
+| The last missed check | 2.87-2.88 s | 0.84 s | 3.94-4.00 s | 1 missed only | 1.80 s |
+| Writes down | 3.1 s | 1.0 s | 4.1-6.1 s | 2.1 s | 4.0 s |
+| Writes that got 503 | 272-503 | 103 | 36-42 | 2 | 34 |
+| Reads that failed | 0 | 0 | 0 | 0 | 0 |
+| Requests over 1 s | 2-690 | 225 | 844-858 | 393 | 802 |
+| Old primary streams again | 1.41-1.99 s | 1.44 s | 1.37-1.65 s | - | 1.52 s |
+
+Clicks: counted was never below queued (equal, or 1-9 above: clicks the apps
+called `unavailable` that Redis had stored). In 2 of 7 runs the apps' Redis circuit
+breaker opened around the failover and dropped 1,693 and 2,555 clicks; in two runs
+without a failover, no Redis write timed out.
 
 ## Decisions and their trade-offs
 
@@ -279,6 +306,26 @@ before 309 / 14; after a switch, before the fix about 5 / 322, for good; with it
   every connection (HikariCP's `maxLifetime`), reconnects all the time to catch a
   rare event. If no standby is up, a connection waits 5 s before it looks again:
   reads come back a few seconds late rather than reconnecting on every request.
+- **The watcher fences before it promotes, and promotes nothing if the fence
+  fails.** It can't tell a dead primary from a slow one, or from one it alone can't
+  reach. Killing first means a primary that wakes up can't take writes next to the
+  new one. The cost: a primary that was fine gets killed, and must rewind. The
+  other order is faster by the kill (0.16-0.32 s) and risks split brain.
+- **It checks the standby before it kills anything.** With no standby to promote,
+  killing the primary turns "slow" into "down".
+- **3 misses, 1 s apart, 1 s timeout.** Measured: 1 miss notices a kill in 0.84 s
+  but killed a primary that a 2 s hang would have given back. 3 misses ride out a
+  2 s hang and cost 2 s more on a real death. Patroni's defaults are slower still
+  (a 30 s lease, renewed every 10 s): a false failover costs more than a few
+  seconds of writes.
+- **One watcher, on the host, through the published ports.** The simplest thing
+  that can fence (it needs Docker). It's a single point of failure and sees the
+  primary from one place; real setups need a majority of several watchers, or a
+  lease in etcd that the primary itself must renew. `switchover.sh` refuses to
+  run while it runs.
+- **A perl `alarm` ends each check, not `connect_timeout`.** libpq counts
+  `connect_timeout=1` as 2 s. The alarm also covers a query that hangs after the
+  connection is made.
 
 ## What broke, and what it taught
 
@@ -301,6 +348,11 @@ before 309 / 14; after a switch, before the fix about 5 / 322, for good; with it
 | The old primary took 5.9 s to rejoin as a standby | `docker compose up --wait` waited for the healthcheck, which runs every 5 s | Wait for what counts: the new primary's `pg_stat_replication` showed it streaming 0.35 s after it started |
 | After a switchover the new primary took every read (322 transactions/s) and the new standby about 5, for good | A promotion keeps the standby's connections open, and the read pool reconnects only when one breaks | Check where the work goes after a change, not only that nothing failed. The read pool now watches `in_hot_standby` |
 | The safety check before the promotion was 0.66 s of a 1.1 s outage | A `docker compose run` container to read the control file (0.28 s), and two `psql` calls | Time each step of an outage. `docker run --volumes-from` (0.12 s) and one query brought the check to 0.5 s |
+| After a kill, `pg_rewind` failed: "another postmaster (PID 1) running", and the node copied the primary again | The killed node's `postmaster.pid` names PID 1. In the new container PID 1 is the start script, alive, and the Postgres that `pg_rewind` runs for crash recovery believed it | Clean stops (step 1) never left the file. Test the crash path too. `PG_GRANDPARENT_PID=$$` tells Postgres that PID is its launcher |
+| Then: "target server needs to use either data checksums or wal_log_hints = on" | That Postgres reads only the config files, not the command line, so it ran with `wal_log_hints` off and wrote that in the control file | A setting on the command line doesn't reach every Postgres that runs on the folder. The start script writes it in `postgresql.auto.conf` before the rewind |
+| Both failures looked fine at first: the node rejoined in under 1 s | The fallback copied the whole primary, which takes 0.5 s for this database | Read what a fallback did, not only that things work. On a big database it would take hours |
+| A rerun said 0 clicks queued | My awk read the label from the wrong field: with `{`, `}` and `"` as separators it's the 3rd, not the 4th | Test a parser on one known line before trusting a zero |
+| A hang dropped 8 more clicks than it queued, it seemed | The apps' Redis write timed out (50 ms) after Redis had stored the click: counted, but reported `unavailable` | Count every outcome (queued, unavailable, refused), and save the apps' logs before a restore recreates them |
 
 ## Interview questions this weekend answers
 
@@ -378,6 +430,22 @@ before 309 / 14; after a switch, before the fix about 5 / 322, for good; with it
   the primary cleanly first, and its shutdown sends the standby all its WAL. Then
   check that the standby has it, and promote. Measured: about 1 s of writes down,
   nothing lost. An unplanned one can lose writes (next step).
+- *How do you know the primary is dead?* You don't: you know it didn't answer.
+  Check it on a schedule and fail over after N misses. Few misses notice a death
+  fast (1.2 s here) but kill primaries that were only slow; more misses wait those
+  out (a 2 s hang: no failover) and cost seconds on a real death (3.3 s).
+- *Why fence before promoting?* A primary that was only slow, or cut off from the
+  watcher alone, still takes writes when it comes back. Kill it, or cut it off
+  (STONITH, revoke its lease), before another is promoted. If the fence fails,
+  promote nothing.
+- *What is worse than a dead database?* A hung one. Its connections stay open, so
+  every request that touches it waits instead of failing, and the threads fill up:
+  here reads stopped too, though they go to the standby. Timeouts in the client
+  and separate pools (bulkheads) keep one slow dependency from taking the rest.
+- *Who watches the watcher?* One watcher is a single point of failure and sees
+  the network from one place. Run several and fail over only on a majority (Redis
+  Sentinel's quorum), or make the primary hold a lease in a consensus store and
+  stop when it can't renew it (Patroni with etcd).
 
 ## Next: ideas from sharding
 
@@ -385,3 +453,7 @@ before 309 / 14; after a switch, before the fix about 5 / 322, for good; with it
   one shard down costs writers nothing.
 - A click stream per shard, so one shard down stops only its own counting.
 - Replicas for the shards, once failover (the next item) works for one primary.
+- A client-side timeout on database calls, or separate thread pools for reads and
+  writes, so a hung primary can't stop reads.
+- The click Redis timeout (50 ms) is tight for a burst: around a failover it opened
+  the circuit breaker twice in 7 runs and dropped 8-13% of a run's clicks.

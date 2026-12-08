@@ -227,6 +227,12 @@ first three weekends didn't touch, most important first.
     under 500 reads/s + 205 writes/s: writes down 627-810 ms, 39-140 writes got 503,
     0 reads failed, every click counted (`./scripts/failover.sh switchover`). The read pool
     now leaves a promoted node, so reads go back to the standby
+  - Step 2 of 4, an unplanned failover: `scripts/watcher.sh` checks the primary every second;
+    after 3 missed checks it fences it (`docker kill`), writes the record and promotes. Primary
+    killed under load: no primary for 3.25-3.27 s (2.9 s of it noticing), writes down 3.1 s,
+    272-503 writes got 503, 0 reads failed; 1.20 s with 1 miss. A 10 s hang: 4.4-4.5 s, and
+    every request waited, reads too. A 2 s hang: 3 misses wait it out; 1 miss kills the primary
+    and doubles the outage. `pg_rewind` after a crash needed two start script fixes
 - [ ] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test
   tables, what broke and why, what changes at 100x
 

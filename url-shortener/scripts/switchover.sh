@@ -20,6 +20,8 @@
 #
 #   ./scripts/switchover.sh               swap the roles
 #   ./scripts/switchover.sh db            make db the primary; nothing to do if it is
+#
+# It refuses to run while scripts/watcher.sh does.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -34,6 +36,11 @@ esac
 if [[ -n ${1:-} ]]; then
   [[ $1 == db || $1 == db-replica ]] || { echo "usage: $0 [db|db-replica]" >&2; exit 2; }
   if [[ $1 == "$old" ]]; then echo "$old is the primary already"; exit 0; fi
+fi
+# The watcher would see the primary stop and fail over in the middle of this.
+if [[ -f runtime/watcher.pid ]] && kill -0 "$(cat runtime/watcher.pid)" 2>/dev/null; then
+  echo "scripts/watcher.sh is running (pid $(cat runtime/watcher.pid)); stop it first" >&2
+  exit 1
 fi
 
 sql() { docker compose exec -T "$1" psql -U app -d shortener -Atqc "$2" < /dev/null; }

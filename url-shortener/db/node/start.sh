@@ -17,7 +17,8 @@ primary=${primary:-db}
 
 # Settings both nodes need in either role. They go on the command line so they
 # don't depend on a data folder's postgresql.auto.conf, which pg_basebackup and
-# pg_rewind copy from the other node.
+# pg_rewind copy from the other node. (The postgres that pg_rewind runs for crash
+# recovery doesn't get them: see the rewind below.)
 #   wal_log_hints: pg_rewind needs it to find every page a primary changed.
 settings=(-c wal_log_hints=on)
 
@@ -51,14 +52,20 @@ copy() {
   chmod 700 "$PGDATA" # Postgres refuses to start if others can read its data
 }
 
+# conf_set NAME VALUE: a setting in the data folder's postgresql.auto.conf, in
+# place of any value it had. Every postgres that runs on the folder reads it.
+conf_set() {
+  local conf=$PGDATA/postgresql.auto.conf
+  grep -v "^$1 = " "$conf" > "$conf.new" || true # none yet: grep finds nothing
+  mv "$conf.new" "$conf"
+  echo "$1 = '$2'" >> "$conf"
+}
+
 # Streams from the named primary. application_name is the name the primary shows
 # in pg_stat_replication, and the one synchronous_standby_names uses. The password
 # must not contain spaces or quotes.
 follow() {
-  local conf=$PGDATA/postgresql.auto.conf
-  grep -v '^primary_conninfo' "$conf" > "$conf.new" || true # none yet: grep finds nothing
-  mv "$conf.new" "$conf"
-  echo "primary_conninfo = 'host=$primary user=replicator password=$REPLICATION_PASSWORD application_name=$me'" >> "$conf"
+  conf_set primary_conninfo "host=$primary user=replicator password=$REPLICATION_PASSWORD application_name=$me"
   touch "$PGDATA/standby.signal"
 }
 
@@ -73,9 +80,17 @@ elif [[ ! -f $PGDATA/standby.signal ]]; then
   # history split from the primary's at the promotion. pg_rewind finds that point
   # and copies back every page this node changed after it (crash recovery first,
   # if this node was killed). If the histories never split, it changes nothing.
+  #
+  # A killed node leaves its postmaster.pid, which names PID 1: in this container
+  # that's this script, alive. The crash recovery (a postgres that pg_rewind runs)
+  # would see it and refuse: "another postmaster (PID 1) running". Postgres treats
+  # the PID in PG_GRANDPARENT_PID as its own launcher, so the file counts as stale.
+  # That postgres also gets no command-line settings; without wal_log_hints it
+  # writes "off" in the control file, and pg_rewind refuses to run.
   log "was a primary; rewinding to $primary's history"
   wait_for_primary
-  if ! PGPASSWORD="$POSTGRES_PASSWORD" pg_rewind --target-pgdata="$PGDATA" \
+  conf_set wal_log_hints on
+  if ! PG_GRANDPARENT_PID=$$ PGPASSWORD="$POSTGRES_PASSWORD" pg_rewind --target-pgdata="$PGDATA" \
        --source-server="host=$primary user=$POSTGRES_USER dbname=$POSTGRES_DB"; then
     # pg_rewind can fail, for example when the primary no longer keeps the WAL
     # from where the histories split. Then copy it again, but only if it's the

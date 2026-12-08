@@ -135,7 +135,8 @@ url-shortener/
   scripts/sharding.sh  one database against three shards, under reads and writes
   scripts/shard_move.rb  moves links to a new shard layout: copy, clean, check
   scripts/switchover.sh  a planned switchover: the standby becomes the primary, no write lost
-  scripts/failover.sh    the primary changes under load: what clients see
+  scripts/watcher.sh     watches the primary; fences it and promotes the standby after 3 missed checks
+  scripts/failover.sh    the primary changes under load (switchover, kill, pause): what clients see
   scripts/add-shard.sh  adds a fourth shard under load, ring against modulo
   scripts/timeline.py  what users saw and what happened inside, in 5 s rows
   load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
@@ -1371,7 +1372,10 @@ down, writes failed until it came back. Now either node can be the primary:
   tries has the wrong role.
 - **The healthchecks only ask "does it answer queries?"**, in either role.
 - **`wal_log_hints=on`** on both nodes, on the command line: `pg_rewind` needs it to
-  find every page a primary changed. Turning it on took one restart of `db`.
+  find every page a primary changed. Turning it on took one restart of `db`. Before
+  a rewind, the start script also writes it in `postgresql.auto.conf`: the Postgres
+  that `pg_rewind` runs for crash recovery reads only the files (see the
+  unplanned failover below).
 
 #### A planned switchover
 
@@ -1438,3 +1442,110 @@ that much from run to run.
   clients' timeouts set how long a request could hang.
 - **Every click was counted once.** The worker writes its counts to the primary,
   and in every run the clicks counted equaled the clicks queued.
+
+#### An unplanned failover: the watcher
+
+[scripts/watcher.sh](scripts/watcher.sh) watches the primary and promotes the
+standby when the primary stops answering. Once a second it sends the primary one
+query from this machine, and it waits 1 s for the answer. When 3 checks in a row
+get no answer, it:
+
+1. Checks that the standby answers and is a standby. If not, there is nothing to
+   promote, and it keeps watching.
+2. Fences the old primary: `docker kill`. The primary may be only slow, not dead.
+   If it wakes up after the promotion, two nodes take writes (split brain): the
+   apps connect to the first node in their list that takes writes. If the kill
+   fails, the watcher promotes nothing.
+3. Writes the leader record.
+4. Promotes the standby.
+
+The old primary stays down until someone starts it. Its start script then rewinds
+it and makes it the standby.
+
+```sh
+./scripts/watcher.sh                 # watch until Ctrl-C
+MISSES=1 ./scripts/watcher.sh        # fail over after 1 missed check
+./scripts/failover.sh kill           # the primary dies under load, then rejoins; ~90 s
+./scripts/failover.sh pause          # the primary hangs for 10 s (PAUSE=2: 2 s)
+```
+
+`switchover.sh` refuses to run while the watcher runs: both would act on the same
+primary. The watcher checks through each node's published port, so its `psql`
+waits at least 2 s to connect (libpq counts `connect_timeout=1` as 2). A perl
+`alarm` ends each check after 1 s instead.
+
+The same load as the switchover (500 reads/s with the cache off, 205 writes/s).
+`kill` is `docker kill`: the processes die and their connections close. `pause` is
+`docker pause`: the processes freeze, and their connections stay open, like a
+server that hangs.
+
+| | Kill, 3 misses (3 runs) | Kill, 1 miss | Hang 10 s, 3 misses (4 runs) | Hang 2 s, 3 misses | Hang 2 s, 1 miss |
+| --- | --- | --- | --- | --- | --- |
+| No primary (failure to promotion) | 3.25-3.27 s | 1.20 s | 4.42-4.51 s | no failover | 2.32 s |
+| The last missed check | 2.87-2.88 s | 0.84 s | 3.94-4.00 s | 1 missed only | 1.80 s |
+| Fence and promote | 0.36-0.38 s | 0.34 s | 0.46-0.48 s | - | 0.50 s |
+| Writes down (longest gap between two 201s) | 3.1 s | 1.0 s | 4.1-6.1 s | 2.1 s | 4.0 s |
+| Writes that failed (503) | 272-503 | 103 | 36-42 | 2 | 34 |
+| Reads that failed | 0 | 0 | 0 | 0 | 0 |
+| Requests over 1 s | 2-690 | 225 | 844-858 | 393 | 802 |
+| Slowest request | 2.1-2.3 s | 2.1 s | 6.0 s | 2.1 s | 4.0 s |
+| Old primary streams again, after it starts | 1.41-1.99 s | 1.44 s | 1.37-1.65 s | - | 1.52 s |
+
+- **Noticing is most of the outage.** Of the 3.26 s with no primary, 2.87 s was
+  the wait for 3 missed checks. Fencing and promoting took 0.36 s. With 1 miss,
+  the outage was 1.20 s. The planned switchover needs no noticing: 0.8-0.9 s.
+- **But with 1 miss, a primary that is only slow gets killed.** A 2 s hang with 3
+  misses: the watcher missed one check and waited. Writes were down 2.1 s, and 2
+  failed. The same hang with 1 miss: the watcher killed a primary that was 0.2 s
+  from waking up. Writes were down 4.0 s, 34 failed, and the old primary had to
+  rewind and rejoin. A failover has a cost, so it must not happen for a pause the
+  primary comes back from. Choose the misses from the longest normal pause (a
+  checkpoint, a lock, a host that swaps) and the seconds of writes you can lose.
+  Patroni's defaults are slower still: a 30 s leader lease, renewed every 10 s.
+- **A hung primary is worse than a dead one.** When the primary dies, its
+  connections close and writes fail at once with 503. When it hangs, its
+  connections stay open and queries wait. Each app instance has 5 threads, and
+  within a fraction of a second all of them waited on writes. Reads waited behind
+  them, even though reads go to the standby. In one run, 101 reads finished in the
+  5 s after the hang began, where 2,500 is normal. None failed: they finished in
+  one burst about 2 s after the fence closed the connections. `statement_timeout`
+  can't help, because the frozen server enforces it. The fixes are a timeout in
+  the client, or separate thread pools for reads and writes (bulkheads). Not done
+  here.
+- **A connection to a node that just died can wait for the connect timeout.** In 2
+  of 4 kill runs, 225-690 requests waited about 2 s. For a moment after the kill,
+  Docker's DNS still gave `db`'s address. Nothing answers at that address, so a
+  connection waits for the apps' 2 s connect timeout. In the other runs the
+  connections were refused at once.
+- **`pg_rewind` failed after a crash, in two ways, before it worked.** In step 1
+  every stop was clean. A killed node needs crash recovery first, and `pg_rewind`
+  runs a Postgres of its own for that. First, the killed node's `postmaster.pid`
+  names PID 1, which in the new container is the start script, alive: "another
+  postmaster (PID 1) running". Postgres ignores the PID in `PG_GRANDPARENT_PID`,
+  and the start script now sets it. Second, that Postgres reads only the config
+  files, not the command line. So it ran with `wal_log_hints` off and wrote that in
+  the control file, and then `pg_rewind` refused. The start script now writes the
+  setting in `postgresql.auto.conf` first. Both times the script fell back to a new
+  copy of the primary: 0.5 s for this database, hours for a big one. With both
+  fixes, "servers diverged ..., rewinding from last common checkpoint ..., Done!"
+  in 1.4-2.0 s.
+- **Every time, the old primary had WAL that the standby never got.** `pg_rewind`
+  found the histories split exactly where the standby's WAL ended. The crash
+  recovery always writes past that point, so this alone doesn't show lost writes.
+  Step 3 checks each confirmed write.
+- **The worker counted each click once, but the apps dropped some.** The clicks
+  counted were never fewer than the clicks queued. They were equal, or 1-9 more:
+  clicks that the apps reported as `unavailable` (their Redis write timed out) but
+  that Redis had in fact stored. Around a failover, some of the apps' Redis writes
+  took longer than their 50 ms timeout. In two runs of the same load without a
+  failover, none did. In 2 of 7 runs, 3 timeouts in a row opened the circuit
+  breaker, and the apps dropped clicks for 5 s: 1,693 and 2,555 (8% and 13% of the
+  run). The likely cause is the burst of requests that finish at once after the
+  promotion: the timeout also counts the time a thread waits for the Ruby process.
+  Not fixed here.
+- **One watcher is a single point of failure, and it sees from one place.** It
+  checks from this machine, through Docker's port forwarding, not over the apps'
+  network. If it loses a primary that the apps still reach, it kills a healthy
+  primary. That is why the fence comes before the promotion. Real setups run 3 or
+  more watchers (or let the nodes watch each other through etcd, as Patroni does)
+  and fail over only when a majority agrees.
