@@ -246,7 +246,7 @@ first three weekends didn't touch, most important first.
     its role from the node (`pg_replication_is_replica`), with a roles timeline; the panel
     draws the primary on top and can kill it, switch over and run the watcher. 2,000 reads/s
     (cache on) + 20 writes/s, 2 runs: writes down 2.37 s, 46 failed, 0 reads failed
-- [ ] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test
+- [x] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test
   tables, what broke and why, what changes at 100x
   - Step 1 of 4, the design as it is now: the architecture diagram with the edge, 3 shards,
     the `db`/`db-replica` pair where either can be the primary, the watcher and the records;
@@ -260,6 +260,10 @@ first three weekends didn't touch, most important first.
     design, six deep dives (each with its cost, a number and an analogy), and what can go
     wrong. Acronyms spelled out at first use, plus a Terms table. Shorter Architecture and
     numbers sections, in simple English
+  - Step 4 of 4, at 100 times the traffic: a table of what changes (CDN, load balancers, a
+    Redis cluster, 8-character codes, ~60 shards with standbys, consensus failover, Kafka)
+    and why. `scripts/insert-ceiling.sh`: one Postgres took 9,300-65,000 single-row inserts
+    per second (1-32 connections), with a 0.07 ms disk flush
 
 Smaller versions are enough:
 

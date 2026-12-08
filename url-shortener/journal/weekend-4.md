@@ -80,6 +80,12 @@ dives, and what can go wrong. Each deep dive gives the choice, its cost, a numbe
 and an analogy. Every acronym is spelled out at first use, and a Terms table lists
 them.
 
+README walkthrough, step 4 of 4: what changes at 100 times the traffic. The biggest
+change is to stop requests early: a CDN that answers hot redirects. Shards come
+from the time to copy a database, not from the writes. A new script measured one
+Postgres at 9,300 single-row inserts per second on one connection and 65,000 on
+32. That is 5 times the 100-times peak, on a disk that flushes in 0.07 ms.
+
 ## What runs now
 
 | Piece | Where | What it does |
@@ -265,6 +271,18 @@ Sizes, for the back-of-envelope numbers
 | A cached link | 177 B (URLs average 75 B) | Redis `used_memory` 17.7 MB with 100,000 keys; `MEMORY USAGE` of 2,000 keys: 123 B each, without the key table and TTLs |
 | A click event on the stream | 14 B | 100,000 `XADD`s to a scratch stream: 1.40 MB |
 | A redirect | 349 B of headers, no body | `curl -D -` through `:8080` |
+
+Single-row inserts on one Postgres (`./scripts/insert-ceiling.sh`, shard-3, each
+insert its own commit, two runs):
+
+| Connections | Inserts/s | ms each |
+| --- | --- | --- |
+| 1 | 9,263-9,290 | 0.108 |
+| 4 | 21,338-22,030 | 0.18-0.19 |
+| 16 | 46,815-47,168 | 0.34 |
+| 32 | 64,926-64,937 | 0.49 |
+
+The disk's flush (`pg_test_fsync`, `fdatasync`): 62-69 µs.
 
 ## Decisions and their trade-offs
 
@@ -504,6 +522,8 @@ Sizes, for the back-of-envelope numbers
 | The summary said "14 clicks counted twice" | It said that for any count above the clicks queued. Here they were clicks the apps reported `unavailable` (their Redis write timed out) that Redis had stored | A message that names a cause must be the only cause. Now it says "most likely ... timed out" when the excess fits in the unavailable count |
 | The README's diagram said the edge caches redirects | By default it doesn't (`EDGE_CACHE_SECONDS=0`): a redirect the edge answers is a click never counted. The label said what the edge can do, not what it does | A diagram goes stale silently. Check each box against the settings it runs with |
 | The failover diagram didn't render: "Parse error ... Expecting 'SOLID_ARROW'" | In a Mermaid sequence diagram a `;` ends the line, so "(1 s limit; a primary says false)" became two statements | Render a diagram before committing it. Here: the page in a browser with Mermaid from a CDN |
+| One Postgres committed 9,290 inserts per second on one connection: 0.11 ms each, with `fsync` on | The disk, as Docker's virtual machine sees it, flushes in 62-69 µs | Measure the flush (`pg_test_fsync`) before trusting a commit rate. A server disk gives fewer commits per connection |
+| `insert-ceiling.sh` printed its numbers, then exited 255. The next run exited 1 with no flush line | `grep -m1` closed the pipe early, and `pipefail` failed the script. `docker exec` doesn't stop a process whose client went away, so most likely the first `pg_test_fsync` ran on and deleted the file that the second one used | Read the whole output before grep. Give each run its own test file |
 
 ## Interview questions this weekend answers
 
@@ -632,6 +652,11 @@ Sizes, for the back-of-envelope numbers
 - *How big a cache?* Not "all the links": the hot ones. The hit rate is the share
   of reads that go to cached links. With uniform reads, caching 8.7% of the links
   gave 8% hits; with 90% of reads on 1% of the links, the same cache gave 91%.
+- *What changes at 100 times the traffic?* First, stop requests early: a CDN answers
+  hot redirects, and the clicks come from its logs. Then split what one machine
+  holds: a Redis cluster, about 60 shards with standbys, and Kafka for the clicks.
+  Codes get one more character. And failover needs several watchers that vote,
+  because with 120 nodes a failure is routine.
 
 ## Next: ideas from sharding
 

@@ -79,7 +79,7 @@ Measured: one app instance with 1 vCPU (virtual processor core) took about 3,300
 reads per second. Three took about 6,000, not 9,900, because they share the
 cores of one laptop ([scale out](#scale-out-3-ruby-instances-1-vcpu-each-no-cache)).
 
-### 5. Deep dives (15-20 minutes)
+### 5. Deep dives (15 minutes)
 
 The interviewer picks one or two topics. Each topic gives the choice, its cost, and
 what this lab measured.
@@ -187,6 +187,31 @@ Failures that this lab caused on purpose, and the lesson from each one:
 | Sync replication stopped all writes | With one standby, the loss of either node stops every write. Wait for any 1 of 2 standbys instead (not built yet) |
 | A crash counted a batch of clicks twice | Save the progress in the same transaction as the counts |
 
+### 7. At 100 times the traffic (5 minutes)
+
+At 100 times the traffic: 10 billion new links a month, 4,000 writes and 400,000
+reads per second (1.2 million at peak), and 108 TB of links in 5 years.
+
+| Part | Today | At 100 times | Why |
+| --- | --- | --- | --- |
+| Edge | Does not cache redirects, because a cached redirect hides its click | A real CDN caches hot redirects. The clicks come from its logs | It answered 89.5% of hot traffic. The peak then needs ~60 app instances, not ~600 |
+| Load balancer | One nginx | Many, behind DNS (Domain Name System) or anycast | nginx used ~0.1 ms of CPU per request: 1.2 million requests per second need ~120 cores |
+| Cache | One Redis, 256 MB | A Redis cluster, and a small cache inside each app for the hottest links | One month of links is 1.8 TB. One viral link sends all its reads to one Redis node |
+| Codes | 7 random characters | 8 characters | 600 billion links fill 17% of the 7-character codes: 1 guess in 6 finds a link. With 8 characters: 1 in 360 |
+| Shards | 3, with no standby | About 60 shards of ~2 TB, each with a standby | At 200 MB/s, a copy of 2 TB takes ~3 hours. A new shard moves ~1.7 TB, so the click counting cannot pause for the move |
+| Failover | One watcher on one machine | An agent on each node, and a consensus store (etcd), as Patroni does | With ~120 database nodes, a failure is routine, not rare. Several watchers vote, like a jury, so one wrong watcher cannot kill a healthy primary |
+| Clicks | One Redis Stream, one worker | Kafka, split by shard, with a group of workers | 1.2 million events per second at peak. Full events (~200 B) are 7 TB a day: a log on disk, not memory |
+
+What to say:
+
+- **Do the cheapest thing first: stop requests early.** A CDN answers most redirects
+  near the user, so they never get to the servers.
+- **Shard because of the time to copy, not the writes.** One Postgres here took
+  9,300 inserts per second on one connection, and 65,000 on 32. That is 5 times the
+  peak. But this laptop's disk flushes in 0.07 ms, and a server disk is slower.
+- **With many machines, failures are normal.** Failover must be automatic, and the
+  decision must not depend on one machine.
+
 ## Terms
 
 | Term | Meaning |
@@ -200,20 +225,23 @@ Failures that this lab caused on purpose, and the lesson from each one:
 | circuit breaker | After repeated errors, the app stops calls to a part for a time, then tries again. Like a fuse |
 | consistent hashing, hash ring | A way to place keys on shards, so that a new shard moves only its share of the keys |
 | CPU, vCPU | Central processing unit: a processor. A vCPU (virtual CPU) is one processor core for a container or a virtual machine |
+| DNS, anycast | Domain Name System: turns a name into server addresses. Anycast gives many servers one address, and the network picks the nearest |
+| etcd, Patroni, consensus | etcd is a consensus store: several servers agree on each value by a vote. Patroni uses it to manage Postgres failover |
 | failover, switchover | The standby becomes the primary: after a failure (failover), or on purpose, with nothing lost (switchover) |
 | fencing | Stopping the old primary for certain before a new primary takes writes |
 | hash, MD5 | A function that turns a key into a number that looks random. MD5 (message digest 5) is one such function |
 | HTTP, HTTPS, TLS | Hypertext Transfer Protocol: how the web sends requests. HTTPS is HTTP over TLS (Transport Layer Security), which encrypts it |
 | IP address | Internet Protocol address: the network address of a client |
 | k6, nginx, Prometheus, Grafana | The load-testing tool, the web server (load balancer and edge), the metrics store, and its dashboards |
+| Kafka | A log of events on disk, split into partitions. Workers read the events in order, at their own speed |
 | LRU | Least recently used: when the cache is full, Redis removes the keys that were used longest ago |
 | MB, GB, TB | Megabyte, gigabyte, terabyte: about a million, a billion, a trillion bytes |
 | p50, p99 | Percentiles of latency: 50% (or 99%) of requests finished faster than this |
 | primary, standby, replica | The primary takes the writes. A standby copies its changes and can take over. A read replica is a standby that also answers reads |
+| Redis Stream, `XADD` | A queue in Redis. `XADD` adds an event. `XREADGROUP` reads events for a group of workers. `XACKDEL` marks them done and deletes them |
 | req/s | Requests per second |
 | shard | One of several databases that each hold part of the data |
 | split brain | Two primaries take writes at the same time, and their data cannot be joined again |
-| Redis Stream, `XADD` | A queue in Redis. `XADD` adds an event. `XREADGROUP` reads events for a group of workers. `XACKDEL` marks them done and deletes them |
 | token bucket | A rate limit: a bucket of tokens that refills at a fixed rate. Each request takes one token |
 | TTL | Time to live: how long a cached answer stays before it expires |
 | upsert | Add a row, or change it if it exists already |
@@ -370,7 +398,7 @@ Assumptions:
 
 | | Estimate | Measured | So |
 | --- | --- | --- | --- |
-| Writes | 40/s, 120/s at peak | One Postgres took 500 writes/s, ~1 ms each | One primary takes all the writes |
+| Writes | 40/s, 120/s at peak | One Postgres: 9,300 inserts/s on one connection, 65,000 on 32 (its disk flushes in 0.07 ms) | One primary takes all the writes |
 | Reads | 4,000/s, 12,000/s at peak | One app (1 vCPU): ~3,300 reads/s alone, ~2,000 when 3 share the laptop | 6 app instances at peak, plus 1 spare |
 | A link on disk | 500 B | 147 B on a shard: a 67 B URL plus ~80 B of row and index | ~180 B with 100 B URLs |
 | Storage | 50 GB a month, 3 TB in 5 years | 18 GB a month, 1.1 TB in 5 years (twice that with a standby) | One Postgres can hold it. A copy of it takes hours |
@@ -390,7 +418,8 @@ What the measurements changed:
   hits.
 
 How: `pg_total_relation_size` divided by the rows, Redis `used_memory` and
-`MEMORY USAGE`, a scratch stream of 100,000 events, and `curl -D -`.
+`MEMORY USAGE`, a scratch stream of 100,000 events, `curl -D -`, and
+[scripts/insert-ceiling.sh](scripts/insert-ceiling.sh) for the inserts.
 
 ## Layout
 
@@ -435,6 +464,7 @@ url-shortener/
   scripts/failover.sh    the primary changes under load (switchover, kill, pause): what clients see,
                          and which confirmed writes the new primary has (LAG, SYNC)
   scripts/add-shard.sh  adds a fourth shard under load, ring against modulo
+  scripts/insert-ceiling.sh  single-row inserts per second on one Postgres (pgbench), and its disk's flush
   scripts/timeline.py  what users saw and what happened inside, in 5 s rows
   load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
   load/abuse.js        k6 abuse test: normal reads plus one client flooding POST /shorten
