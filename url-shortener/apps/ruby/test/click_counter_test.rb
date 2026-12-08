@@ -327,4 +327,21 @@ class ClickCounterTest < Minitest::Test
     assert_equal [[["zzz", 1]]], rows_on("shard-1")
     assert_equal 2, @redis.acked.size
   end
+
+  # While shards move, the worker leaves the events in the stream: the copy can't
+  # race a count, and the clicks wait for the new layout.
+  def test_while_paused_the_worker_reads_nothing_and_counts_later
+    paused = true
+    clicks = ClickCounter.new(redis: @redis, db: @db, consumer: "counter-1", paused: -> { paused },
+                              sleeper: ->(_) {}, log: ->(_) {}).tap(&:setup)
+    2.times { @redis.add("aaa") }
+
+    assert_equal 0, clicks.run_once
+    assert_empty @db.upserts
+    assert_empty @redis.acked
+
+    paused = false
+    assert_equal 2, clicks.run_once
+  end
 end
+

@@ -17,11 +17,13 @@ x-shard: &shard
     timeout: 3s
     retries: 10
 
-# Every shard's URL, in order: shard-0, shard-1, ... The apps use the first DB_SHARDS.
+# Every shard's URL, in order: shard-0, shard-1, ... The first DB_SHARDS hold links;
+# the apps keep a pool for each, so the layout can grow to 4 while they run.
 x-shard-urls: &shard-urls "\
   postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@shard-0:5432/${POSTGRES_DB:-shortener},\
   postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@shard-1:5432/${POSTGRES_DB:-shortener},\
-  postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@shard-2:5432/${POSTGRES_DB:-shortener}"
+  postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@shard-2:5432/${POSTGRES_DB:-shortener},\
+  postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@shard-3:5432/${POSTGRES_DB:-shortener}"
 
 services:
   db:
@@ -93,6 +95,15 @@ services:
       - shard2data:/var/lib/postgresql/data
       - ./db/shards:/docker-entrypoint-initdb.d:ro
 
+  # The fourth shard: empty until a move from 3 shards to 4 (./scripts/add-shard.sh).
+  shard-3:
+    <<: *shard
+    ports:
+      - "127.0.0.1:15443:5432"
+    volumes:
+      - shard3data:/var/lib/postgresql/data
+      - ./db/shards:/docker-entrypoint-initdb.d:ro
+
   cache:
     image: redis:8
     # Configured as a cache, not a database: a memory cap, evict the least
@@ -160,6 +171,9 @@ services:
       DATABASE_SHARD_URLS: *shard-urls
       SHARD_ROUTER: ${SHARD_ROUTER:-ring}
       SHARD_VNODES: ${SHARD_VNODES:-1000}
+      # The layout while running: a file here overrides DB_SHARDS (and can say
+      # DB_SHARDS_FROM, a move), read again every second. See ./scripts/add-shard.sh.
+      SHARD_LAYOUT_FILE: /runtime/shard-layout
       CLICK_BATCH: ${CLICK_BATCH:-1000}
       CLICK_LINGER: ${CLICK_LINGER:-0.5}
     cpus: 1
@@ -167,6 +181,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
+    volumes:
+      - ./runtime:/runtime:ro   # the shard layout file
     cap_drop:
       - ALL
     security_opt:
@@ -179,6 +195,8 @@ services:
       shard-1:
         condition: service_healthy
       shard-2:
+        condition: service_healthy
+      shard-3:
         condition: service_healthy
       queue:
         condition: service_healthy
@@ -222,6 +240,9 @@ services:
       DATABASE_SHARD_URLS: *shard-urls
       SHARD_ROUTER: ${SHARD_ROUTER:-ring}
       SHARD_VNODES: ${SHARD_VNODES:-1000}
+      # The layout while running: a file here overrides DB_SHARDS (and can say
+      # DB_SHARDS_FROM, a move), read again every second. See ./scripts/add-shard.sh.
+      SHARD_LAYOUT_FILE: /runtime/shard-layout
       CODE_LENGTH: ${CODE_LENGTH:-7}
       # Cache-aside settings. CACHE_ENABLED=false docker compose up -d ruby turns it off.
       CACHE_ENABLED: ${CACHE_ENABLED:-true}
@@ -256,6 +277,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777
+    volumes:
+      - ./runtime:/runtime:ro   # the shard layout file (SHARD_LAYOUT_FILE)
     cap_drop:
       - ALL
     security_opt:
@@ -270,6 +293,8 @@ services:
       shard-1:
         condition: service_healthy
       shard-2:
+        condition: service_healthy
+      shard-3:
         condition: service_healthy
       cache:
         condition: service_healthy
@@ -427,6 +452,7 @@ volumes:
   shard0data:
   shard1data:
   shard2data:
+  shard3data:
   queuedata:
   promdata:
   edgetls:     # the edge's TLS certificate and key (edge-cert)

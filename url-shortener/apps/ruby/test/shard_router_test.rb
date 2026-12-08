@@ -86,13 +86,21 @@ class ShardRouterTest < Minitest::Test
     assert_nil ShardConfig.from_env("DB_SHARDS" => "0", "DATABASE_SHARD_URLS" => URLS)
   end
 
-  def test_db_shards_takes_that_many_urls_from_the_list_and_names_them_by_position
+  def test_every_url_is_named_by_position_and_db_shards_picks_how_many_hold_links
     config = ShardConfig.from_env("DB_SHARDS" => "3", "DATABASE_SHARD_URLS" => URLS)
 
-    assert_equal THREE, config.urls.keys
+    assert_equal FOUR, config.urls.keys # a pool for each, so the layout can grow without a restart
     assert_equal "postgres://app@shard-2:5432/shortener", config.urls["shard-2"]
     assert_instance_of HashRing, config.router
     assert_equal [THREE, 1000], [config.router.shards, config.router.vnodes]
+    refute config.layout.moving?
+  end
+
+  def test_db_shards_from_describes_a_move_with_the_new_layout_first
+    layout = ShardConfig.from_env("DB_SHARDS" => "4", "DB_SHARDS_FROM" => "3", "DATABASE_SHARD_URLS" => URLS).layout
+
+    assert layout.moving?
+    assert_equal [FOUR, THREE], [layout.router.shards, layout.old_router.shards]
   end
 
   def test_the_router_and_its_points_per_shard_can_be_set
@@ -106,6 +114,9 @@ class ShardRouterTest < Minitest::Test
 
   def test_more_shards_than_urls_or_an_unknown_router_stops_the_app_at_startup
     assert_raises(ArgumentError) { ShardConfig.from_env("DB_SHARDS" => "5", "DATABASE_SHARD_URLS" => URLS) }
+    assert_raises(ArgumentError) do
+      ShardConfig.from_env("DB_SHARDS" => "3", "DB_SHARDS_FROM" => "5", "DATABASE_SHARD_URLS" => URLS)
+    end
     assert_raises(ArgumentError) do
       ShardConfig.from_env("DB_SHARDS" => "3", "DATABASE_SHARD_URLS" => URLS, "SHARD_ROUTER" => "jump")
     end

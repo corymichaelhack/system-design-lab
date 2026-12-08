@@ -164,6 +164,35 @@ The sequences for `ranges` and `snowflake` are in
   copies every link and click count to its shard. Run it before switching
   `DB_SHARDS` on; links made on one side afterwards aren't on the other.
 
+### Adding a shard while serving
+
+The layout (how many shards, and whether links are moving) can change while the
+apps run, without a restart:
+
+- **The layout file** (`SHARD_LAYOUT_FILE`) holds lines like the settings:
+  `DB_SHARDS=4`, and while links move, `DB_SHARDS_FROM=3`. It wins over the
+  settings. The apps read it again every second, the click worker before each batch.
+  An empty or missing file means the settings; a file that makes no sense (another
+  key, more shards than `DATABASE_SHARD_URLS` lists) is logged and ignored.
+- **While moving** (`DB_SHARDS_FROM` set and not equal to `DB_SHARDS`), the new
+  layout routes and the old one is the fallback:
+  - A read asks the code's shard in the new layout. Not found there, it asks the
+    code's shard in the old layout, if that's another shard.
+  - A new link gets only a code that both layouts put on the same shard. Codes that
+    don't are refused before any insert, so they count neither as tries nor as
+    collisions (1,000 refusals in a row: 500). An instance that hasn't read the file
+    yet still finds the link.
+  - The click worker counts nothing: clicks wait in the stream, so no count changes
+    while it's copied.
+- **The move**, by [scripts/shard_move.rb](scripts/shard_move.rb):
+  1. Write `DB_SHARDS=4` and `DB_SHARDS_FROM=3` to the layout file. Wait until every
+     instance and the worker follow it.
+  2. `copy`: every link and click count whose shard changes, to its new shard. Counts
+     overwrite; a link the new shard has already stays.
+  3. Write `DB_SHARDS=4` alone. Wait a second.
+  4. `clean`: delete the moved rows from their old shards.
+  5. `check`: every row is on the shard the layout names, and on no other.
+
 To check an implementation's routing:
 
 | Code | Hash | Ring, 3 shards | Ring, 4 shards | Modulo, 3 shards |
@@ -347,7 +376,9 @@ still reaches the origin directly.
 | `REDIS_URL` | `redis://cache:6379` | Redis connection |
 | `CODE_STRATEGY` | (unset) | How new links get their codes: `sequence`, `ranges`, `snowflake` or `random` (see [Code generation](#code-generation)). Unset: `sequence` on one database, `random` when sharded |
 | `DB_SHARDS` | `0` | Shards to spread the links over; `0` is one database (see [Sharding](#sharding)) |
-| `DATABASE_SHARD_URLS` | `postgres://app:app@shard-0:5432/shortener,...` | Every shard's connection, in order; the first `DB_SHARDS` are used |
+| `DATABASE_SHARD_URLS` | `postgres://app:app@shard-0:5432/shortener,...` | Every shard's connection, in order, including ones a later layout may add; the first `DB_SHARDS` hold links |
+| `DB_SHARDS_FROM` | (unset) | Set while links move: the shard count they move from (see [Adding a shard while serving](#adding-a-shard-while-serving)) |
+| `SHARD_LAYOUT_FILE` | `/runtime/shard-layout` | A file whose `DB_SHARDS` and `DB_SHARDS_FROM` lines win over the settings; read again every second |
 | `SHARD_ROUTER` | `ring` | Which shard holds a code: `ring` (consistent hashing) or `modulo` |
 | `SHARD_VNODES` | `1000` | Points per shard on the ring |
 | `CODE_LENGTH` | `7` | Characters in a random code (6-16); `random` only |

@@ -107,6 +107,7 @@ url-shortener/
   db/init/             schema and replication setup, applied the first time the database starts
   db/replica/start.sh  first start of the read replica: copies the primary, then streams
   db/shards/           each shard's schema: links keyed by code, their click counts (DB_SHARDS)
+  runtime/shard-layout the shard layout every app follows, read each second (SHARD_LAYOUT_FILE; git-ignored)
   apps/                one folder per language, added step by step
     ruby/              Sinatra + Puma, 3 instances behind nginx (RUBY_REPLICAS)
     ruby/bin/click_worker  counts clicks from the queue into Postgres, in batches
@@ -131,6 +132,8 @@ url-shortener/
   scripts/shard_moves.rb  from 3 shards to 4: the codes that move, modulo against a consistent-hash ring
   scripts/shard_backfill.rb  copies the links and click counts on db to the shards (before DB_SHARDS=3)
   scripts/sharding.sh  one database against three shards, under reads and writes
+  scripts/shard_move.rb  moves links to a new shard layout: copy, clean, check
+  scripts/add-shard.sh  adds a fourth shard under load, ring against modulo
   scripts/timeline.py  what users saw and what happened inside, in 5 s rows
   load/load.js         k6 load test: 100 reads per write at a fixed arrival rate
   load/abuse.js        k6 abuse test: normal reads plus one client flooding POST /shorten
@@ -156,7 +159,7 @@ docker compose exec db psql -U app -d shortener -c '\d urls'
 | 8443 | Edge over HTTPS | The same, over TLS. Self-signed: `curl -k`, `./scripts/smoke.sh https://localhost:8443` |
 | 15432 | Postgres primary | `psql`, or a GUI client |
 | 15433 | Postgres read replica | Read-only queries; writes are refused |
-| 15440-15442 | Postgres shards 0-2 | Used only with `DB_SHARDS=3`; each holds about a third of the links |
+| 15440-15443 | Postgres shards 0-3 | Used only with `DB_SHARDS`: 0-2 hold the links with `DB_SHARDS=3`; shard-3 is the one `add-shard.sh` adds |
 | 16379 | Redis: cache | `redis-cli -p 16379` |
 | 16380 | Redis: queue (clicks) | `redis-cli -p 16380 XLEN clicks` |
 | 3000 | Grafana | The "URL shortener" dashboard opens as the home page, no login |
@@ -1232,4 +1235,73 @@ p99 ranges are over five runs of each (one run for random codes on one database)
 - **Count what the database counts.** Postgres reports each connection's
   transactions at most once a second, and an idle one only after 10 s, so the
   script waits 11 s before reading the totals. Without the wait they came up 3-4% short.
+
+#### Adding a fourth shard while serving
+
+Changing `DB_SHARDS` and restarting is not enough. Requests fail while the app
+instances start again, and in a rolling restart some instances use 3 shards while
+others use 4. And until a link is copied to its new shard, that shard doesn't have it. So the layout changes
+while the apps run, in steps (CONTRACT.md,
+[Adding a shard while serving](CONTRACT.md#adding-a-shard-while-serving)):
+
+1. **The layout file.** Every app reads `runtime/shard-layout` again every second, and
+   the click worker before each batch. It stands in for the config service (etcd,
+   ZooKeeper) that tells every server the same shard map. Empty, it means the
+   settings.
+2. **Moving** (`DB_SHARDS=4`, `DB_SHARDS_FROM=3` in the file):
+   - A read asks the code's new shard, then its old one.
+   - A new link gets only a code that both layouts put on the same shard, so it
+     never needs to move. With the ring that's 3 codes in 4, with modulo 1 in 4.
+     Codes are drawn in memory, so a refused one costs nothing.
+   - The click worker pauses, and the clicks wait in the stream. Click counts are the
+     only rows that change after they're written, so nothing changes under the copy.
+3. **Copy** ([scripts/shard_move.rb](scripts/shard_move.rb) `copy`): every click count
+   and link whose shard changes, to its new shard. Counts go first, so a link that
+   shows up on its new shard has its counts there already.
+4. **Switch** (`DB_SHARDS=4` alone): the apps read only the new layout, and the
+   worker counts the clicks that waited.
+5. **Clean** (`shard_move.rb clean`): delete the moved rows from their old shards.
+
+Nothing is deleted before step 5, and every step is safe to run again: the copy
+skips links a shard already has. Before the switch, emptying the file undoes the
+move, since no new link has a code that moves. After it, the way back is the
+reverse move (below).
+
+```sh
+./scripts/add-shard.sh            # ring, then modulo, each under load; ~4 minutes
+./scripts/add-shard.sh modulo
+```
+
+Each router: 3 shards filled from db (383,688 links), then 60 s of 1,000 reads/s
+with the cache off (each redirect is a click) and 110 writes/s. The move starts 10 s
+in. Two runs each:
+
+| Router | Links moved | Copy | Clean | Whole move | Errors | Reads p99 | Clicks queued / counted | During the move |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Ring | 96,577 / 96,551 (25%) | 1.6 / 1.5 s | 0.9 / 0.9 s | 6 s | 0 of ~66,600 | 3.2 ms | 60,001 / 60,001 | 5 and 3 of ~6,660 requests over 20 ms; slowest 42 ms |
+| Modulo | 288,516 / 288,502 (75%) | 3.1 / 3.1 s | 1.5 / 1.4 s | 8 s | 0 of ~66,600 | 3.0-3.3 ms | 60,001 / 60,001 | 4 and 4 of 8,879 over 20 ms; slowest 35 ms |
+
+Afterwards: 383,688 links plus every one written during the run (6,601 or 6,602),
+97,229 to 97,915 on each shard, none on the wrong shard and none on two.
+
+- **Nothing was lost, and nobody saw an error.** Every link written during the move
+  is on its shard, and every one of the 60,001 clicks was counted once. The worker
+  paused within a second of the layout change, with about 1,000 clicks waiting.
+- **Modulo moved 3 times the rows and took twice as long.** It also reads its own
+  work. Its moves go between the old shards too, so when the copy reaches a shard,
+  that shard already holds the rows copied into it. It read 481,328 rows to copy
+  288,516 links. The ring sends everything to the empty new shard.
+- **Clients barely noticed.** During the move, 3 to 5 requests in about 7,000 took
+  20-42 ms, and p99 stayed where it was. Each run's slowest request (up to 72 ms)
+  came in its first second, from freshly started apps, not from the move. So the
+  script also reports the move's own window, from the load balancer's log.
+- **Removing a shard is the same move, reversed.** `DB_SHARDS=3`, `DB_SHARDS_FROM=4`:
+  shard-3's links went back to the shards they came from, the same 127,868 /
+  127,485 / 128,335 as before.
+- **At 100x this takes minutes, and that changes what to pause.** At this rate, 38
+  million links take about 2.5 minutes to copy with the ring. The clicks wait in
+  the stream for that long, and the counts fall that far behind. Links never
+  change, so their writes never have to stop. A table whose rows change would need
+  what Vitess and Citus do: copy while writes continue, then replay the changes
+  made during the copy, and stop writes only for the final switch.
 

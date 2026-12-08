@@ -49,10 +49,15 @@ class Shortener < Sinatra::Base
     )
     store =
       if shards
-        # One pool per shard, DB_POOL connections each, and no replicas.
+        # The layout can change while the apps run: each instance reads
+        # SHARD_LAYOUT_FILE again every second, so adding a shard needs no restart.
+        layouts = ShardLayoutFile.new(shards, path: ENV.fetch("SHARD_LAYOUT_FILE", ""))
+        layouts.watch
+        # A pool for every listed shard (connections open on first use), DB_POOL
+        # connections each, and no replicas.
         ShardedUrlStore.new(
           shards: shards.urls.to_h { |name, url| [name, UrlStore.new(primary: new_pool.call(url, name))] },
-          router: shards.router, codes: codes
+          layout: layouts, codes: codes
         )
       else
         primary = new_pool.call(ENV.fetch("DATABASE_URL"), "primary")

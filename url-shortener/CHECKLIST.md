@@ -210,8 +210,12 @@ first three weekends didn't touch, most important first.
     click counts per shard with per-shard progress (no transaction across databases).
     `scripts/shard_backfill.rb` copied 380,001 links in 2.7 s. At 2,000 reads/s (cache off) +
     320 writes/s, each shard ran ~780 transactions/s; p50 unchanged (`./scripts/sharding.sh`)
-  - Next: add a fourth while serving (3), the panel and experiments learn shards and it
-    becomes the default (4)
+  - Step 3 of 4, a fourth shard while serving: a layout file every app reads each second,
+    reads that try the new shard then the old one, new links only on codes that stay, the
+    click worker paused while `scripts/shard_move.rb` copies. Under 1,000 reads/s + 110
+    writes/s: 0 errors, every click counted once; the ring moved 25% of links in 6 s, modulo
+    75% in 8 s (`./scripts/add-shard.sh`)
+  - Next: the panel and experiments learn shards, and sharding becomes the default (4)
 - [ ] Failover: promote the replica when the primary dies. How long are writes down, and how
   many confirmed writes are lost with async replication?
 - [ ] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test

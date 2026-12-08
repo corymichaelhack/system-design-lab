@@ -54,23 +54,47 @@ class HashRing
   end
 end
 
-# The shard settings, shared by the app and the click worker:
+# Which shards hold the links: the router for now and, while a move runs, the
+# router from before it. Reads try the new owner, then the old one; new links get
+# codes that stay on one shard (ShardedUrlStore). A layout that never changes is its
+# own source (#current); ShardLayoutFile gives one that does.
+ShardLayout = Struct.new(:router, :old_router, keyword_init: true) do
+  def moving? = !old_router.nil?
+  def current = self
+end
+
+# The shard settings, shared by the app, the click worker and the scripts:
 #
-#   DB_SHARDS            how many shards; 0 (the default) means one database, no sharding
-#   DATABASE_SHARD_URLS  comma-separated connection URLs; the first DB_SHARDS are used,
-#                        named shard-0, shard-1, ... by position
+#   DB_SHARDS            how many shards hold the links; 0 (the default) means one
+#                        database, no sharding
+#   DB_SHARDS_FROM       while moving links between layouts: how many held them before
+#   DATABASE_SHARD_URLS  comma-separated connection URLs, named shard-0, shard-1, ...
+#                        by position; the first DB_SHARDS hold links
 #   SHARD_ROUTER         ring (the default) or modulo
 #   SHARD_VNODES         points per shard on the ring (default 1000)
 #
-# Listing more URLs than DB_SHARDS uses lets one setting add a shard: 3 to 4.
+# Every listed shard gets a pool, used or not, so the layout can grow from 3 to 4
+# while the apps run (ShardLayoutFile).
 class ShardConfig
   ROUTERS = %w[ring modulo].freeze
 
-  attr_reader :router, :urls # urls: { "shard-0" => "postgres://..." }
+  attr_reader :urls, :layout # urls: { "shard-0" => "postgres://..." }; layout: the settings'
 
-  def initialize(router, urls)
-    @router = router
+  def initialize(urls:, kind:, vnodes:, count:, from: nil)
     @urls = urls
+    @kind = kind
+    @vnodes = vnodes
+    @layout = layout_for(count, from)
+  end
+
+  def router = @layout.router
+
+  # The first `count` shards, moving from the first `from` if given.
+  def layout_for(count, from = nil)
+    [count, from].compact.each do |n|
+      raise ArgumentError, "#{n} shards, but DATABASE_SHARD_URLS lists #{@urls.size}" unless (1..@urls.size).cover?(n)
+    end
+    ShardLayout.new(router: build(count), old_router: from && from != count ? build(from) : nil)
   end
 
   # nil when DB_SHARDS is 0 or unset.
@@ -78,16 +102,90 @@ class ShardConfig
     count = Integer(env.fetch("DB_SHARDS", "0"))
     return nil unless count.positive?
 
-    all = env.fetch("DATABASE_SHARD_URLS").split(",").map(&:strip)
-    raise ArgumentError, "DB_SHARDS=#{count}, but DATABASE_SHARD_URLS lists #{all.size}" if count > all.size
+    urls = env.fetch("DATABASE_SHARD_URLS").split(",").map(&:strip).each_with_index.to_h { |url, i| ["shard-#{i}", url] }
+    kind = env.fetch("SHARD_ROUTER", "ring")
+    raise ArgumentError, "SHARD_ROUTER must be one of #{ROUTERS.join(', ')}, not #{kind.inspect}" unless ROUTERS.include?(kind)
 
-    urls = all.first(count).each_with_index.to_h { |url, i| ["shard-#{i}", url] }
-    router =
-      case (kind = env.fetch("SHARD_ROUTER", "ring"))
-      when "ring" then HashRing.new(urls.keys, vnodes: Integer(env.fetch("SHARD_VNODES", "1000")))
-      when "modulo" then ModuloRouter.new(urls.keys)
-      else raise ArgumentError, "SHARD_ROUTER must be one of #{ROUTERS.join(', ')}, not #{kind.inspect}"
+    from = env["DB_SHARDS_FROM"].to_s.empty? ? nil : Integer(env["DB_SHARDS_FROM"])
+    new(urls: urls, kind: kind, vnodes: Integer(env.fetch("SHARD_VNODES", "1000")), count: count, from: from)
+  end
+
+  private
+
+  def build(count)
+    names = @urls.keys.first(count)
+    @kind == "ring" ? HashRing.new(names, vnodes: @vnodes) : ModuloRouter.new(names)
+  end
+end
+
+# The layout to follow while running: the settings', unless a file
+# (SHARD_LAYOUT_FILE) says otherwise, in lines like the settings:
+#
+#   DB_SHARDS=4
+#   DB_SHARDS_FROM=3
+#
+# refresh reads the file again: the app every second (watch), the click worker
+# before each batch. So every instance follows a change within about a second,
+# without a restart: the stand-in for a config service (etcd, ZooKeeper) that
+# hands every server the same shard map. A file that makes no sense is logged and
+# ignored; no file (or an empty one) means the settings.
+class ShardLayoutFile
+  attr_reader :current
+
+  def initialize(config, path:, log: ->(message) { warn(message) })
+    @config = config
+    @path = path
+    @log = log
+    @text = ""
+    @current = config.layout
+    refresh
+  end
+
+  # Returns the layout now in force.
+  def refresh
+    text = read
+    return @current if text == @text
+
+    @text = text
+    from_file = !text.strip.empty?
+    @current = from_file ? parse(text) : @config.layout
+    @log.call("shards: #{describe(@current)} (#{from_file ? @path : 'the settings'})")
+    @current
+  rescue ArgumentError => e
+    @log.call("shards: #{@path} ignored (#{e.message}); still #{describe(@current)}")
+    @current
+  end
+
+  def watch(every: 1.0)
+    Thread.new do
+      loop do
+        sleep every
+        refresh
+      rescue StandardError => e
+        @log.call("shards: couldn't read #{@path} (#{e.class}: #{e.message})")
       end
-    new(router, urls)
+    end
+  end
+
+  private
+
+  def read
+    File.read(@path)
+  rescue Errno::ENOENT
+    ""
+  end
+
+  def parse(text)
+    values = text.lines.map(&:strip).reject { _1.empty? || _1.start_with?("#") }.to_h { _1.split("=", 2).map(&:strip) }
+    unknown = values.keys - %w[DB_SHARDS DB_SHARDS_FROM]
+    raise ArgumentError, "unknown #{unknown.join(', ')}" unless unknown.empty?
+    raise ArgumentError, "no DB_SHARDS" unless values["DB_SHARDS"]
+
+    @config.layout_for(Integer(values["DB_SHARDS"]), values["DB_SHARDS_FROM"] && Integer(values["DB_SHARDS_FROM"]))
+  end
+
+  def describe(layout)
+    now = "#{layout.router.shards.size} shards"
+    layout.moving? ? "moving from #{layout.old_router.shards.size} shards to #{now}" : now
   end
 end

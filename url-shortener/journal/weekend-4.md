@@ -37,13 +37,17 @@ the work moves, the CPUs stay the same.
 | Comparison | [scripts/code-generation.sh](../scripts/code-generation.sh) | Each strategy in turn: restart the apps, [load/writes.js](../load/writes.js), then [code_report.rb](../scripts/code_report.rb) (lengths, a scanner's hits, lost ids); deletes its links after |
 | Collision demo | [scripts/code_collisions.rb](../scripts/code_collisions.rb) | Fills a scratch table with short random codes; tries per code against 1 / (1 − fill) |
 | Control panel | [panel/](../panel/), [scripts/code_scan.rb](../scripts/code_scan.rb) | A "Codes" switch, counter calls/s on the Postgres primary with a chart, its newest codes, and "Scan for links" |
-| Shard routers | [apps/ruby/lib/shard_router.rb](../apps/ruby/lib/shard_router.rb) | `ShardHash` (first 4 bytes of MD5), `ModuloRouter`, `HashRing` (points per shard at the hash of `name#n`); not used by the app yet |
+| Shard routers | [apps/ruby/lib/shard_router.rb](../apps/ruby/lib/shard_router.rb) | `ShardHash` (first 4 bytes of MD5), `ModuloRouter`, `HashRing` (points per shard at the hash of `name#n`) |
 | Shard moves | [scripts/shard_moves.rb](../scripts/shard_moves.rb) | Routes every code in Postgres to 3 shards, then 4: how even, and how many move |
-| Shards | `shard-0`..`shard-2` in [docker-compose.yml](../docker-compose.yml), [db/shards/001_schema.sql](../db/shards/001_schema.sql) | Three more Postgres containers, always running; used only with `DB_SHARDS=3` |
+| Shards | `shard-0`..`shard-3` in [docker-compose.yml](../docker-compose.yml), [db/shards/001_schema.sql](../db/shards/001_schema.sql) | Four more Postgres containers, always running; used only with `DB_SHARDS` (shard-3 once a fourth is added) |
 | Sharded store | [apps/ruby/lib/sharded_url_store.rb](../apps/ruby/lib/sharded_url_store.rb), `ShardConfig` in [shard_router.rb](../apps/ruby/lib/shard_router.rb) | One `UrlStore` per shard; makes a random code, then stores it on its shard (`RandomCodes#attempt`) |
 | Sharded click counting | [apps/ruby/lib/click_counter.rb](../apps/ruby/lib/click_counter.rb) | One upsert per shard, each with its own `click_progress` row |
 | Backfill | [scripts/shard_backfill.rb](../scripts/shard_backfill.rb) | Copies db's links and click counts to their shards, 10,000 rows a batch; safe to run again |
 | Comparison | [scripts/sharding.sh](../scripts/sharding.sh) | Each `DB_SHARDS` setting under reads (cache off) and writes: latency, and transactions/s on each database |
+| Layout file | `ShardLayoutFile` in [shard_router.rb](../apps/ruby/lib/shard_router.rb), `runtime/shard-layout` | `DB_SHARDS` and `DB_SHARDS_FROM` lines that win over the settings; the apps read it every second, the click worker before each batch |
+| Moving | [sharded_url_store.rb](../apps/ruby/lib/sharded_url_store.rb), [click_counter.rb](../apps/ruby/lib/click_counter.rb) | While `DB_SHARDS_FROM` is set: reads try the new shard, then the old; new links get codes that stay put; the worker pauses |
+| Move | [scripts/shard_move.rb](../scripts/shard_move.rb) | `copy` the rows whose shard changes, `clean` them from their old shards, `check` every row is on its shard and only there |
+| Add a shard | [scripts/add-shard.sh](../scripts/add-shard.sh) | 3 shards to 4 under load, ring then modulo: rows moved, time, errors, clicks queued against counted |
 
 ## Numbers
 
@@ -86,6 +90,17 @@ Backfill to 3 shards: 380,001 links in 2.7 s (126,626 / 126,269 / 127,106) and
 | One database, sequence codes (5 runs) | 0.8 / 5.2-40.4 ms | 1.1 / 6.6-41.2 ms | primary 653, replica 2,010 |
 | One database, random codes (1 run) | 0.8 / 6.7 ms | 1.0 / 6.7 ms | primary 332, replica 2,010 |
 | Three shards (5 runs) | 0.8 / 5.1-6.7 ms | 1.0 / 5.9-7.4 ms | 773 / 771 / 790 |
+
+From 3 shards to 4 under 1,000 reads/s (cache off) and 110 writes/s, starting from
+383,688 links; two runs each ([README](../README.md#adding-a-fourth-shard-while-serving)):
+
+| | Links moved | Copy / clean | Whole move | Errors | Clicks queued / counted | During the move |
+| --- | --- | --- | --- | --- | --- | --- |
+| Ring | 96,577 / 96,551 | 1.5-1.6 s / 0.9 s | 6 s | 0 | 60,001 / 60,001 | 3-5 requests in ~6,660 over 20 ms, slowest 42 ms |
+| Modulo | 288,516 / 288,502 | 3.1 s / 1.4-1.5 s | 8 s | 0 | 60,001 / 60,001 | 4 in 8,879 over 20 ms, slowest 35 ms |
+
+Reads p99 3.0-3.3 ms in every run. Removing the fourth shard again (4 to 3) put
+every link back on the shard it came from.
 
 ## Decisions and their trade-offs
 
@@ -156,6 +171,30 @@ Backfill to 3 shards: 380,001 links in 2.7 s (126,626 / 126,269 / 127,106) and
 - **The backfill reads by key (`WHERE id > last`), not `OFFSET`,** so every batch
   costs the same, and inserts with `ON CONFLICT DO NOTHING`, so it can run again.
 
+- **The layout changes through a file the apps read every second, not a restart.**
+  A restart fails requests while instances start, and a rolling one leaves some
+  instances on 3 shards and some on 4. The file stands in for a config service
+  (etcd, ZooKeeper) that every server watches. The trade-off: nothing confirms that
+  every instance has read it. The script waits 2 s and trusts the timing; a real
+  system would have each server report the version it uses, and wait for all of them.
+- **Expand, then contract.** Copy while both layouts can be read, switch, and only
+  then delete. Each step is safe to run again, and up to the switch the move can be
+  undone by emptying the file. After the switch, the way back is the reverse move.
+- **New links only on codes that stay put, so link writes never stop.** Links never
+  change after they're made, so if no new link needs to move, the copy can't miss
+  one. No double writes, no change log to replay. The cost: while moving, random
+  codes are drawn until one stays (1 in 4 refused with the ring, 3 in 4 with modulo),
+  in memory.
+- **Pause the click worker, not the clicks.** Counts are the only rows that change
+  after they're written. The stream holds the clicks while counts are copied, and
+  they're counted on the new shard afterwards. Counts lag for the length of the
+  move: seconds here, minutes at 100x.
+- **Counts are copied before links**, so a link that shows up on its new shard has
+  its counts there already. A copied count overwrites; nothing else wrote it.
+- **The experiment measures the move's own seconds** from the load balancer's log.
+  k6's maximum covers the whole run, and its slowest requests came from the apps
+  starting, not from the move.
+
 ## What broke, and what it taught
 
 | Symptom | Cause | Lesson |
@@ -167,6 +206,11 @@ Backfill to 3 shards: 380,001 links in 2.7 s (126,626 / 126,269 / 127,106) and
 | Transactions came up 3-4% short of the requests | Postgres reports a connection's counts at most once a second, and an idle one only after 10 s | Wait 11 s before reading `pg_stat_database`; then 2,320 requests/s showed as 2,334 transactions/s |
 | A check of six new codes looked at only the first | `docker compose exec` inside a `while read` loop read the loop's input | Give commands inside such loops `< /dev/null` |
 | The ring test said codes moved between every pair of shards | The test, not the ring: in `(to = x) unless to == y`, Ruby checks the condition first, while `to` is still nil | Make the tests fail on purpose too: with modulo swapped into the ring, the 5 ring tests failed, so they can catch it |
+| The move script refused to copy: `DB_SHARDS_FROM isn't set` | In zsh, `${2:+-e DB_SHARDS_FROM=$2}` stays one word, so Docker got a variable named ` DB_SHARDS_FROM` | The guard did its job. Run shell snippets in the shell the scripts use (bash) |
+| A bash heredoc of five move steps ran only the first | `docker compose run -T` read the rest of the heredoc as its input | The same lesson as `docker compose exec` in a loop: give it `< /dev/null` |
+| A second copy said it copied 96,049 links; it wrote none | It counted rows sent, and `ON CONFLICT DO NOTHING` skipped them all | Count what the database did (`cmd_tuples`): now `to move` and `written` are separate |
+| Modulo's slowest request, 71.7 ms, looked like the cost of moving 3 times the rows | The load balancer's log put it in the first second of load, from freshly started apps | Look at the seconds you care about. The move's own worst was 35 ms |
+| `date +%s.%N` gave no fractions | macOS `date` (BSD) has no `%N`, and its bash is 3.2 | Use the timings the Ruby script prints |
 
 ## Interview questions this weekend answers
 
@@ -209,11 +253,23 @@ Backfill to 3 shards: 380,001 links in 2.7 s (126,626 / 126,269 / 127,106) and
   transactions. On one machine p50 didn't change. Capacity comes from giving each
   shard its own machine, and it costs queries across shards and a harder failover.
 
+- *How do you add a shard without downtime?* Expand, then contract. Tell every
+  server the new layout with the old one as a fallback: reads try the new shard,
+  then the old. Copy the keys that move, switch to the new layout alone, then delete
+  the old copies. Measured: 0 errors, and a few requests in 7,000 over 20 ms.
+- *What about writes during the move?* Make sure nothing written needs moving. Here
+  new links get codes that both layouts put on the same shard, and click counting
+  pauses (the stream buffers it). Rows that do change need double writes or a change
+  log replayed after the copy (Vitess, Citus), with writes stopped only for the switch.
+- *Why does consistent hashing matter for a live move?* It's the work. Modulo moved
+  3 times the rows (288,516 against 96,577), between every pair of old shards, and
+  took twice as long. The ring sent everything to the new shard.
+- *How do servers agree on the layout?* A config service they all watch (etcd,
+  ZooKeeper; here a file read every second), and a move that waits until every
+  server uses the new version.
+
 ## Next: the rest of sharding
 
-3. Add a fourth shard while serving: new writes go to the new layout, reads try the
-   new owner and then the old one, and a script copies the codes that move. Rows
-   moved, time taken and errors under load, with modulo and with the ring.
 4. The panel, `experiment.sh` and the other scripts learn shards; sharding and
    random codes become the default. `smoke.sh` first: on shards its 18 API checks
    pass, then its expiry fixture (an `UPDATE` on `db`) finds no row, and its replica

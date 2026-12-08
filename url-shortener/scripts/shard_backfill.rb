@@ -12,7 +12,7 @@ require "/app/lib/shard_router"
 BATCH = 10_000
 config = ShardConfig.from_env(ENV) or abort "DB_SHARDS isn't set: there are no shards to copy to"
 source = PG.connect(ENV.fetch("DATABASE_URL"))
-shards = config.urls.transform_values { |url| PG.connect(url) }
+shards = config.urls.slice(*config.router.shards).transform_values { |url| PG.connect(url) }
 encoder = PG::TextEncoder::Array.new
 count = ->(n) { n.to_s.reverse.scan(/\d{1,3}/).join(",").reverse }
 now = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }

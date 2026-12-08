@@ -77,15 +77,21 @@ backlog = { events: 0, batches: 0, started: nil }
 clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
 
 # DB_SHARDS: each code's counts go to the shard that holds its link, one
-# statement and one progress row per shard (lib/click_counter.rb).
+# statement and one progress row per shard (lib/click_counter.rb). The worker
+# follows SHARD_LAYOUT_FILE like the apps, checked before each batch, and pauses
+# while links move between layouts: the clicks wait in the stream.
 shards = ShardConfig.from_env(ENV)
 db_settings =
   if shards
-    { shards: shards.urls.transform_values { |url| PgPool.new(url, size: 1) }, router: shards.router }
+    layouts = ShardLayoutFile.new(shards, path: ENV.fetch("SHARD_LAYOUT_FILE", ""))
+    router = Object.new
+    router.define_singleton_method(:shard_for) { |code| layouts.current.router.shard_for(code) }
+    { shards: shards.urls.transform_values { |url| PgPool.new(url, size: 1) }, router: router,
+      paused: -> { layouts.refresh.moving? } }
   else
     { db: PgPool.new(ENV.fetch("DATABASE_URL"), size: 1) }
   end
-warn "click worker: counting into #{shards ? shards.urls.keys.join(', ') : 'db'}"
+warn "click worker: counting into #{shards ? layouts.current.router.shards.join(', ') : 'db'}"
 
 counter = ClickCounter.new(
   redis: redis_config.new_client,

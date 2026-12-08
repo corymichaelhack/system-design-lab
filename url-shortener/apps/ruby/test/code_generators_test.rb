@@ -141,6 +141,16 @@ class CodeGeneratorsTest < Minitest::Test
     assert_equal 1, @collisions
   end
 
+  # While shards move, only codes that stay on one shard are used: refused draws
+  # cost nothing (no insert), so they count neither as attempts nor as collisions.
+  def test_attempt_skips_codes_the_pick_refuses_without_counting_them
+    picks = %w[aaaaaaa aaaaaaa bbbbbbb]
+    codes = RandomCodes.new(length: 7, attempts: 1, on_collision: -> { @collisions += 1 }, random: ->(_) { picks.shift })
+
+    assert_equal "bbbbbbb", codes.attempt(pick: ->(code) { code != "aaaaaaa" }) { true }
+    assert_equal 0, @collisions
+  end
+
   def test_attempt_gives_up_after_its_attempts
     codes = RandomCodes.new(length: 7, attempts: 3, random: ->(_) { "aaaaaaa" })
     tries = 0

@@ -29,4 +29,8 @@ url-shortener/load/results/panel-k6.txt
 url-shortener/load/results/cpu/
 url-shortener/load/results/code-generation/
 url-shortener/load/results/sharding/
+url-shortener/load/results/add-shard/
 __pycache__/
+# The live shard layout (SHARD_LAYOUT_FILE), written by scripts/add-shard.sh
+url-shortener/runtime/*
+!url-shortener/runtime/.gitkeep

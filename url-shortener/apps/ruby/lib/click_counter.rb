@@ -62,8 +62,11 @@ class ClickCounter
   #           before the ack: where the crash-mid-batch experiment crashes the worker
   # log:      called with a line when clicks were lost with the stream, or when
   #           pending events turn out to be counted already
+  # paused:   true while shards move: read nothing and leave the clicks in the
+  #           stream, so copying a code's counts can't race a new count; checked
+  #           again after `block` seconds
   def initialize(redis:, consumer:, db: nil, shards: nil, router: nil, batch: 1000, block: 1.0, linger: 0,
-                 on_batch: ->(**) {}, on_commit: ->(_) {}, log: ->(message) { warn(message) },
+                 on_batch: ->(**) {}, on_commit: ->(_) {}, log: ->(message) { warn(message) }, paused: -> { false },
                  clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) },
                  sleeper: ->(seconds) { sleep(seconds) })
     raise ArgumentError, "give db: or shards: with router:" unless db || (shards && router)
@@ -81,6 +84,8 @@ class ClickCounter
     @clock = clock
     @sleeper = sleeper
     @encoder = PG::TextEncoder::Array.new
+    @paused = paused
+    @was_paused = false
     @recovering = true # first, anything a crashed predecessor left pending
   end
 
@@ -93,6 +98,18 @@ class ClickCounter
   # Counts one batch. Returns how many click events it counted (0: none waiting).
   # Raises if Postgres or Redis fails; the batch is then read again next time.
   def run_once
+    if @paused.call
+      @log.call("clicks: paused while shards move; clicks wait in the stream") unless @was_paused
+      @was_paused = true
+      @sleeper.call(@block)
+      return 0
+    end
+    if @was_paused
+      @log.call("clicks: resumed")
+      @was_paused = false
+      @recovering = true # the layout changed: read each shard's progress again
+    end
+
     entries = []
     if @recovering
       # From Postgres, not memory: it knows what the last commit did, even one whose

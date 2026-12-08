@@ -143,13 +143,29 @@ class RandomCodes
   # Hands new codes to the block until it stores one (returns true), and returns
   # that code. Sharded, the code decides the shard, so it must exist before the
   # insert; the block puts each code on its own shard (ShardedUrlStore).
-  def attempt
+  #
+  # pick: if given, only codes it accepts are tried. While shards move, that's
+  # codes that stay on one shard. A refused code was never inserted, so it counts
+  # neither as an attempt nor as a collision.
+  def attempt(pick: nil)
     @attempts.times do
-      code = @random.call(@length)
+      code = draw(pick)
       return code if yield(code)
 
       @on_collision.call # taken: nothing was inserted, so trying again is safe
     end
     raise NoFreeCode, "#{@attempts} random codes of #{@length} characters in a row were taken"
+  end
+
+  private
+
+  def draw(pick)
+    return @random.call(@length) unless pick
+
+    1000.times do
+      code = @random.call(@length)
+      return code if pick.call(code)
+    end
+    raise NoFreeCode, "1,000 random codes in a row were refused"
   end
 end
