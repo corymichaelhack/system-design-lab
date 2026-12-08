@@ -67,6 +67,13 @@ files the apps and nodes follow. A table gives each part's reason and its key
 number, linked to the evidence, and three request flows show a write, a read and
 a failover.
 
+README walkthrough, step 2 of 4: the back-of-envelope numbers, each next to what
+was measured. The estimate's 500 bytes a link was 2.8× too high: a link takes 147
+bytes on a shard with its index, so 5 years of links is about 1.1 TB, not 3. The
+writes (40/s) need one primary; the reads (12,000/s at peak) need 6-7 app
+instances, because the app's CPU, not Postgres, is the limit. And the cache's
+size depends on how reads spread: the same 3 MB gave 8% or 91% hits.
+
 ## What runs now
 
 | Piece | Where | What it does |
@@ -240,6 +247,18 @@ the primary killed at 30 s and started again at 60 s
 The roles, as Prometheus saw them in run 1: `db` primary, down 5 s after the kill,
 standby 4 s after it was started again, primary again after the restore's
 switchover; `db-replica` primary 6 s after the kill (one scrape late), then standby.
+
+Sizes, for the back-of-envelope numbers
+([README](../README.md#back-of-envelope-numbers)):
+
+| What | Measured | How |
+| --- | --- | --- |
+| A link on a shard | 147-148 B (URLs average 67 B) | `pg_total_relation_size('urls')` / rows, shard-0..2: 128,000-129,039 rows, 18 MB each |
+| A link on `db` | 190 B (URLs average 58 B) | The same on `db`: 650,700 rows, 118 MB; it also has an `id` and a second index |
+| A click count | 85 B per clicked link | `click_counts` on shard-0: 33,310 rows |
+| A cached link | 177 B (URLs average 75 B) | Redis `used_memory` 17.7 MB with 100,000 keys; `MEMORY USAGE` of 2,000 keys: 123 B each, without the key table and TTLs |
+| A click event on the stream | 14 B | 100,000 `XADD`s to a scratch stream: 1.40 MB |
+| A redirect | 349 B of headers, no body | `curl -D -` through `:8080` |
 
 ## Decisions and their trade-offs
 
@@ -429,6 +448,12 @@ switchover; `db-replica` primary 6 s after the kill (one scrape late), then stan
 - **The panel leaves the roles as they are.** It is for exploring: after a kill,
   you start the old primary yourself and see it rejoin as the standby. Switch over
   puts it back. Ctrl-C stops only a watcher the panel started.
+- **The estimate assumes 100-byte URLs, not ours.** The seeded URLs are made up
+  (58-75 bytes). The measured overhead per link (~80 bytes) carries over; the URL
+  length is the guess.
+- **Bytes per link measured on the shards, not on `db`.** `db` has an extra id
+  column and index, and dead rows from the experiments. A shard's table is what a
+  link costs in the design that runs by default.
 
 ## What broke, and what it taught
 
@@ -587,6 +612,14 @@ switchover; `db-replica` primary 6 s after the kill (one scrape late), then stan
   until a new standby is made. The old primary must rewind, or be copied again,
   before it can follow. Here that was 30 s with no standby, because the test
   started it again. A real dead node doesn't come back by itself.
+- *How much storage, and when do you shard?* 100M links a month at ~180 bytes
+  each is 18 GB a month, 1.1 TB in 5 years: one Postgres can hold that, and 40
+  writes/s is nothing for it. Shard when copying a node takes too long (a new
+  standby, a restore, a move) or when the writes outgrow one primary, which here
+  is 100× away.
+- *How big a cache?* Not "all the links": the hot ones. The hit rate is the share
+  of reads that go to cached links. With uniform reads, caching 8.7% of the links
+  gave 8% hits; with 90% of reads on 1% of the links, the same cache gave 91%.
 
 ## Next: ideas from sharding
 

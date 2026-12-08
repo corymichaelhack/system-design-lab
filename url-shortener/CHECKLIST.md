@@ -252,6 +252,10 @@ first three weekends didn't touch, most important first.
     the `db`/`db-replica` pair where either can be the primary, the watcher and the records;
     a table of what each part is for and what we measured; request flows for a write, a
     read and a failover
+  - Step 2 of 4, back-of-envelope checked against measurements: a link takes 147 B on a
+    shard (the estimate said 500), a cached link 177 B, a click event 14 B, a redirect 349 B
+    of headers. 40 writes/s needs one primary; 12,000 reads/s at peak needs 6 app instances
+    plus 1; 1.1 TB in 5 years, and the time to copy it is what argues for shards
 
 Smaller versions are enough:
 

@@ -298,9 +298,42 @@ runs the same faults on a schedule, from the same warm start every time.
 
 ## Back-of-envelope numbers
 
-- 100M new links a month is about 40 writes/s.
-- At 100 reads per write, that's about 4,000 reads/s.
-- At ~500 bytes a row, storage grows ~50 GB a month.
+The interview math first, then what this lab measured. The measured column checks
+the estimate's assumptions; it isn't capacity (one laptop shares its cores with
+everything).
+
+Assumed: 100M new links a month, 100 reads per write, links kept 5 years (6B
+links), the peak 3× the average, and real URLs of about 100 bytes (ours average
+58-75).
+
+| | Estimate | Measured here | So |
+| --- | --- | --- | --- |
+| Writes | 100M / 2.6M s a month ≈ 40/s; peak ~120/s | One Postgres took 500 writes/s at ~1 ms each ([code generation](#code-generation-four-ways-to-make-a-code)) | One primary is enough for the writes. Shards are for the size, and for 100× |
+| Reads | 100 × 40 = 4,000/s; peak ~12,000/s | One 1-vCPU app instance: ~3,300 reads/s alone; ~2,000 each when 3 share this Mac ([scale out](#scale-out-3-ruby-instances-1-vcpu-each-no-cache)) | 12,000 / 2,000 = 6 instances, plus 1, so that losing one doesn't overload the rest. One of 3 killed at 6,000 req/s: p99 1.3 s on the two left |
+| Storage per link | ~500 B | 147 B on a shard: a 67 B URL and ~80 B of row, index and page overhead. 190 B on `db` (an `id` and a second index). A click count: 85 B per clicked link | ~180 B with 100 B URLs: the estimate was 2.8× too high |
+| Storage growth | 100M × 500 B = 50 GB a month; 3 TB in 5 years | 100M × 180 B = 18 GB a month; 1.1 TB in 5 years, twice that with a standby | One Postgres can hold it. But a new standby copies all of it: at 200 MB/s, 1.1 TB is ~1.5 h with no standby. 3 shards: ~360 GB each |
+| Code space | 62^7 = 3.5 trillion codes; 6B links fill 0.17% | A random code is taken with probability = the fill; tries per code = 1 / (1 − fill), measured to two decimals ([code generation](#code-generation-four-ways-to-make-a-code)) | 7 random characters: 1 write in ~590 retries once, and 1 scanner guess in ~590 finds a link. 6 characters: 1 in 9.5 |
+| Cache memory | Cache one month of links: 100M × ~180 B ≈ 18 GB | 17.7 MB for 100,000 cached links: 177 B each, with 75 B URLs. Hit rate with room for 8.7% of the links: 8% with uniform reads, 91% with 90% of reads on 1% of the links ([hot keys](#hot-keys-90-of-reads-to-1-of-codes)) | One Redis node holds a month of links. What a cache buys depends on the skew: with uniform reads it would need every link |
+| Bandwidth | 4,000 × ~0.5 KB ≈ 2 MB/s | A redirect: 349 B of headers, no body | 1.4 MB/s out (11 Mbit/s), 4.2 MB/s at peak: not a limit |
+| Clicks | 4,000 events/s | 14 B per event in the Redis stream (only the code). Batches of ~776: 116 commits for 90,001 clicks ([click tracking](#click-tracking-a-queue-a-worker-and-batches-that-dont-form-by-themselves)) | ~5 batches/s. A 10-minute worker outage queues 2.4M events, 34 MB. A full event (time, referrer, user agent: ~200 B) is 69 GB a day: a log on disk (Kafka), not Redis memory |
+
+What the measurements changed:
+
+- **The read path's limit is the app's CPU, not the database.** At the one-instance
+  ceiling Postgres was at 18-24% CPU. At 5,000 req/s on three instances, the cache
+  took it from 77% to 6%. More reads need more app instances first.
+- **Storage per link is a third of the estimate,** but storage still decides when
+  to shard: not the bytes on disk, but the time to copy them to a new standby or a
+  new shard.
+- **The fill of the code space is also a security number.** It is the chance that
+  a random guess finds someone's link.
+- **The cache's size depends on how reads spread, not on how many links there
+  are.** The same 3 MB gave 8% or 91% hits.
+
+Measured with: `pg_total_relation_size` / row count on `db` and the shards;
+Redis `used_memory` with 100,000 cached links and `MEMORY USAGE` of 2,000 of
+them; 100,000 `XADD`s to a scratch stream (`MEMORY USAGE`, then deleted);
+`curl -D -` for a redirect.
 
 ## Results
 
