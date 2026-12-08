@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # How many single-row inserts one Postgres takes by itself: no app, no load
-# balancer. pgbench sends INSERTs like the app's (a random 7-character code,
-# ON CONFLICT DO NOTHING) to a scratch table on shard-3, the spare shard, and
-# drops the table at the end. Each insert is its own transaction, so each
-# commit waits for the disk to flush. The script measures that flush too
-# (pg_test_fsync), because it decides the result.
+# balancer. pgbench (Postgres's benchmark tool) sends INSERTs like the app's: a
+# random 7-character code, ON CONFLICT DO NOTHING. They go to a scratch table on
+# shard-3, the spare shard. The script drops the table at the end.
+#
+# Each insert is its own transaction, so each commit waits for the disk to flush.
+# The script measures that flush too, with pg_test_fsync (a Postgres tool that
+# times disk flushes), because it decides the result.
 #
 #   ./scripts/insert-ceiling.sh              # 1, 4, 16 and 32 connections, 15 s each
 #   SECONDS_EACH=5 ./scripts/insert-ceiling.sh 8 64

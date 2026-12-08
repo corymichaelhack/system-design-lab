@@ -86,6 +86,14 @@ from the time to copy a database, not from the writes. A new script measured one
 Postgres at 9,300 single-row inserts per second on one connection and 65,000 on
 32. That is 5 times the 100-times peak, on a disk that flushes in 0.07 ms.
 
+Learner review, batch 1 of 3. A Codex agent read the whole project as a learner: a
+web developer new to replication and sharding. It could retell the core design, but
+it found ten problems. Batch 1 fixes the small ones. The requirements now call
+"keep every confirmed link" a goal, because a failover lost links. Section 7 shows
+the sum behind each count. EXPERIMENTS.md lists the steps before a first run. The
+panel's Redis hints follow the setup. About 25 terms got a definition. A second
+Codex agent then checked the fixes, and its findings are fixed too.
+
 ## What runs now
 
 | Piece | Where | What it does |
@@ -524,6 +532,8 @@ The disk's flush (`pg_test_fsync`, `fdatasync`): 62-69 µs.
 | The failover diagram didn't render: "Parse error ... Expecting 'SOLID_ARROW'" | In a Mermaid sequence diagram a `;` ends the line, so "(1 s limit; a primary says false)" became two statements | Render a diagram before committing it. Here: the page in a browser with Mermaid from a CDN |
 | One Postgres committed 9,290 inserts per second on one connection: 0.11 ms each, with `fsync` on | The disk, as Docker's virtual machine sees it, flushes in 62-69 µs | Measure the flush (`pg_test_fsync`) before trusting a commit rate. A server disk gives fewer commits per connection |
 | `insert-ceiling.sh` printed its numbers, then exited 255. The next run exited 1 with no flush line | `grep -m1` closed the pipe early, and `pipefail` failed the script. `docker exec` doesn't stop a process whose client went away, so most likely the first `pg_test_fsync` ran on and deleted the file that the second one used | Read the whole output before grep. Give each run its own test file |
+| The requirements said "Never lose a link that it confirmed" | The lab lost 15 confirmed links in a failover test. The line said what the design wants, not what it does | A goal is not a fact. Say which goals the lab meets, and where it falls short |
+| The panel's "Stop Redis" hint said the replica's transactions jump | The hint was written before the shards became the default | A hint goes stale with a default, like a diagram. The hint now comes from the setting |
 
 ## Interview questions this weekend answers
 

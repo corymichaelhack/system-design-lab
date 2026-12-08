@@ -1,7 +1,8 @@
 # URL shortener
 
 A Bitly-style link shortener, built to learn system design for interviews. It runs
-on one laptop with Docker Compose: nginx, Ruby apps, Redis and Postgres. Each part
+on one laptop with Docker Compose: nginx (a web server, here the load balancer), Ruby
+apps, Redis and Postgres. Each part
 was load tested and broken on purpose. The numbers are in [Results](#results).
 
 [CONTRACT.md](CONTRACT.md) fixes the app's API (application programming
@@ -27,10 +28,19 @@ It must also:
 - Redirect fast: 99 of 100 redirects in less than 100 ms. This is the p99 (99th
   percentile) latency.
 - Handle 100 reads for each write.
-- Never lose a link that it confirmed, and never give its code to another URL.
-- Make codes that a stranger cannot guess.
+- Keep every link that it confirmed, and never give its code to another URL.
+- Make codes that a stranger cannot find by counting from a known code.
 
 Not in scope: user accounts, custom codes, and changes to a link.
+
+These are the goals. Two of them need a caveat in your answer:
+
+- **Confirmed links.** In one failover test, the standby was 5 s behind, and the
+  failover lost links. Making each write wait for the standby kept them, but at a
+  cost ([Failover](#failover)).
+- **Guessing.** Random codes meet the goal: a stranger cannot count from one code to
+  the next. But they do not make a link private. Anyone with the code can open it.
+  At 6 billion links, 1 random guess in ~590 finds some link.
 
 ### 2. API (2 minutes)
 
@@ -89,14 +99,15 @@ what this lab measured.
 The choice: 7 random characters from 62 (a-z, A-Z, 0-9). That gives 3.5 trillion
 codes.
 
-- A counter (link 1, 2, 3, written in base62) gives shorter codes. But each write
-  asks one database for the next number. And a stranger can walk from one code to
-  the next, like house numbers on a street.
+- A counter (link 1, 2, 3, written in base62: 62 symbols per place, not 10) gives
+  shorter codes. But each write asks one database for the next number. And a
+  stranger can walk from one code to the next, like house numbers on a street.
 - A random code needs no counter. The chance that it is in use already is the share
   of codes in use: 0.17% at 6 billion links. Then the app tries another code.
 - Measured: each method wrote a link in about 1 ms. A scanner guessed the codes next
   to known ones. It hit a link 1,000 times in 1,000 with counter codes, and 0 times
   with random codes ([code generation](#code-generation-four-ways-to-make-a-code)).
+- The limit: random codes stop counting, not guessing. A code is not a password.
 
 #### Cache
 
@@ -116,14 +127,17 @@ reads Postgres and puts the answer in Redis.
 
 #### Shards
 
-The choice: each code belongs to one of 3 databases. A consistent-hash ring picks
-the database.
+The choice: each code belongs to one of 3 databases. A hash turns the code into a
+number that looks random. A consistent-hash ring then maps that number to a
+database.
 
 - Analogy: a clock face with marks for each shard. A link goes to the first mark
   after its own place on the clock. A new shard adds marks, and takes only the
   links just before them.
-- Measured: from 3 shards to 4, the ring moved 25% of the links. Modulo (the hash
-  divided by 3, then by 4) moved 75%. The move ran under load in 6 s, with 0 errors
+- Measured: from 3 shards to 4, the ring moved 25% of the links. Modulo moved 75%.
+  Modulo picks the shard from the remainder of the hash divided by the number of
+  shards. When 3 becomes 4, most remainders change. The move ran under load in 6 s,
+  with 0 errors
   ([adding a shard](#adding-a-fourth-shard-while-serving)).
 - The cost: a question about all links, for example "the most clicked", must ask
   every shard.
@@ -195,12 +209,26 @@ reads per second (1.2 million at peak), and 108 TB of links in 5 years.
 | Part | Today | At 100 times | Why |
 | --- | --- | --- | --- |
 | Edge | Does not cache redirects, because a cached redirect hides its click | A real CDN caches hot redirects. The clicks come from its logs | It answered 89.5% of hot traffic. The peak then needs ~60 app instances, not ~600 |
-| Load balancer | One nginx | Many, behind DNS (Domain Name System) or anycast | nginx used ~0.1 ms of CPU per request: 1.2 million requests per second need ~120 cores |
+| Load balancer | One nginx | Many, behind DNS (Domain Name System) or anycast (one address that many servers share) | nginx used ~0.1 ms of CPU per request: 1.2 million requests per second need ~120 cores |
 | Cache | One Redis, 256 MB | A Redis cluster, and a small cache inside each app for the hottest links | One month of links is 1.8 TB. One viral link sends all its reads to one Redis node |
 | Codes | 7 random characters | 8 characters | 600 billion links fill 17% of the 7-character codes: 1 guess in 6 finds a link. With 8 characters: 1 in 360 |
 | Shards | 3, with no standby | About 60 shards of ~2 TB, each with a standby | At 200 MB/s, a copy of 2 TB takes ~3 hours. A new shard moves ~1.7 TB, so the click counting cannot pause for the move |
 | Failover | One watcher on one machine | An agent on each node, and a consensus store (etcd), as Patroni does | With ~120 database nodes, a failure is routine, not rare. Several watchers vote, like a jury, so one wrong watcher cannot kill a healthy primary |
 | Clicks | One Redis Stream, one worker | Kafka, split by shard, with a group of workers | 1.2 million events per second at peak. Full events (~200 B) are 7 TB a day: a log on disk, not memory |
+
+How the counts come out:
+
+| Count | The sum | The assumption |
+| --- | --- | --- |
+| ~600 app instances with no CDN | 1.2 million reads/s ÷ 2,000 per instance = 600 | One app took ~2,000 reads/s when 3 shared this laptop |
+| ~60 app instances with a CDN | The CDN answers 89.5%, so 10.5% gets through: 126,000 ÷ 2,000 = 63 | The CDN answers as much as the lab's edge did with hot traffic |
+| ~120 nginx cores | 1.2 million requests/s × 0.1 ms of CPU = 120 CPU-seconds each second | nginx's CPU per request here holds on a server |
+| ~60 shards | 108 TB ÷ 2 TB per shard = 54, plus room to grow | 2 TB is a choice: at 200 MB/s, a copy takes ~3 hours |
+| ~120 database nodes | 60 shards × 2 (a primary and a standby) | One standby for each shard |
+
+These are starting points, not orders. Server cores are often faster than one laptop
+core shared by 3 apps. Measure one instance on the real hardware, then do the
+sums again.
 
 What to say:
 
@@ -227,25 +255,37 @@ What to say:
 | CPU, vCPU | Central processing unit: a processor. A vCPU (virtual CPU) is one processor core for a container or a virtual machine |
 | DNS, anycast | Domain Name System: turns a name into server addresses. Anycast gives many servers one address, and the network picks the nearest |
 | etcd, Patroni, consensus | etcd is a consensus store: several servers agree on each value by a vote. Patroni uses it to manage Postgres failover |
+| exporter | A small program that reads a service's numbers (Postgres, Redis) and serves them to Prometheus |
 | failover, switchover | The standby becomes the primary: after a failure (failover), or on purpose, with nothing lost (switchover) |
 | fencing | Stopping the old primary for certain before a new primary takes writes |
 | hash, MD5 | A function that turns a key into a number that looks random. MD5 (message digest 5) is one such function |
+| histogram, buckets | A metric that counts requests by time range (its buckets), so that Prometheus can work out p99 |
 | HTTP, HTTPS, TLS | Hypertext Transfer Protocol: how the web sends requests. HTTPS is HTTP over TLS (Transport Layer Security), which encrypts it |
 | IP address | Internet Protocol address: the network address of a client |
+| jitter | A small random change to a time, so that many cache keys do not expire at the same moment |
 | k6, nginx, Prometheus, Grafana | The load-testing tool, the web server (load balancer and edge), the metrics store, and its dashboards |
 | Kafka | A log of events on disk, split into partitions. Workers read the events in order, at their own speed |
+| libpq | The Postgres client library. It can pick the right node from a list of nodes |
 | LRU | Least recently used: when the cache is full, Redis removes the keys that were used longest ago |
+| Lua | A small scripting language. Redis runs a Lua script as one step, so no other request gets in between |
 | MB, GB, TB | Megabyte, gigabyte, terabyte: about a million, a billion, a trillion bytes |
+| noeviction | A Redis setting: when memory is full, refuse new writes and delete nothing |
+| OOM | Out of memory |
 | p50, p99 | Percentiles of latency: 50% (or 99%) of requests finished faster than this |
+| `pg_is_in_recovery()`, `pg_promote()`, `pg_rewind` | Postgres failover tools. The first is true on a standby. The second makes a standby the primary. The third removes an old primary's extra changes, so that it can follow the new primary |
+| pgbench, `pg_test_fsync` | Postgres test tools. pgbench sends one query many times and counts them. `pg_test_fsync` measures a disk flush |
 | primary, standby, replica | The primary takes the writes. A standby copies its changes and can take over. A read replica is a standby that also answers reads |
-| Redis Stream, `XADD` | A queue in Redis. `XADD` adds an event. `XREADGROUP` reads events for a group of workers. `XACKDEL` marks them done and deletes them |
+| Redis Stream, `XADD`, consumer group | A queue in Redis. `XADD` adds an event. `XREADGROUP` reads events for a consumer group: a group of workers that share the events. `XACKDEL` marks them done and deletes them |
 | req/s | Requests per second |
+| scrape | Prometheus fetches each service's numbers on a timer, here every 5 s |
 | shard | One of several databases that each hold part of the data |
 | split brain | Two primaries take writes at the same time, and their data cannot be joined again |
+| `target_session_attrs` | A connection setting. `read-write` connects only to the primary. `prefer-standby` tries the standby first |
 | token bucket | A rate limit: a bucket of tokens that refills at a fixed rate. Each request takes one token |
 | TTL | Time to live: how long a cached answer stays before it expires |
 | upsert | Add a row, or change it if it exists already |
 | WAL | Write-ahead log: Postgres writes each change here first. Replication sends the WAL to the standby |
+| X-Forwarded-For | An HTTP header in which a proxy passes on the client's IP address |
 
 ## Architecture
 
@@ -384,6 +424,13 @@ sequenceDiagram
   Note over P,S: when db starts again, its start script reads the record,<br/>runs pg_rewind, and follows db-replica as its standby
 ```
 
+The Postgres names in this diagram:
+
+- `pg_is_in_recovery()` is true on a standby and false on a primary.
+- `pg_promote()` makes a standby the primary.
+- `target_session_attrs=read-write` connects only to a node that takes writes.
+- `pg_rewind` removes the old primary's last changes, so it can follow the new one.
+
 ## Back-of-envelope numbers
 
 The interview estimate, next to what this lab measured. The lab runs on one laptop,
@@ -479,7 +526,7 @@ url-shortener/
 
 ```sh
 docker compose up -d
-docker compose ps                                        # every service should show "healthy"
+docker compose ps -a                                     # each service with a health check: (healthy); edge-cert: Exited (0)
 docker compose exec db psql -U app -d shortener -c '\d urls'
 ```
 
@@ -504,10 +551,14 @@ running on your Mac.
 
 All published ports bind to `127.0.0.1`, so you can use the lab from your own machine.
 Containers communicate with each other through Docker's internal network. The Ruby
-app runs as an unprivileged user (UID/GID 10001), with a read-only container filesystem,
-64 MB of writable temporary storage at `/tmp`, all Linux capabilities dropped, and
-privilege escalation through setuid executables disabled. Code and gems remain owned
-by root. Health checks and the seed script run as the same unprivileged user.
+app runs as an unprivileged user (user and group ID 10001, not root). Its container
+has:
+
+- A read-only filesystem, with 64 MB of writable temporary storage at `/tmp`.
+- No Linux capabilities.
+- No setuid executables (programs that run as their owner, such as root).
+
+Code and gems remain owned by root. Health checks and the seed script run as the same unprivileged user.
 
 This is a local learning setup with disposable data: `app:app` is an example database
 credential, and Grafana allows anonymous admin access on localhost. Before exposing
@@ -532,6 +583,9 @@ an M-series Mac), not through `POST /shorten`, and writes their codes to
 so it uses the same base62 encoder as the app.
 
 ## Control panel
+
+Before you start it: k6 installed, the stack up, and the links seeded (the three
+steps in [EXPERIMENTS.md](EXPERIMENTS.md#before-the-first-run)).
 
 ```sh
 python3 panel/server.py      # from url-shortener/; then open http://localhost:8090; Ctrl-C to stop
@@ -1014,7 +1068,7 @@ many you add. The fixes are the same in-memory copy, or several copies of the ke
 this experiment set Redis's memory limit to 10% of its data while it was running.
 Redis counts its own bookkeeping against the limit (8.5 MB of the 17.7 MB in use with
 100k keys), and that doesn't shrink as fast as keys are evicted. Redis evicted every
-key, stayed over the limit, and refused 77,713 writes with "OOM" errors: a 0% hit rate,
+key, stayed over the limit, and refused 77,713 writes with "OOM" (out of memory) errors: a 0% hit rate,
 hot keys or not. The app hid it. A failed cache write is ignored on purpose, and reads
 kept working, so the circuit breaker never opened; the metrics just showed misses. A
 Redis that *starts* at 3 MB sizes its bookkeeping for what fits: 0 refused writes.
@@ -1258,7 +1312,10 @@ The edge also serves HTTPS on `:8443`, HTTP/1.1 like `:8081`, so the two differ 
 TLS (1.2 or 1.3). Its certificate is self-signed, made by a one-shot `edge-cert` service
 into a Docker volume before the edge starts: nothing in the repo or on the host.
 `EDGE_TLS_KEY=rsa` makes an RSA 2048 key instead of the default ECDSA P-256 and
-restarts the edge. The smoke test passes over it (`./scripts/smoke.sh https://localhost:8443`).
+restarts the edge. RSA and ECDSA (Elliptic Curve Digital Signature Algorithm) are two
+ways to sign the TLS handshake. P-256 is the curve that ECDSA uses here. In this lab,
+an RSA 2048 handshake cost the edge 420 µs more CPU than an ECDSA P-256 one (the
+results follow). The smoke test passes over it (`./scripts/smoke.sh https://localhost:8443`).
 
 `./scripts/edge-tls.sh`: 1,000 requests per case, one at a time, from a container on
 the edge's network. The edge cache was off, so every request also went to
@@ -1689,7 +1746,8 @@ down, writes failed until it came back. Now either node can be the primary:
   brain). If `pg_rewind` fails, the node copies the primary again, but only if the
   primary is the same database.
 - **Clients find the primary themselves.** The apps' connection strings list both
-  nodes, and libpq keeps the first one with the role asked for:
+  nodes. When an app opens a new connection, libpq (the Postgres client library)
+  keeps the first node with the role asked for:
   `target_session_attrs=read-write` for writes, `prefer-standby` for reads. Every
   reconnect asks again, so the apps follow a failover with no restart, no setting
   changed and no proxy. A reconnect costs about 5 ms more when the first node it

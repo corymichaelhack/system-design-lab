@@ -66,7 +66,16 @@ and an orchestrator would restart or remove all of them. Database trouble shows 
 
 Prometheus text format, scraped by Prometheus over the Docker network. nginx blocks
 it from the outside (404 on :8080). Every implementation exposes these names, so one
-Grafana dashboard covers all of them:
+Grafana dashboard covers all of them. The types:
+
+- A counter only goes up. It starts again from 0 when the process restarts, and
+  Prometheus's `rate()` allows for that.
+- A gauge is a value at this moment.
+- A histogram puts timings in buckets. Each bucket counts the timings up to its
+  bound, for example up to 5 ms. From the buckets, Prometheus works out percentiles
+  such as p99.
+
+The names:
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
@@ -256,7 +265,8 @@ share one cache:
 - **Read:** `GET` the key. Hit → answer from it. Miss → read Postgres, then
   `SET key value EX ttl`.
 - **TTL** `CACHE_TTL` seconds (default 3600) ± 10% random jitter, capped at the time
-  left until the link's `expires_at`. A link with under 1 second left isn't cached.
+  left until the link's `expires_at`. The jitter spreads the expiries, so keys cached
+  together do not all expire together. A link with under 1 second left isn't cached.
 - **Unknown codes** are cached as `""` for `CACHE_NEGATIVE_TTL` seconds (default 30),
   so floods of bad codes don't all reach Postgres.
 - **Write:** after inserting a link, `DEL` its key, clearing any cached "not found".

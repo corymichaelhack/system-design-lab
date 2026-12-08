@@ -4,16 +4,19 @@
 # write is lost, because the standby gets all of the primary's WAL first.
 #
 #   1. Check that the standby streams from the primary.
-#   2. A CHECKPOINT, then stop the primary. Postgres's fast shutdown ends every
-#      session, writes a last checkpoint, and sends the standby all the WAL up to
-#      it before it exits. Writes fail from here: the apps find no node that
-#      takes writes.
+#   2. A CHECKPOINT (Postgres writes every changed page to its data files, so a
+#      restart has little WAL to replay), then stop the primary. Postgres's fast
+#      shutdown ends every session, writes a last checkpoint, and sends the
+#      standby all the WAL up to it before it exits. Writes fail from here: the
+#      apps find no node that takes writes.
 #   3. Check that the standby got that last checkpoint. If it didn't, start the old
 #      primary again and stop: promoting would lose writes.
 #   4. Write the leader record (runtime/primary): the standby is the primary now.
-#   5. Promote it: pg_promote() ends recovery and starts a new timeline. Writes
-#      work again when the apps reconnect, which libpq does by itself (the
-#      connection strings list both nodes; see docker-compose.yml).
+#   5. Promote it: pg_promote() ends recovery and starts a new timeline (a new
+#      branch of the WAL's history, so the old and the new primary's changes
+#      cannot be mixed). Writes work again when the apps open new connections:
+#      libpq (the Postgres client library) picks the node that takes writes from
+#      the list in each connection string (see docker-compose.yml).
 #   6. Start the old primary. Its start script (db/node/start.sh) sees that the
 #      record doesn't name it, runs pg_rewind (nothing to undo after a clean
 #      stop), and follows the new primary.

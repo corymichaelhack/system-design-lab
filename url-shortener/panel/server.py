@@ -424,17 +424,26 @@ class Lab:
     def actions(self, target):
         # Either node can be the primary: the leader record says which (db/node/start.sh).
         primary, standby = primary_node(), standby_node()
+        # Where cache misses go, for the hints: the shards (the layout file wins while
+        # it has lines), else the standby, else the primary.
+        fallback = ""
+        if read_layout_file() or self.settings["DB_SHARDS"] != "0":
+            misses_tx = "each shard's tx/s"
+        elif self.settings["READ_REPLICA_ENABLED"] == "true":
+            misses_tx, fallback = "the standby's tx/s", " If the standby is down, the primary takes them."
+        else:
+            misses_tx = "the primary's tx/s"
         watcher = (("watcher-off", "Stop the watcher", "Killing the primary then leaves writes down until you start it.",
                     self.stop_watcher) if watcher_pid() else
                    ("watcher-on", "Start the watcher", "scripts/watcher.sh checks the primary every second and fails "
                     "over after 3 missed checks. Then kill the primary.", self.start_watcher))
         service = {
             "cache": [
-                ("stop", "Stop Redis", "Reads fall back to the replica: replica tx/s jumps; errors should stay at 0.",
+                ("stop", "Stop Redis", f"Reads fall back to Postgres: {misses_tx} jumps.{fallback} Expect 0 errors.",
                  lambda: run("docker", "compose", "stop", "cache")),
                 ("start", "Start Redis", "The circuit closes within ~5 s; hit rate climbs back as keys refill.",
                  lambda: run("docker", "compose", "start", "cache")),
-                ("flush", "Empty the cache", "Every read misses once, then hits: a short spike in replica tx/s.",
+                ("flush", "Empty the cache", f"Every read misses once, then hits: a short spike in {misses_tx}.",
                  lambda: run("docker", "compose", "exec", "-T", "cache", "redis-cli", "FLUSHALL")),
             ],
             primary: [

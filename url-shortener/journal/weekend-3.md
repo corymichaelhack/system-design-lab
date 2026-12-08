@@ -134,7 +134,9 @@ Slow dependencies, 2,000 reads/s and 20 writes/s, the fault for 30 s
   new writes when full (`noeviction`) and writes to disk every second
   (`appendfsync everysec`), so a crash loses about a second of clicks.
   `CLICKS_REDIS_URL=redis://cache:6379` puts them back on one, for the experiment.
-- **A Stream with a consumer group, not a list or pub/sub.** Pub/sub forgets a message
+- **A Stream with a consumer group, not a list or pub/sub.** A consumer group is a
+  group of workers that share one stream's events. Pub/sub (publish/subscribe) sends
+  each message only to the listeners connected at that moment, so it forgets a message
   nobody is listening for. A plain list loses the item a worker popped if the worker dies.
   A consumer group remembers what each consumer read but didn't acknowledge, so
   a restarted worker counts it then.

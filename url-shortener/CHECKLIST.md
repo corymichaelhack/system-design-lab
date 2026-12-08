@@ -264,6 +264,9 @@ first three weekends didn't touch, most important first.
     Redis cluster, 8-character codes, ~60 shards with standbys, consensus failover, Kafka)
     and why. `scripts/insert-ceiling.sh`: one Postgres took 9,300-65,000 single-row inserts
     per second (1-32 connections), with a 0.07 ms disk flush
+  - Learner review by a Codex agent, batch 1 of 3: requirements as goals with their
+    caveats, the sums behind the 100-times counts, the steps before a first experiment,
+    panel hints that follow the setup, and about 25 terms defined
 
 Smaller versions are enough:
 

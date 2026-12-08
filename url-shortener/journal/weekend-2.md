@@ -19,6 +19,10 @@ k6 → nginx :8080 (127.0.0.1 only) → Ruby × 3 (1 vCPU, 512 MB each) → Redi
 Prometheus :9090 scrapes the apps + postgres-exporter every 5 s → Grafana :3000
 ```
 
+Prometheus scrapes: it fetches each service's numbers every 5 s. An exporter is a small
+program that reads numbers from a service that has no `/metrics` (here Postgres) and
+serves them to Prometheus.
+
 | Piece | Where | What it does |
 | --- | --- | --- |
 | Load test | [load/load.js](../load/load.js) | 100 reads per write at a fixed arrival rate, with p99 and error thresholds |

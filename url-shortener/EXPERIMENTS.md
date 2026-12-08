@@ -4,6 +4,17 @@ Every experiment so far: the question it asks, the command that reruns it, what
 we found, and where the details are. The numbers and the reasoning behind them
 are in the [README's Results](README.md#results).
 
+## Before the first run
+
+Do these once, from the `url-shortener` folder:
+
+1. Install k6 on your Mac (`brew install k6`). The scripts run it outside Docker.
+2. Start the stack: `docker compose up -d`. Then run `docker compose ps -a`. Wait
+   until each service with a health check shows `(healthy)`. `edge-cert` makes the
+   edge's certificate and exits, so it shows `Exited (0)`.
+3. Load the links: `./scripts/seed.sh`. It writes `load/codes.json`, the codes that
+   k6 reads.
+
 ## Run one
 
 ```bash
