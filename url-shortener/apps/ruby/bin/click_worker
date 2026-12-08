@@ -27,6 +27,7 @@ require "prometheus/client"
 require "prometheus/client/formats/text"
 require_relative "../lib/click_counter"
 require_relative "../lib/pg_pool"
+require_relative "../lib/shard_router"
 
 name = ENV.fetch("CLICK_WORKER_NAME", "counter-1")
 batch = Integer(ENV.fetch("CLICK_BATCH", "1000"))
@@ -75,9 +76,26 @@ trap("USR1") { crash_after_commit = true }
 backlog = { events: 0, batches: 0, started: nil }
 clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
 
+# DB_SHARDS: each code's counts go to the shard that holds its link, one
+# statement and one progress row per shard (lib/click_counter.rb). The worker
+# follows SHARD_LAYOUT_FILE like the apps, checked before each batch, and pauses
+# while links move between layouts: the clicks wait in the stream.
+shards = ShardConfig.from_env(ENV)
+db_settings =
+  if shards
+    layouts = ShardLayoutFile.new(shards, path: ENV.fetch("SHARD_LAYOUT_FILE", ""))
+    router = Object.new
+    router.define_singleton_method(:shard_for) { |code| layouts.current.router.shard_for(code) }
+    { shards: shards.urls.transform_values { |url| PgPool.new(url, size: 1) }, router: router,
+      paused: -> { layouts.refresh.moving? } }
+  else
+    { db: PgPool.new(ENV.fetch("DATABASE_URL"), size: 1) }
+  end
+warn "click worker: counting into #{shards ? layouts.current.router.shards.join(', ') : 'db'}"
+
 counter = ClickCounter.new(
   redis: redis_config.new_client,
-  db: PgPool.new(ENV.fetch("DATABASE_URL"), size: 1),
+  **db_settings,
   consumer: name, batch: batch, linger: linger,
   on_commit: lambda do |events|
     next unless crash_after_commit

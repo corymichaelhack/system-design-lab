@@ -17,11 +17,22 @@ class PgPool
   # on_wait: called with the seconds each caller waited for a free connection, for
   # metrics. Near zero while the pool has spare connections; it grows when every
   # connection is in use and requests queue for one.
-  def initialize(url, size:, statement_timeout: nil,
+  # prefer_standby: true for reads meant for a standby (a connection string with
+  # target_session_attrs=prefer-standby). A promotion keeps the standby's
+  # connections open, so without this, after a failover the reads stay on the new
+  # primary and the new standby gets none. See #back_to_a_standby. recheck: seconds
+  # a connection that found no standby waits before it looks again.
+  def initialize(url, size:, statement_timeout: nil, prefer_standby: false, recheck: 5,
+                 clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) },
                  connect: ->(u) { PG.connect(u, **PgPool.settings(statement_timeout)) },
                  on_wait: ->(_) {})
     @pool = ConnectionPool.new(size: size, timeout: 5) { connect.call(url) }
     @on_wait = on_wait
+    @prefer_standby = prefer_standby
+    @recheck = recheck
+    @clock = clock
+    @looked_at = {} # connection => when it last looked for a standby
+    @looked_lock = Mutex.new
   end
 
   # What each new connection asks for.
@@ -52,6 +63,7 @@ class PgPool
       begin
         attempts += 1
         revive(conn)
+        back_to_a_standby(conn) if @prefer_standby
         yield conn
       rescue PG::QueryCanceled => e # statement_timeout: Postgres gave up waiting
         # The database is too slow or blocked right now: temporary, like being down.
@@ -76,6 +88,25 @@ class PgPool
     conn.check_socket
   rescue PG::ConnectionBad
     conn.reset # raises PG::ConnectionBad if the database is still down
+  end
+
+  # Postgres 14 and later tell every open connection when their server is promoted:
+  # the in_hot_standby parameter turns "off" (after the connection's next query).
+  # Then reconnect: with prefer-standby, libpq finds a standby if one is up. If none
+  # is, the connection lands on the primary again and waits RECHECK seconds before
+  # it looks again, so it doesn't reconnect on every use. If the reconnect fails,
+  # #with treats it like any broken connection.
+  def back_to_a_standby(conn)
+    return unless conn.parameter_status("in_hot_standby") == "off"
+
+    now = @clock.call
+    @looked_lock.synchronize do
+      last = @looked_at[conn]
+      return if last && now - last < @recheck
+
+      @looked_at[conn] = now
+    end
+    conn.reset
   end
 
   # A failed reset leaves the connection "finished", and then even #status raises

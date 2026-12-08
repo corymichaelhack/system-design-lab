@@ -44,6 +44,17 @@ module Metrics
     docstring: "Rate limit checks for POST /shorten: allowed, limited, or unavailable (Redis down, not limiting)",
     labels: [:result]
   )
+  CODE_COUNTER_CALLS = REGISTRY.counter(
+    :code_counter_calls_total,
+    docstring: "Round trips to a shared id counter in Postgres to make codes: one per link (sequence), " \
+               "per 1,000 links (ranges), per process (snowflake), none (random)",
+    labels: [:strategy]
+  )
+  CODE_COLLISIONS = REGISTRY.counter(
+    :code_collisions_total,
+    docstring: "Random codes that were already taken; each costs another INSERT",
+    labels: [:strategy]
+  )
   POOL_SIZE = REGISTRY.gauge(:db_pool_size, docstring: "Database connections in the pool",
                              labels: [:pool])
   POOL_IN_USE = REGISTRY.gauge(:db_pool_in_use, docstring: "Database connections checked out right now",

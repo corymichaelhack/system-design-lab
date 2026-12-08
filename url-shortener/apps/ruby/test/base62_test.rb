@@ -24,4 +24,14 @@ class Base62Test < Minitest::Test
   def test_rejects_negative_ids
     assert_raises(ArgumentError) { Base62.encode(-1) }
   end
+
+  def test_decode_undoes_encode
+    [0, 61, 62, 62**5, 10_000_000_000, 62**7 - 1, 2**63 - 1].each do |n|
+      assert_equal n, Base62.decode(Base62.encode(n))
+    end
+  end
+
+  def test_decode_rejects_other_characters
+    assert_raises(ArgumentError) { Base62.decode("abc-def") }
+  end
 end

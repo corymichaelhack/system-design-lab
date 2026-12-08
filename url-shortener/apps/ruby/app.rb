@@ -4,6 +4,8 @@ require "time"
 require "uri"
 require "redis-client"
 require_relative "lib/url_store"
+require_relative "lib/sharded_url_store"
+require_relative "lib/shard_router"
 require_relative "lib/cached_url_store"
 require_relative "lib/rate_limiter"
 require_relative "lib/click_recorder"
@@ -21,15 +23,51 @@ class Shortener < Sinatra::Base
     # as long as the lock lasts.
     statement_timeout = Float(ENV.fetch("DB_STATEMENT_TIMEOUT", "0.2"))
     statement_timeout = nil unless statement_timeout.positive?
-    new_pool = lambda do |url, name|
-      PgPool.new(url, size: pool_size, statement_timeout: statement_timeout,
+    new_pool = lambda do |url, name, prefer_standby: false|
+      PgPool.new(url, size: pool_size, statement_timeout: statement_timeout, prefer_standby: prefer_standby,
                       on_wait: ->(seconds) { Metrics::POOL_WAIT.observe(seconds, labels: { pool: name }) })
     end
-    primary = new_pool.call(ENV.fetch("DATABASE_URL"), "primary")
-    # READ_REPLICA_ENABLED=false sends lookups to the primary, for comparisons.
-    replica_url = ENV["DATABASE_REPLICA_URL"] if ENV.fetch("READ_REPLICA_ENABLED", "true") == "true"
-    replica = replica_url && new_pool.call(replica_url, "replica")
-    store = UrlStore.new(primary: primary, replica: replica)
+    # DB_SHARDS: the links split across several databases by code (CONTRACT.md,
+    # "Sharding"). Unset or 0: one database and its read replica.
+    shards = ShardConfig.from_env(ENV)
+    # How new links get their codes: sequence, ranges, snowflake or random
+    # (CONTRACT.md, "Code generation"). CODE_LENGTH is for random codes. Unset:
+    # sequence on one database; sharded, random, the only one with no shared counter.
+    strategy = ENV.fetch("CODE_STRATEGY", "")
+    strategy = shards ? "random" : "sequence" if strategy.empty?
+    if shards && strategy != "random"
+      raise ArgumentError, "DB_SHARDS needs CODE_STRATEGY=random, not #{strategy}: " \
+                           "the others make every code from one shared counter"
+    end
+    Metrics::CODE_COUNTER_CALLS.init_label_set(strategy: strategy)
+    Metrics::CODE_COLLISIONS.init_label_set(strategy: strategy)
+    codes = CodeGenerators.build(
+      strategy,
+      length: Integer(ENV.fetch("CODE_LENGTH", "7")),
+      on_counter: -> { Metrics::CODE_COUNTER_CALLS.increment(labels: { strategy: strategy }) },
+      on_collision: -> { Metrics::CODE_COLLISIONS.increment(labels: { strategy: strategy }) }
+    )
+    store =
+      if shards
+        # The layout can change while the apps run: each instance reads
+        # SHARD_LAYOUT_FILE again every second, so adding a shard needs no restart.
+        layouts = ShardLayoutFile.new(shards, path: ENV.fetch("SHARD_LAYOUT_FILE", ""))
+        layouts.watch
+        # A pool for every listed shard (connections open on first use), DB_POOL
+        # connections each, and no replicas.
+        ShardedUrlStore.new(
+          shards: shards.urls.to_h { |name, url| [name, UrlStore.new(primary: new_pool.call(url, name))] },
+          layout: layouts, codes: codes
+        )
+      else
+        primary = new_pool.call(ENV.fetch("DATABASE_URL"), "primary")
+        # READ_REPLICA_ENABLED=false sends lookups to the primary, for comparisons.
+        replica_url = ENV["DATABASE_REPLICA_URL"] if ENV.fetch("READ_REPLICA_ENABLED", "true") == "true"
+        # Either node can be the primary (CONTRACT.md, "Reading from the replica"):
+        # after a failover, these connections move back to whichever is the standby.
+        replica = replica_url && new_pool.call(replica_url, "replica", prefer_standby: true)
+        UrlStore.new(primary: primary, replica: replica, codes: codes)
+      end
 
     cache_enabled = ENV.fetch("CACHE_ENABLED", "true") == "true"
     rate_limit_enabled = ENV.fetch("RATE_LIMIT_ENABLED", "true") == "true"

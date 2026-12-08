@@ -15,9 +15,12 @@ Each one must pass `./scripts/smoke.sh` against [CONTRACT.md](CONTRACT.md).
 
 ## Weekend 1: Core service
 
+Commits: 7, merged as `990a56c`. List them with `git log --oneline 990a56c^1..990a56c^2`.
+
 Goal: `POST /shorten` returns a code and `GET /{code}` redirects, all running in Docker Compose.
 
-- [x] Do the back-of-envelope math: ~40 writes/s, ~4,000 reads/s, ~50 GB/month (see [README](README.md))
+- [x] Do the back-of-envelope math: ~40 writes/s, ~4,000 reads/s, ~50 GB/month (the first
+  estimate. Measured in Weekend 4: 18 GB/month, see [README](README.md#back-of-envelope-numbers))
 - [x] Write the API: `POST /shorten {url}` returns `{code}`; `GET /{code}` redirects
 - [x] Create the `urls` table ([db/init/001_schema.sql](db/init/001_schema.sql))
   - Changed from the plan: `code` is `VARCHAR(16)`, not `VARCHAR(10)`
@@ -29,6 +32,8 @@ Goal: `POST /shorten` returns a code and `GET /{code}` redirects, all running in
 - [x] Seed script: `./scripts/seed.sh` loads 100k links and writes `load/codes.json`
 
 ## Weekend 2: Scale it, measure it, break it
+
+Commits: 17, merged as `79f56f0`. List them with `git log --oneline 79f56f0^1..79f56f0^2`.
 
 Record req/s, p99 latency and error rate after every change, in the README's Results section.
 
@@ -111,6 +116,8 @@ Break-it experiments: run each under load and write one line on what happened.
 
 ## Weekend 3: Click tracking, the edge and the network (all local)
 
+Commits: 8, merged as `f0ed1ed`. List them with `git log --oneline f0ed1ed^1..f0ed1ed^2`.
+
 Replanned December 7, 2026. The goal is interview prep, so everything runs on the laptop:
 each item of the original plan that needed real infrastructure (a VPS, Cloudflare, a load
 test over the internet) became a local stand-in that teaches the same lesson.
@@ -185,18 +192,96 @@ Optional (more about the laptop than about design):
 
 ## Weekend 4: Scale the data (all local)
 
+Commits: on the branch `weekend-4`, merged into main on December 8, 2026. List them
+with `git log --oneline f0ed1ed..weekend-4`.
+
 Replaces the original optional Weekend 4. These are the URL-shortener interview staples the
 first three weekends didn't touch, most important first.
 
-- [ ] Code generation. Today: base62 of one Postgres sequence, so one primary hands out every
+- [x] Code generation. Today: base62 of one Postgres sequence, so one primary hands out every
   code and codes are guessable in order. Build and compare random codes with a collision retry,
   ID ranges handed to each instance in advance, and Snowflake-style IDs
-- [ ] Shard the links table across 3 Postgres containers by code. Add a fourth: how many keys
+  - `CODE_STRATEGY=sequence|ranges|snowflake|random`; `./scripts/code-generation.sh` compares them
+  - 500 writes/s: ~1 ms each way. Counter calls for 15,000 links: 15,000, 15, 3, 0. A scanner
+    found a link with every guess for sequence and ranges, 13% for Snowflake (knowing its
+    layout), 0 for random. Snowflake codes are 10 characters
+  - Random collisions measured at exactly 1 / (1 − fill): 7 tries per code at 80–90% full.
+    7 characters: 0.03% of writes retry at a billion links. Recommended: random, 7 characters
+    (the default stays `sequence`, so earlier results stay comparable)
+  - Control panel: a "Codes" switch, counter calls/s on the Postgres primary, "Scan for links"
+- [x] Shard the links table across 3 Postgres containers by code. Add a fourth: how many keys
   move with modulo hashing, and how many with consistent hashing?
-- [ ] Failover: promote the replica when the primary dies. How long are writes down, and how
+  - Make random codes the default here, and `code` the primary key: the table's id sequence is
+    the last counter left, and with random codes no shard needs a shared one
+  - Step 1 of 4, the router: of the 380,001 codes, 3 shards to 4 moves 75.0% with modulo (50.0%
+    between the old shards) and 25.1% with a 1,000-point ring, all to the new shard
+    (`scripts/shard_moves.rb`)
+  - Step 2 of 4, three shard databases behind `DB_SHARDS=3`: links keyed by code, random codes,
+    click counts per shard with per-shard progress (no transaction across databases).
+    `scripts/shard_backfill.rb` copied 380,001 links in 2.7 s. At 2,000 reads/s (cache off) +
+    320 writes/s, each shard ran ~780 transactions/s; p50 unchanged (`./scripts/sharding.sh`)
+  - Step 3 of 4, a fourth shard while serving: a layout file every app reads each second,
+    reads that try the new shard then the old one, new links only on codes that stay, the
+    click worker paused while `scripts/shard_move.rb` copies. Under 1,000 reads/s + 110
+    writes/s: 0 errors, every click counted once; the ring moved 25% of links in 6 s, modulo
+    75% in 8 s (`./scripts/add-shard.sh`)
+  - Step 4 of 4, the default: `DB_SHARDS=3` and random codes unless set. Smoke, seed, ceiling,
+    experiments and the panel learn shards; what measures `db` runs on one database by itself.
+    `experiment.sh stop-shard`: one shard of 3 down cost 1 write in 3 and no reads (warm
+    cache); counting stopped everywhere, then caught up 63,189 clicks in 1.3 s
+- [x] Failover: promote the replica when the primary dies. How long are writes down, and how
   many confirmed writes are lost with async replication?
-- [ ] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test
+  - Step 1 of 4, either node can be the primary: a leader record (`runtime/primary`), one
+    start script for both nodes that fences a returning primary with `pg_rewind`, and
+    connection strings that list both nodes (`target_session_attrs`). A planned switchover
+    under 500 reads/s + 205 writes/s: writes down 627-810 ms, 39-140 writes got 503,
+    0 reads failed, every click counted (`./scripts/failover.sh switchover`). The read pool
+    now leaves a promoted node, so reads go back to the standby
+  - Step 2 of 4, an unplanned failover: `scripts/watcher.sh` checks the primary every second;
+    after 3 missed checks it fences it (`docker kill`), writes the record and promotes. Primary
+    killed under load: no primary for 3.25-3.27 s (2.9 s of it noticing), writes down 3.1 s,
+    272-503 writes got 503, 0 reads failed; 1.20 s with 1 miss. A 10 s hang: 4.4-4.5 s, and
+    every request waited, reads too. A 2 s hang: 3 misses wait it out; 1 miss kills the primary
+    and doubles the outage. `pg_rewind` after a crash needed two start script fixes
+  - Step 3 of 4, confirmed writes lost: `failover.sh` looks up every link writes.js got a
+    201 for. A kill lost none of 34,072 while the standby kept up. With the standby 5 s
+    behind (`LAG=5`), 1,067-1,071 went wrong: 15 gone, and the rest's codes given to new
+    links, because the sequence was behind too; 12% of the clicks were lost. `SYNC=on`
+    lost none, but with no standby left every commit waited: writes down 21-26 s, and
+    43-54% of reads failed. `statement_timeout` doesn't end that wait. `pg_promote()` held
+    up its own promotion for 30 s; both scripts now use `pg_promote(false)`
+  - Step 4 of 4, the tools follow the roles: `./scripts/experiment.sh failover` kills the
+    primary with the watcher running, and the restore switches back; the other database
+    experiments act on the node the record names. The dashboard labels each node and reads
+    its role from the node (`pg_replication_is_replica`), with a roles timeline; the panel
+    draws the primary on top and can kill it, switch over and run the watcher. 2,000 reads/s
+    (cache on) + 20 writes/s, 2 runs: writes down 2.37 s, 46 failed, 0 reads failed
+- [x] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test
   tables, what broke and why, what changes at 100x
+  - Step 1 of 4, the design as it is now: the architecture diagram with the edge, 3 shards,
+    the `db`/`db-replica` pair where either can be the primary, the watcher and the records;
+    a table of what each part is for and what we measured; request flows for a write, a
+    read and a failover
+  - Step 2 of 4, back-of-envelope checked against measurements: a link takes 147 B on a
+    shard (the estimate said 500), a cached link 177 B, a click event 14 B, a redirect 349 B
+    of headers. 40 writes/s needs one primary; 12,000 reads/s at peak needs 6 app instances
+    plus 1; 1.1 TB in 5 years, and the time to copy it is what argues for shards
+  - Step 3 of 4, the walkthrough at the top of the README: requirements, API, numbers,
+    design, six deep dives (each with its cost, a number and an analogy), and what can go
+    wrong. Acronyms spelled out at first use, plus a Terms table. Shorter Architecture and
+    numbers sections, in simple English
+  - Step 4 of 4, at 100 times the traffic: a table of what changes (CDN, load balancers, a
+    Redis cluster, 8-character codes, ~60 shards with standbys, consensus failover, Kafka)
+    and why. `scripts/insert-ceiling.sh`: one Postgres took 9,300-65,000 single-row inserts
+    per second (1-32 connections), with a 0.07 ms disk flush
+  - Learner review by a Codex agent, batch 1 of 3: requirements as goals with their
+    caveats, the sums behind the 100-times counts, the steps before a first experiment,
+    panel hints that follow the setup, and about 25 terms defined
+  - Batch 2 of 3: three small diagrams in place of one crowded one, and a worked example
+    of the timeline (`stop-redis` before and after the fix, rerun on one database)
+  - Batch 3 of 3: a four-line summary on top of each of the 27 results, details folded; the
+    journal's tables folded under key numbers; a panel tour, a Grafana reading order, and
+    each weekend's commits
 
 Smaller versions are enough:
 

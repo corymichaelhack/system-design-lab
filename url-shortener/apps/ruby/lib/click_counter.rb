@@ -17,6 +17,13 @@
 # This relies on each consumer getting its events in ID order, which XREADGROUP
 # does. Events moved from one consumer to another (XCLAIM, XAUTOCLAIM) would have
 # to be checked against the progress of the consumer that first read them.
+#
+# Sharded (DB_SHARDS), a code's counts live on the shard that holds its link, so a
+# batch becomes one statement per shard, and each shard keeps its own
+# click_progress. No transaction spans two databases: if shard-0 commits and
+# shard-1 fails, the retry finds shard-0's events counted already and counts only
+# shard-1's. Every shard waits for the slowest: one stream, so with one shard down
+# no batch is acknowledged, and counting stops on every shard until it's back.
 require "pg"
 require "redis-client"
 require_relative "pg_pool"
@@ -43,7 +50,8 @@ class ClickCounter
   PROGRESS = "SELECT last_ms, last_seq FROM click_progress WHERE consumer = $1"
 
   # redis:    the queue Redis: `call` and `blocking_call` (a RedisClient)
-  # db:       a PgPool for the primary
+  # db:       a PgPool for the primary, or, sharded:
+  # shards:   { "shard-0" => PgPool, ... } and router: shard_for(code) gives a name
   # consumer: this worker's name in the group; keep it the same across restarts
   # block:    seconds to wait for new events before returning 0
   # linger:   seconds to wait after a batch that wasn't full, so the next one is
@@ -54,12 +62,18 @@ class ClickCounter
   #           before the ack: where the crash-mid-batch experiment crashes the worker
   # log:      called with a line when clicks were lost with the stream, or when
   #           pending events turn out to be counted already
-  def initialize(redis:, db:, consumer:, batch: 1000, block: 1.0, linger: 0, on_batch: ->(**) {},
-                 on_commit: ->(_) {}, log: ->(message) { warn(message) },
+  # paused:   true while shards move: read nothing and leave the clicks in the
+  #           stream, so copying a code's counts can't race a new count; checked
+  #           again after `block` seconds
+  def initialize(redis:, consumer:, db: nil, shards: nil, router: nil, batch: 1000, block: 1.0, linger: 0,
+                 on_batch: ->(**) {}, on_commit: ->(_) {}, log: ->(message) { warn(message) }, paused: -> { false },
                  clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) },
                  sleeper: ->(seconds) { sleep(seconds) })
+    raise ArgumentError, "give db: or shards: with router:" unless db || (shards && router)
+
     @redis = redis
-    @db = db
+    @shards = shards || { "db" => db }
+    @router = router
     @consumer = consumer
     @batch = batch
     @block = block
@@ -70,6 +84,8 @@ class ClickCounter
     @clock = clock
     @sleeper = sleeper
     @encoder = PG::TextEncoder::Array.new
+    @paused = paused
+    @was_paused = false
     @recovering = true # first, anything a crashed predecessor left pending
   end
 
@@ -82,11 +98,23 @@ class ClickCounter
   # Counts one batch. Returns how many click events it counted (0: none waiting).
   # Raises if Postgres or Redis fails; the batch is then read again next time.
   def run_once
+    if @paused.call
+      @log.call("clicks: paused while shards move; clicks wait in the stream") unless @was_paused
+      @was_paused = true
+      @sleeper.call(@block)
+      return 0
+    end
+    if @was_paused
+      @log.call("clicks: resumed")
+      @was_paused = false
+      @recovering = true # the layout changed: read each shard's progress again
+    end
+
     entries = []
     if @recovering
       # From Postgres, not memory: it knows what the last commit did, even one whose
-      # reply never arrived, and it survives a crash.
-      @counted_up_to = counted_up_to
+      # reply never arrived, and it survives a crash. One position per shard.
+      @counted_up_to = @shards.transform_values { |db| counted_up_to(db) }
       entries = read("0")
       @recovering = false if entries.empty?
     end
@@ -129,50 +157,56 @@ class ClickCounter
     retry
   end
 
-  def counted_up_to
-    row = @db.with { |conn| conn.exec_params(PROGRESS, [@consumer]).first }
+  def counted_up_to(db)
+    row = db.with { |conn| conn.exec_params(PROGRESS, [@consumer]).first }
     row && [Integer(row["last_ms"]), Integer(row["last_seq"])]
   end
+
+  def shard_for(code) = @router ? @router.shard_for(code) : @shards.keys.first
 
   # A stream ID is "<ms>-<seq>": its time in ms, then a sequence number within that ms.
   def parse(id) = id.split("-").map { Integer(_1) }
 
   def count(entries)
-    done, fresh = entries.partition { |id, _| @counted_up_to && (parse(id) <=> @counted_up_to) <= 0 }
-    unless done.empty?
-      @log.call("clicks: #{done.size} events were counted before a crash but not acknowledged; " \
-                "acknowledging them without counting them again")
-    end
-
     clicks = Hash.new(0)
     newest = {}
-    last = nil
-    fresh.each do |id, fields|
+    last = {} # shard => the position of its last event in this batch
+    done = 0
+    entries.each do |id, fields|
       code = fields&.each_slice(2)&.to_h&.fetch("code", nil)
       next unless code # deleted from the stream before we counted it
 
+      shard = shard_for(code)
+      position = parse(id)
+      upto = @counted_up_to[shard]
+      next done += 1 if upto && (position <=> upto) <= 0 # this shard has it already
+
       clicks[code] += 1
-      ms, = parse(id)
-      newest[code] = ms if ms > newest.fetch(code, 0)
-      last = [last, parse(id)].compact.max
+      newest[code] = position[0] if position[0] > newest.fetch(code, 0)
+      last[shard] = [last[shard], position].compact.max
+    end
+    if done.positive?
+      @log.call("clicks: #{done} events were counted before a crash but not acknowledged; " \
+                "acknowledging them without counting them again")
     end
 
-    # Sorted: every worker locks rows in the same order, so two can't deadlock.
-    codes = clicks.keys.sort
     started = @clock.call
-    unless codes.empty?
-      @db.with do |conn| # no retry: running it twice would count the batch twice
+    # Shards in name order, codes sorted: every worker locks rows in the same order,
+    # so two can't deadlock.
+    clicks.keys.group_by { shard_for(_1) }.sort.each do |shard, codes|
+      codes.sort!
+      @shards.fetch(shard).with do |conn| # no retry: running it twice would count the batch twice
         conn.exec_params(COUNT, [codes, codes.map { clicks[_1] }, codes.map { newest[_1] }].map { @encoder.encode(_1) } +
-                                [@consumer, *last])
+                                [@consumer, *last[shard]])
       end
-      @counted_up_to = last
+      @counted_up_to[shard] = last[shard]
     end
     events = clicks.values.sum
     @on_commit.call(events)
     ids = entries.map(&:first)
     @redis.call("XACKDEL", STREAM, GROUP, "IDS", ids.size.to_s, *ids)
 
-    @on_batch.call(events: events, rows: codes.size, seconds: @clock.call - started)
+    @on_batch.call(events: events, rows: clicks.size, seconds: @clock.call - started)
     events
   end
 end

@@ -65,7 +65,7 @@
     {
       "id": 2,
       "type": "timeseries",
-      "title": "Redirect latency, measured inside the app",
+      "title": "Redirect latency inside the app (not what users waited)",
       "description": "p50/p95/p99 of GET /:code from the app's own histogram. It starts when Puma hands the request to the app, so it leaves out time spent queued in nginx or waiting for a free Puma thread. Under overload, k6's numbers climb long before these do.",
       "datasource": {
         "type": "prometheus",
@@ -333,7 +333,7 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Postgres connections by server and state",
+      "title": "Postgres connections by node and state",
       "description": "From pg_stat_activity. 'active' = running a query now; 'idle' = open but waiting.",
       "datasource": {
         "type": "prometheus",
@@ -369,8 +369,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (role, state) (pg_stat_activity_count{datname=\"shortener\"})",
-          "legendFormat": "{{role}} {{state}}",
+          "expr": "sum by (node, state) (pg_stat_activity_count{datname=\"shortener\",node!=\"\"})",
+          "legendFormat": "{{node}} {{state}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -381,8 +381,8 @@
     {
       "id": 8,
       "type": "timeseries",
-      "title": "Postgres transactions per second, by server",
-      "description": "Committed transactions in the shortener database. Every redirect is one, until the cache arrives.",
+      "title": "Postgres transactions per second, by node and role",
+      "description": "Committed transactions in the shortener database, per node. The legend says which node was the primary: after a failover, the same node shows up under its new role. Only db and db-replica: the shards have no exporter. The control panel shows each shard's transactions.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -417,8 +417,99 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (role) (rate(pg_stat_database_xact_commit{datname=\"shortener\"}[$__rate_interval]))",
-          "legendFormat": "{{role}}",
+          "expr": "sum by (node) (rate(pg_stat_database_xact_commit{datname=\"shortener\"}[$__rate_interval])) and on (node) (pg_replication_is_replica{node!=\"\"} == 0 and pg_up == 1)",
+          "legendFormat": "{{node}} (primary)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (node) (rate(pg_stat_database_xact_commit{datname=\"shortener\"}[$__rate_interval])) and on (node) (pg_replication_is_replica{node!=\"\"} == 1 and pg_up == 1)",
+          "legendFormat": "{{node}} (standby)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "type": "state-timeline",
+      "title": "Postgres roles: which node is the primary",
+      "description": "db and db-replica (DB_SHARDS=0). Each node says what it is (pg_replication_is_replica); down: its exporter can't reach it (pg_up). A failover shows as the two rows changing places, up to one 5 s scrape late. A dead node's exporter repeats its last role, so down wins.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 24,
+        "x": 0,
+        "y": 32
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "primary",
+                  "color": "green",
+                  "index": 0
+                },
+                "1": {
+                  "text": "standby",
+                  "color": "blue",
+                  "index": 1
+                },
+                "2": {
+                  "text": "down",
+                  "color": "red",
+                  "index": 2
+                }
+              }
+            }
+          ],
+          "custom": {
+            "fillOpacity": 70,
+            "lineWidth": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "mergeValues": true,
+        "showValue": "auto",
+        "alignValue": "left",
+        "rowHeight": 0.8,
+        "legend": {
+          "showLegend": false
+        },
+        "tooltip": {
+          "mode": "single"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (node) (pg_replication_is_replica{node!=\"\"} or (pg_up{node!=\"\"} == 0) + 2)",
+          "legendFormat": "{{node}}",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -439,7 +530,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 32
+        "y": 37
       },
       "fieldConfig": {
         "defaults": {
@@ -488,7 +579,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 32
+        "y": 37
       },
       "fieldConfig": {
         "defaults": {
@@ -526,8 +617,8 @@
     {
       "id": 11,
       "type": "timeseries",
-      "title": "Replication lag: how far the replica is behind the primary",
-      "description": "Seconds since the last change the replica applied, while it has changes still to apply (0 when it is caught up). Reads from the replica can be this stale.",
+      "title": "Replication lag: how far the standby is behind the primary",
+      "description": "Seconds since the last change the standby applied, while it has changes still to apply (0 when it is caught up). Reads from the standby can be this stale.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -536,7 +627,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 40
+        "y": 45
       },
       "fieldConfig": {
         "defaults": {
@@ -562,8 +653,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "pg_replication_lag_seconds{role=\"replica\"}",
-          "legendFormat": "replica lag",
+          "expr": "pg_replication_lag_seconds and on (node) (pg_replication_is_replica{node!=\"\"} == 1 and pg_up == 1)",
+          "legendFormat": "{{node}} (standby)",
           "datasource": {
             "type": "prometheus",
             "uid": "prometheus"
@@ -584,7 +675,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 40
+        "y": 45
       },
       "fieldConfig": {
         "defaults": {
@@ -632,7 +723,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 48
+        "y": 53
       },
       "fieldConfig": {
         "defaults": {
@@ -680,7 +771,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 48
+        "y": 53
       },
       "fieldConfig": {
         "defaults": {
@@ -728,7 +819,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 56
+        "y": 61
       },
       "fieldConfig": {
         "defaults": {
@@ -812,7 +903,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 56
+        "y": 61
       },
       "fieldConfig": {
         "defaults": {

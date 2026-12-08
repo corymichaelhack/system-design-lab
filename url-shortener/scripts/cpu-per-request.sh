@@ -6,8 +6,8 @@
 #   RUBY_REPLICAS=1 RATE=2000 ./scripts/cpu-per-request.sh        # 1 instance, 2,000 req/s
 #   RUBY_REPLICAS=1 RATE=2000 BURN=4 ./scripts/cpu-per-request.sh # the same, plus 4 busy loops
 #
-# Runs with the cache, read replica and rate limiter off (the setup of the scaling
-# sweep in README Results), sends RATE req/s for 60 s, and measures the window from
+# Runs on one database with the cache, read replica and rate limiter off (the setup
+# of the scaling sweep in README Results), sends RATE req/s for 60 s, and measures the window from
 # 20 s to 50 s:
 #   - CPU per request for each container: its cgroup's CPU time in the window, divided
 #     by the requests nginx logged in the window
@@ -32,14 +32,14 @@ restore() {
   [[ -n "$k6pid" ]] && kill "$k6pid" 2>/dev/null
   docker rm -f burner >/dev/null 2>&1 || true
   echo "Putting things back: normal settings, every service running..."
-  (unset CACHE_ENABLED READ_REPLICA_ENABLED RATE_LIMIT_ENABLED RUBY_REPLICAS CLICKS_ENABLED CLICKS_REDIS_URL QUEUE_MAXMEMORY CLICK_BATCH CLICK_LINGER EDGE_CACHE_SECONDS REDIS_TIMEOUT DB_STATEMENT_TIMEOUT
+  (unset CACHE_ENABLED READ_REPLICA_ENABLED RATE_LIMIT_ENABLED RUBY_REPLICAS CLICKS_ENABLED CLICKS_REDIS_URL QUEUE_MAXMEMORY CLICK_BATCH CLICK_LINGER EDGE_CACHE_SECONDS REDIS_TIMEOUT DB_STATEMENT_TIMEOUT DB_SHARDS
    docker compose up -d --wait >/dev/null 2>&1) || echo "  docker compose up -d --wait failed; check docker compose ps" >&2
 }
 trap restore EXIT
 trap 'exit 130' INT TERM
 
-echo "Settings: $RUBY_REPLICAS app instance(s), $RATE req/s, $BURN busy loop(s); cache, replica and rate limiter off."
-export RUBY_REPLICAS CACHE_ENABLED=false READ_REPLICA_ENABLED=false RATE_LIMIT_ENABLED=false
+echo "Settings: $RUBY_REPLICAS app instance(s), $RATE req/s, $BURN busy loop(s); one database; cache, replica and rate limiter off."
+export RUBY_REPLICAS CACHE_ENABLED=false READ_REPLICA_ENABLED=false RATE_LIMIT_ENABLED=false DB_SHARDS=0
 docker compose up -d --wait >/dev/null 2>&1
 sleep 8 # nginx asks Docker's DNS for the app instances every 5 s
 

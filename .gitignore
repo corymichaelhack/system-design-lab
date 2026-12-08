@@ -27,3 +27,13 @@ codes.json
 url-shortener/load/results/experiments/
 url-shortener/load/results/panel-k6.txt
 url-shortener/load/results/cpu/
+url-shortener/load/results/code-generation/
+url-shortener/load/results/sharding/
+url-shortener/load/results/add-shard/
+url-shortener/load/results/failover/
+__pycache__/
+# The live shard layout (SHARD_LAYOUT_FILE), written by scripts/add-shard.sh
+url-shortener/runtime/*
+!url-shortener/runtime/.gitkeep
+# pg_dump backups taken before experiments that rewrite the db data folders
+url-shortener/backups/

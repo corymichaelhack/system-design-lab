@@ -280,4 +280,68 @@ class ClickCounterTest < Minitest::Test
     assert_equal 1, clicks.run_once
     assert_equal 2, @redis.acked.size
   end
+
+  # Two shards: codes before "n" on shard-0, the rest on shard-1. The counts for a
+  # code live with its link, so each shard gets its own upsert.
+  def sharded_counter
+    @shards = { "shard-0" => FakeClickDb.new, "shard-1" => FakeClickDb.new }
+    router = Object.new.tap { |r| def r.shard_for(code) = code < "n" ? "shard-0" : "shard-1" }
+    @logs = []
+    ClickCounter.new(redis: @redis, shards: @shards, router: router, consumer: "counter-1",
+                     log: ->(message) { @logs << message }, sleeper: ->(_) {}).tap(&:setup)
+  end
+
+  def rows_on(shard) = @shards[shard].upserts.map { |rows| rows.map { _1.first(2) } }
+
+  def test_with_shards_each_code_is_counted_on_the_shard_that_holds_it
+    first = @redis.add("aaa")[-1][0]
+    second = @redis.add("aaa")[-1][0]
+    third = @redis.add("zzz")[-1][0]
+
+    sharded_counter.run_once
+
+    assert_equal [[["aaa", 2]]], rows_on("shard-0")
+    assert_equal [[["zzz", 1]]], rows_on("shard-1")
+    refute_equal first, second
+    # Each shard records the last event it counted for this consumer.
+    assert_equal({ "counter-1" => second.split("-").map(&:to_i) }, @shards["shard-0"].progress)
+    assert_equal({ "counter-1" => third.split("-").map(&:to_i) }, @shards["shard-1"].progress)
+  end
+
+  # No transaction spans two databases: shard-0 commits, then shard-1 fails. Each
+  # shard's progress says what it already has, so the retry counts only the rest.
+  def test_when_one_shard_fails_the_other_shards_counts_are_not_added_twice
+    counter = sharded_counter.tap(&:run_once) # past startup, which reads every shard's progress
+    @redis.add("aaa")
+    @redis.add("zzz")
+    @shards["shard-1"].down = true
+
+    assert_raises(PgPool::Unavailable) { counter.run_once }
+    assert_equal [[["aaa", 1]]], rows_on("shard-0")
+    assert_empty @redis.acked
+
+    @shards["shard-1"].down = false
+    counter.run_once
+
+    assert_equal [[["aaa", 1]]], rows_on("shard-0"), "aaa was already counted on shard-0"
+    assert_equal [[["zzz", 1]]], rows_on("shard-1")
+    assert_equal 2, @redis.acked.size
+  end
+
+  # While shards move, the worker leaves the events in the stream: the copy can't
+  # race a count, and the clicks wait for the new layout.
+  def test_while_paused_the_worker_reads_nothing_and_counts_later
+    paused = true
+    clicks = ClickCounter.new(redis: @redis, db: @db, consumer: "counter-1", paused: -> { paused },
+                              sleeper: ->(_) {}, log: ->(_) {}).tap(&:setup)
+    2.times { @redis.add("aaa") }
+
+    assert_equal 0, clicks.run_once
+    assert_empty @db.upserts
+    assert_empty @redis.acked
+
+    paused = false
+    assert_equal 2, clicks.run_once
+  end
 end
+

@@ -29,10 +29,12 @@ scrape_configs:
       - targets: ["queue-exporter:9121"]
 
   # Postgres internals (connections, transactions, replication lag) via one
-  # postgres-exporter per server. `role` tells the primary and the replica apart.
+  # postgres-exporter per node. `node` names the node, which stays the same; its
+  # role changes at a failover, so it comes from the node itself:
+  # pg_replication_is_replica is 0 on the primary and 1 on the standby.
   - job_name: postgres
     static_configs:
       - targets: ["postgres-exporter:9187"]
-        labels: { role: primary }
+        labels: { node: db }
       - targets: ["postgres-exporter-replica:9187"]
-        labels: { role: replica }
+        labels: { node: db-replica }

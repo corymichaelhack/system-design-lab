@@ -2,51 +2,122 @@
 # Clients use nginx on :8080, which forwards to the app instances.
 name: url-shortener
 
+# One shard of the links (DB_SHARDS, CONTRACT.md "Sharding"): a Postgres of its own,
+# with db/shards' schema. The shards always run; the apps use the first 3 unless
+# DB_SHARDS says otherwise (0: db). No replicas yet: the cache takes most reads.
+x-shard: &shard
+  image: postgres:17
+  environment:
+    POSTGRES_USER: ${POSTGRES_USER:-app}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
+    POSTGRES_DB: ${POSTGRES_DB:-shortener}
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+
+# Every shard's URL, in order: shard-0, shard-1, ... The first DB_SHARDS hold links;
+# the apps keep a pool for each, so the layout can grow to 4 while they run.
+x-shard-urls: &shard-urls "\
+  postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@shard-0:5432/${POSTGRES_DB:-shortener},\
+  postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@shard-1:5432/${POSTGRES_DB:-shortener},\
+  postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@shard-2:5432/${POSTGRES_DB:-shortener},\
+  postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@shard-3:5432/${POSTGRES_DB:-shortener}"
+
+# How clients find the primary of db and db-replica, wherever it is now: libpq tries
+# the listed hosts in order and keeps the first that has the role asked for. Writes
+# need read-write, the primary; reads prefer a standby, and take the primary when
+# there is none. On every reconnect libpq asks again, so after a failover the apps
+# find the new primary with no restart and no setting changed.
+x-db-url: &db-url postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432,db-replica:5432/${POSTGRES_DB:-shortener}?target_session_attrs=read-write
+x-db-read-url: &db-read-url postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db-replica:5432,db:5432/${POSTGRES_DB:-shortener}?target_session_attrs=prefer-standby
+
+# The two Postgres nodes for DB_SHARDS=0, db and db-replica: a primary, and a
+# standby that streams its changes (streaming replication) and answers reads.
+# Either node can be the primary. The leader record runtime/primary names it (db
+# when the file is missing); db/node/start.sh reads it at every start and makes the
+# other node a standby of it. So the names say where each node started, not what
+# it is now. ./scripts/switchover.sh swaps the roles. To rebuild a standby, stop it
+# and delete its volume; the next start copies the primary again.
+x-pg-node: &pg-node
+  image: postgres:17
+  user: postgres   # the image's data folder belongs to postgres; no root needed
+  entrypoint: ["/node/start.sh"]
+  healthcheck:
+    # Healthy = answering queries, in either role. Which node is the primary is
+    # the leader record's business, not Compose's.
+    test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+    start_period: 60s   # a standby's first start copies the whole database
+
+x-pg-node-env: &pg-node-env
+  POSTGRES_USER: ${POSTGRES_USER:-app}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
+  POSTGRES_DB: ${POSTGRES_DB:-shortener}
+  REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator}   # db/init/002_replication.sh, standbys
+
 services:
   db:
-    image: postgres:17
+    <<: *pg-node
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-app}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
-      POSTGRES_DB: ${POSTGRES_DB:-shortener}
-      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator}   # for db/init/002_replication.sh
+      <<: *pg-node-env
+      NODE_NAME: db
     ports:
       - "127.0.0.1:15432:5432"   # localhost only; avoids clashing with a local Postgres
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./db/init:/docker-entrypoint-initdb.d:ro   # runs only on the first start
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
+      - ./db/init:/docker-entrypoint-initdb.d:ro   # runs only when a primary starts empty
+      - ./db/node:/node:ro
+      - ./runtime:/runtime:ro   # the leader record, runtime/primary
 
-  # Read replica: a read-only copy of db, kept up to date by streaming replication.
-  # The app sends GET /{code} lookups here and writes to db. The first start copies
-  # the primary (db/replica/start.sh). To rebuild it, stop it and delete its
-  # pgreplica volume; the next start copies the primary again.
   db-replica:
-    image: postgres:17
-    user: postgres   # the image's data folder belongs to postgres; no root needed
-    entrypoint: ["/replica/start.sh"]
+    <<: *pg-node
     environment:
-      PRIMARY_HOST: db
-      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-replicator}
+      <<: *pg-node-env
+      NODE_NAME: db-replica
     ports:
       - "127.0.0.1:15433:5432"   # localhost only
     volumes:
       - pgreplica:/var/lib/postgresql/data
-      - ./db/replica:/replica:ro
-    depends_on:
-      db:
-        condition: service_healthy
-    healthcheck:
-      # Healthy = answering queries AND still a replica (in recovery), not a promoted copy.
-      test: ["CMD-SHELL", "psql -U ${POSTGRES_USER:-app} -d ${POSTGRES_DB:-shortener} -Atc 'SELECT pg_is_in_recovery()' | grep -qx t"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-      start_period: 60s   # the first start copies the whole database
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+      - ./db/node:/node:ro
+      - ./runtime:/runtime:ro
+
+  shard-0:
+    <<: *shard
+    ports:
+      - "127.0.0.1:15440:5432"   # localhost only
+    volumes:
+      - shard0data:/var/lib/postgresql/data
+      - ./db/shards:/docker-entrypoint-initdb.d:ro   # runs only on the first start
+
+  shard-1:
+    <<: *shard
+    ports:
+      - "127.0.0.1:15441:5432"
+    volumes:
+      - shard1data:/var/lib/postgresql/data
+      - ./db/shards:/docker-entrypoint-initdb.d:ro
+
+  shard-2:
+    <<: *shard
+    ports:
+      - "127.0.0.1:15442:5432"
+    volumes:
+      - shard2data:/var/lib/postgresql/data
+      - ./db/shards:/docker-entrypoint-initdb.d:ro
+
+  # The fourth shard: empty until a move from 3 shards to 4 (./scripts/add-shard.sh).
+  shard-3:
+    <<: *shard
+    ports:
+      - "127.0.0.1:15443:5432"
+    volumes:
+      - shard3data:/var/lib/postgresql/data
+      - ./db/shards:/docker-entrypoint-initdb.d:ro
 
   cache:
     image: redis:8
@@ -106,9 +177,19 @@ services:
     build: ./apps/ruby
     command: ["bundle", "exec", "ruby", "bin/click_worker"]
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-shortener}
+      DATABASE_URL: *db-url   # the primary, db or db-replica
       CLICKS_REDIS_URL: ${CLICKS_REDIS_URL:-redis://queue:6379}
       CLICK_WORKER_NAME: counter-1   # the same after every restart: see bin/click_worker
+      # Sharding (CONTRACT.md, "Sharding"): the links are split across shard-0..2
+      # by code (DB_SHARDS=3, the default); DB_SHARDS=0 keeps them on one database,
+      # db and its replica. SHARD_ROUTER: ring or modulo.
+      DB_SHARDS: ${DB_SHARDS:-3}
+      DATABASE_SHARD_URLS: *shard-urls
+      SHARD_ROUTER: ${SHARD_ROUTER:-ring}
+      SHARD_VNODES: ${SHARD_VNODES:-1000}
+      # The layout while running: a file here overrides DB_SHARDS (and can say
+      # DB_SHARDS_FROM, a move), read again every second. See ./scripts/add-shard.sh.
+      SHARD_LAYOUT_FILE: /runtime/shard-layout
       CLICK_BATCH: ${CLICK_BATCH:-1000}
       CLICK_LINGER: ${CLICK_LINGER:-0.5}
     cpus: 1
@@ -116,12 +197,22 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
+    volumes:
+      - ./runtime:/runtime:ro   # the shard layout file
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
     depends_on:
       db:
+        condition: service_healthy
+      shard-0:
+        condition: service_healthy
+      shard-1:
+        condition: service_healthy
+      shard-2:
+        condition: service_healthy
+      shard-3:
         condition: service_healthy
       queue:
         condition: service_healthy
@@ -139,8 +230,8 @@ services:
     # (EXPERIMENTS.md). Infrastructure and settings stay as they are now.
     build: ${RUBY_SRC:-./apps/ruby}
     environment:
-      DATABASE_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-shortener}
-      DATABASE_REPLICA_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db-replica:5432/${POSTGRES_DB:-shortener}
+      DATABASE_URL: *db-url   # the primary, db or db-replica
+      DATABASE_REPLICA_URL: *db-read-url   # the standby, or the primary while there is none
       # READ_REPLICA_ENABLED=false docker compose up -d ruby sends reads to the primary.
       READ_REPLICA_ENABLED: ${READ_REPLICA_ENABLED:-true}
       REDIS_URL: redis://cache:6379
@@ -155,6 +246,21 @@ services:
       # values, for the slow-redis and lock-writes experiments.
       REDIS_TIMEOUT: ${REDIS_TIMEOUT:-0.05}
       DB_STATEMENT_TIMEOUT: ${DB_STATEMENT_TIMEOUT:-0.2}
+      # How new links get their codes: sequence, ranges, snowflake or random
+      # (CONTRACT.md, "Code generation"); CODE_LENGTH is for random codes. Empty:
+      # sequence on one database, random when sharded (the only one that works).
+      CODE_STRATEGY: ${CODE_STRATEGY:-}
+      # Sharding (CONTRACT.md, "Sharding"): the links are split across shard-0..2
+      # by code (DB_SHARDS=3, the default); DB_SHARDS=0 keeps them on one database,
+      # db and its replica. SHARD_ROUTER: ring or modulo.
+      DB_SHARDS: ${DB_SHARDS:-3}
+      DATABASE_SHARD_URLS: *shard-urls
+      SHARD_ROUTER: ${SHARD_ROUTER:-ring}
+      SHARD_VNODES: ${SHARD_VNODES:-1000}
+      # The layout while running: a file here overrides DB_SHARDS (and can say
+      # DB_SHARDS_FROM, a move), read again every second. See ./scripts/add-shard.sh.
+      SHARD_LAYOUT_FILE: /runtime/shard-layout
+      CODE_LENGTH: ${CODE_LENGTH:-7}
       # Cache-aside settings. CACHE_ENABLED=false docker compose up -d ruby turns it off.
       CACHE_ENABLED: ${CACHE_ENABLED:-true}
       CACHE_TTL: ${CACHE_TTL:-3600}
@@ -188,6 +294,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777
+    volumes:
+      - ./runtime:/runtime:ro   # the shard layout file (SHARD_LAYOUT_FILE)
     cap_drop:
       - ALL
     security_opt:
@@ -196,6 +304,14 @@ services:
       db:
         condition: service_healthy
       db-replica:
+        condition: service_healthy
+      shard-0:
+        condition: service_healthy
+      shard-1:
+        condition: service_healthy
+      shard-2:
+        condition: service_healthy
+      shard-3:
         condition: service_healthy
       cache:
         condition: service_healthy
@@ -350,6 +466,10 @@ networks:
 volumes:
   pgdata:
   pgreplica:
+  shard0data:
+  shard1data:
+  shard2data:
+  shard3data:
   queuedata:
   promdata:
   edgetls:     # the edge's TLS certificate and key (edge-cert)

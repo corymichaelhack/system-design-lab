@@ -28,8 +28,13 @@
 #              (the one-Redis setup); crash-queue then kills that one
 #   App switches, passed to Compose: CACHE_ENABLED, READ_REPLICA_ENABLED,
 #   RATE_LIMIT_ENABLED, DB_POOL, PUMA_THREADS, RUBY_REPLICAS, REDIS_TIMEOUT,
-#   DB_STATEMENT_TIMEOUT. RATE_LIMIT_ENABLED defaults to false (k6 sends
-#   everything from one IP) except for write-flood.
+#   DB_STATEMENT_TIMEOUT, DB_SHARDS. RATE_LIMIT_ENABLED defaults to false (k6 sends
+#   everything from one IP) except for write-flood. The experiments on the Postgres
+#   primary and its replica (restart-primary, stop-primary, stop-replica,
+#   lock-writes, failover) run on one database, DB_SHARDS=0; stop-shard needs
+#   shards. They act on the node that runtime/primary names (db when it's
+#   missing) and on the other, its standby. If the primary changed during the run
+#   (failover), the restore switches back (scripts/switchover.sh).
 #   RUBY_SRC   build the app from another folder, e.g. an old commit:
 #              git worktree add ../old 483718d
 #              RUBY_SRC=../old/url-shortener/apps/ruby ./scripts/experiment.sh stop-redis
@@ -63,11 +68,13 @@ about() {
     crash-queue)     echo "Kill the Redis that holds the clicks ($(clicks_service)); start it after $FAULT_FOR s. Which clicks are lost?" ;;
     slow-redis)      echo "Make the cache's Redis slow for $FAULT_FOR s: each call waits up to 80 ms. It never fails; does the breaker notice? (REDIS_TIMEOUT=0.5: the old timeout)" ;;
     lock-writes)     echo "Lock the urls table against writes for $FAULT_FOR s. Do stuck writes take every thread, and stall reads the cache could answer? (DB_STATEMENT_TIMEOUT=0: no limit)" ;;
+    stop-shard)      echo "Stop shard-1 for $FAULT_FOR s. Its codes' writes fail; do the other shards' codes notice? Does click counting stop on every shard?" ;;
+    failover)        echo "Kill the primary with the watcher running. It promotes the standby; the old primary rejoins as the standby after $FAULT_FOR s. How long are writes down, and do reads notice?" ;;
     *) return 1 ;;
   esac
 }
 experiments=(none stop-redis flush-redis restart-primary stop-primary stop-replica kill-app write-flood
-             expire-hot kill-worker crash-mid-batch crash-queue slow-redis lock-writes)
+             expire-hot kill-worker crash-mid-batch crash-queue slow-redis lock-writes stop-shard failover)
 
 if [[ "$name" == list || -z "$name" ]] || ! about "$name" >/dev/null; then
   [[ "$name" == list || -z "$name" ]] || echo "Unknown experiment: $name" >&2
@@ -80,11 +87,29 @@ fi
 export RATE_LIMIT_ENABLED="${RATE_LIMIT_ENABLED:-$([[ $name == write-flood ]] && echo true || echo false)}"
 [[ $name == stop-replica ]] && export CACHE_ENABLED="${CACHE_ENABLED:-false}"
 [[ $name == expire-hot ]] && HOT_SHARE="${HOT_SHARE:-50}" HOT_KEYS="${HOT_KEYS:-1}"
+# The primary and replica experiments break db or db-replica: sharded, the apps
+# wouldn't use them.
+case $name in
+  restart-primary | stop-primary | stop-replica | lock-writes | failover)
+    export DB_SHARDS="${DB_SHARDS:-0}"
+    [[ $DB_SHARDS == 0 ]] || { echo "$name breaks db, which the apps don't use with DB_SHARDS=$DB_SHARDS. Leave DB_SHARDS unset." >&2; exit 1; } ;;
+  stop-shard)
+    [[ "${DB_SHARDS:-3}" != 0 ]] || { echo "stop-shard needs shards: leave DB_SHARDS unset, or set it to 2-4." >&2; exit 1; } ;;
+esac
+# The leader record names the primary of db and db-replica (db/node/start.sh).
+primary_node() { local p; p=$(cat runtime/primary 2>/dev/null); echo "${p:-db}"; }
+primary=$(primary_node) # the primary at the start, which the experiments break
+standby=$([[ $primary == db ]] && echo db-replica || echo db)
+watcher_running() { [[ -f runtime/watcher.pid ]] && kill -0 "$(cat runtime/watcher.pid)" 2>/dev/null; }
+if [[ $name == failover ]] && watcher_running; then
+  echo "scripts/watcher.sh is running (pid $(cat runtime/watcher.pid)); stop it first: failover starts its own" >&2
+  exit 1
+fi
 hot=() # k6 options for hot keys, only when asked for
 [[ -n "${HOT_SHARE:-}" ]] && hot+=(-e "HOT_SHARE=$HOT_SHARE")
 [[ -n "${HOT_KEYS:-}" ]] && hot+=(-e "HOT_KEYS=$HOT_KEYS")
 export CACHE_ENABLED READ_REPLICA_ENABLED DB_POOL PUMA_THREADS RUBY_REPLICAS RUBY_SRC CACHE_MAXMEMORY \
-       REDIS_TIMEOUT DB_STATEMENT_TIMEOUT 2>/dev/null
+       REDIS_TIMEOUT DB_STATEMENT_TIMEOUT DB_SHARDS 2>/dev/null
 build=() # rebuild the app image only when it comes from another folder
 if [[ -n "${RUBY_SRC:-}" ]]; then
   [[ -f "$RUBY_SRC/Dockerfile" ]] || { echo "RUBY_SRC=$RUBY_SRC has no Dockerfile" >&2; exit 1; }
@@ -112,6 +137,8 @@ victim="" # kill-app: the instance that gets killed
 expirer="" # expire-hot: the loop that deletes the hot key
 slower="" # slow-redis: the scripts that keep Redis busy
 locker="" # lock-writes: the transaction that holds the lock
+watcher="" # failover: scripts/watcher.sh, started before the load
+promoter="" # failover: waits for the watcher's promotion, to mark it
 fault() {
   case "$name" in
     expire-hot)      expire_hot & expirer=$! ;;
@@ -119,9 +146,11 @@ fault() {
     lock-writes)     lock_writes & locker=$! ;;
     stop-redis)      docker compose stop cache ;;
     flush-redis)     docker compose exec -T cache redis-cli FLUSHALL ;;
-    restart-primary) docker compose restart --no-deps db ;;
-    stop-primary)    docker compose stop db ;;
-    stop-replica)    docker compose stop db-replica ;;
+    restart-primary) docker compose restart --no-deps "$primary" ;;
+    stop-primary)    docker compose stop "$primary" ;;
+    stop-replica)    docker compose stop "$standby" ;;
+    failover)        docker kill "$(docker compose ps -q "$primary")" ;;
+    stop-shard)      docker compose stop shard-1 ;;
     kill-app)        docker kill "$victim" ;;
     kill-worker)     docker compose kill click-worker ;;
     crash-mid-batch) docker compose kill -s USR1 click-worker ;; # it crashes after its next commit
@@ -129,8 +158,16 @@ fault() {
   esac >/dev/null 2>&1
 }
 cached_keys() { docker compose exec -T cache redis-cli DBSIZE 2>/dev/null | tr -d '\r'; }
-# Clicks: the total in Postgres, and the events still on the stream.
-clicks_counted() { docker compose exec -T db psql -U app -d shortener -Atc 'SELECT coalesce(sum(clicks), 0) FROM click_counts'; }
+# Clicks: the total in Postgres (the primary of db and db-replica, and every shard:
+# only the ones in use change), and the events still on the stream.
+clicks_counted() {
+  local d n total=0
+  for d in $(primary_node) $(docker compose ps --services --status running | grep -E '^shard-[0-9]+$'); do
+    n=$(docker compose exec -T "$d" psql -U app -d shortener -Atc 'SELECT coalesce(sum(clicks), 0) FROM click_counts' < /dev/null)
+    total=$((total + n))
+  done
+  echo "$total"
+}
 clicks_waiting() { docker compose exec -T "$(clicks_service)" redis-cli XLEN clicks 2>/dev/null | tr -d '\r'; }
 clicks_drain() { # wait up to $1 s for the worker to count everything on the stream
   local i
@@ -195,8 +232,21 @@ slow_redis() {
 # Hold a lock that blocks every INSERT into urls for FAULT_FOR s, as a long
 # migration or a forgotten transaction would. SHARE mode: reads carry on.
 lock_writes() {
-  docker compose exec -T -e PGAPPNAME=lock-writes db psql -U app -d shortener -qc \
+  docker compose exec -T -e PGAPPNAME=lock-writes "$primary" psql -U app -d shortener -qc \
     "BEGIN; LOCK TABLE urls IN SHARE MODE; SELECT pg_sleep($FAULT_FOR); COMMIT;" >/dev/null
+}
+# failover: mark the watcher's promotion on the timeline and the dashboard (up to
+# 0.25 s late), or say that none came while the old primary was down.
+watch_promotion() {
+  local _ line
+  for _ in $(seq $((FAULT_FOR * 4))); do
+    if line=$(grep -m1 ' promoted ' "$dir/watcher.txt"); then
+      event "the watcher promoted $(sed -E 's/.* promoted ([a-z-]+).*/\1/' <<< "$line")"
+      return
+    fi
+    sleep 0.25
+  done
+  event "no promotion in $FAULT_FOR s"
 }
 recover() { # returns 1 if this experiment has nothing to undo
   case "$name" in
@@ -204,8 +254,10 @@ recover() { # returns 1 if this experiment has nothing to undo
     slow-redis)   wait "$slower" ;;
     lock-writes)  wait "$locker" ;;
     stop-redis)   docker compose start cache ;;
-    stop-primary) docker compose start db ;;
-    stop-replica) docker compose start db-replica ;;
+    stop-primary) docker compose start "$primary" ;;
+    stop-replica) docker compose start "$standby" ;;
+    failover)     docker compose start "$primary" ;; # its start script makes it the new standby
+    stop-shard)   docker compose start shard-1 ;;
     kill-app)     docker start "$victim" ;;
     kill-worker | crash-mid-batch) docker compose start click-worker ;;
     crash-queue)  docker compose start "$(clicks_service)" ;;
@@ -223,14 +275,20 @@ restore() {
     kill "$slower" 2>/dev/null
   fi
   if [[ -n "$locker" ]] && kill -0 "$locker" 2>/dev/null; then # release the lock
-    docker compose exec -T db psql -U app -d shortener -qAtc \
+    docker compose exec -T "$primary" psql -U app -d shortener -qAtc \
       "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'lock-writes'" >/dev/null
     kill "$locker" 2>/dev/null
   fi
+  [[ -n "$promoter" ]] && kill "$promoter" 2>/dev/null
+  if [[ -n "$watcher" ]]; then kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null; fi
   echo "Putting things back: normal settings, every service running..."
   (unset CACHE_ENABLED READ_REPLICA_ENABLED RATE_LIMIT_ENABLED DB_POOL PUMA_THREADS RUBY_REPLICAS RUBY_SRC CACHE_MAXMEMORY \
-          CLICKS_ENABLED CLICKS_REDIS_URL QUEUE_MAXMEMORY CLICK_BATCH CLICK_LINGER EDGE_CACHE_SECONDS REDIS_TIMEOUT DB_STATEMENT_TIMEOUT
+          CLICKS_ENABLED CLICKS_REDIS_URL QUEUE_MAXMEMORY CLICK_BATCH CLICK_LINGER EDGE_CACHE_SECONDS REDIS_TIMEOUT DB_STATEMENT_TIMEOUT \
+          DB_SHARDS
    docker compose up -d --wait ${build[@]+"${build[@]}"} >/dev/null 2>&1) || echo "  docker compose up -d --wait failed; check docker compose ps" >&2
+  if [[ $(primary_node) != "$primary" ]]; then # a failover: the roles as they were
+    ./scripts/switchover.sh "$primary" >/dev/null || echo "  couldn't make $primary the primary again; see ./scripts/switchover.sh" >&2
+  fi
   sleep 6 # nginx asks Docker's DNS for the app instances every 5 s
 }
 
@@ -241,12 +299,14 @@ echo "Experiment: $name. $(about "$name")"
   echo "load sent to $BASE$([[ $name == write-flood ]] && echo ", flood of $ABUSE_RATE writes/s")"
   echo "CACHE_ENABLED=${CACHE_ENABLED:-default} READ_REPLICA_ENABLED=${READ_REPLICA_ENABLED:-default}" \
        "RATE_LIMIT_ENABLED=$RATE_LIMIT_ENABLED DB_POOL=${DB_POOL:-default} RUBY_REPLICAS=${RUBY_REPLICAS:-default}"
-  echo "REDIS_TIMEOUT=${REDIS_TIMEOUT:-default (0.05)} DB_STATEMENT_TIMEOUT=${DB_STATEMENT_TIMEOUT:-default (0.2)}"
+  echo "REDIS_TIMEOUT=${REDIS_TIMEOUT:-default (0.05)} DB_STATEMENT_TIMEOUT=${DB_STATEMENT_TIMEOUT:-default (0.2)}" \
+       "DB_SHARDS=${DB_SHARDS:-default}"
   if [[ -n "${HOT_KEYS:-}" ]]; then echo "reads: ${HOT_SHARE:-0}% to the $HOT_KEYS hottest codes"
   elif [[ -n "${HOT_SHARE:-}" ]]; then echo "reads: $HOT_SHARE% to the hottest 1% of codes"
   else echo "reads: every code equally likely"; fi
   echo "cache memory: ${CACHE_MAXMEMORY:-256mb (default)}"
   echo "app code: ${RUBY_SRC:-apps/ruby (this checkout)}"
+  echo "Postgres primary at the start: $primary (runtime/primary; DB_SHARDS=0 only)"
 } | tee "$dir/settings.txt" | tail -7 | sed 's/^/  /'
 
 # Apply the settings. Compose recreates the apps only if a setting changed, and
@@ -270,6 +330,10 @@ read -r queued_before refused_before unavailable_before <<<"$(clicks_recorded)"
 counted_before=$(clicks_counted)
 read -r stored_before limited_before <<<"$(writes_answered)"
 
+if [[ $name == failover ]]; then # it watches the primary from before the load
+  ./scripts/watcher.sh > "$dir/watcher.txt" 2>&1 &
+  watcher=$!
+fi
 script=load/load.js
 [[ $name == write-flood ]] && script=load/abuse.js
 cpu_before=$(cpu_used)
@@ -285,6 +349,7 @@ if [[ $name != none && $name != write-flood ]]; then
   fault_ms=$(now_ms)
   fault
   event "FAULT: $(about "$name" | cut -d. -f1)${victim:+ ($victim)}"
+  [[ $name == failover ]] && { watch_promotion & promoter=$!; }
   sleep "$FAULT_FOR"
   if recover; then
     event "recovered"
@@ -377,13 +442,18 @@ left, drained, secs = sys.argv[9], sys.argv[10], sys.argv[11]
 queued, refused, unavailable, counted = qa - qb, ra - rb, ua - ub, ca - cb
 print("Clicks, from the first redirect to the last batch:")
 print(f"  redirects that recorded a click: {queued + refused + unavailable:,}")
-print(f"  dropped by the apps:             {refused + unavailable:,} ({refused:,} refused: queue full; {unavailable:,} unavailable: queue down)")
+print(f"  dropped by the apps:             {refused + unavailable:,} ({refused:,} refused: queue full; {unavailable:,} unavailable: queue down or too slow)")
 print(f"  queued:                          {queued:,}")
 print(f"  counted into Postgres:           {counted:,}")
 when = f"emptied {secs} s after the load ended" if drained == "yes" else f"still holds {left} after {secs} s"
 print(f"  the stream:                      {when}")
 diff = counted - queued
-if diff > 0:
+if 0 < diff <= unavailable:
+    # A Redis write can time out in the app after Redis stored it: counted once,
+    # but reported unavailable. (The worker's click_progress stops double counts.)
+    print(f"  => {diff:,} more counted than queued: most likely clicks the apps reported unavailable"
+          " (their Redis write timed out) that Redis had stored anyway")
+elif diff > 0:
     print(f"  => {diff:,} clicks counted twice")
 elif diff < 0:
     print(f"  => {-diff:,} queued clicks never counted" + (" (some may still be on the stream)" if drained != "yes" else ""))
@@ -409,6 +479,10 @@ cat "$dir/clicks.txt"
 if [[ -n "${TIMELINE_CLICKS:-}" ]]; then
   echo "The click worker's log during the run:"
   docker compose logs --no-log-prefix --since "$start" click-worker 2>&1 | sed 's/^/  /'
+fi
+if [[ -s "$dir/watcher.txt" ]]; then
+  echo "The watcher (all of it in watcher.txt):"
+  grep -vE '^ +[0-9:.]+  watching' "$dir/watcher.txt"
 fi
 echo "The cache held $(cached_keys) keys at the end."
 if [[ -s "$dir/expiries.txt" ]]; then

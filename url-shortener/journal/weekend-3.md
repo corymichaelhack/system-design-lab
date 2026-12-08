@@ -1,5 +1,7 @@
 # Weekend 3: Click tracking, the edge and the network (all local)
 
+Commits: 8, merged as `f0ed1ed`. List them with `git log --oneline f0ed1ed^1..f0ed1ed^2`.
+
 Done December 7, 2026 (started the same day). Replanned to run entirely on the laptop: the goal
 is interview prep, and each item that needed real infrastructure (a VPS, Cloudflare, a
 load test over the internet) became a local stand-in that teaches the same lesson.
@@ -134,7 +136,9 @@ Slow dependencies, 2,000 reads/s and 20 writes/s, the fault for 30 s
   new writes when full (`noeviction`) and writes to disk every second
   (`appendfsync everysec`), so a crash loses about a second of clicks.
   `CLICKS_REDIS_URL=redis://cache:6379` puts them back on one, for the experiment.
-- **A Stream with a consumer group, not a list or pub/sub.** Pub/sub forgets a message
+- **A Stream with a consumer group, not a list or pub/sub.** A consumer group is a
+  group of workers that share one stream's events. Pub/sub (publish/subscribe) sends
+  each message only to the listeners connected at that moment, so it forgets a message
   nobody is listening for. A plain list loses the item a worker popped if the worker dies.
   A consumer group remembers what each consumer read but didn't acknowledge, so
   a restarted worker counts it then.

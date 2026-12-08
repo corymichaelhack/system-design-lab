@@ -12,9 +12,10 @@
 #   HOT_SHARE, HOT_KEYS        as in load/load.js
 #   CLICK_LINGER, CLICK_BATCH  the worker's settings for this run (default 0.5 s, 1000)
 #
-# Turns the rate limiter off for the run (k6 sends everything from one IP) and puts
-# normal settings back at the end. Run from the url-shortener folder with the stack
-# up and load/codes.json seeded.
+# Turns the rate limiter off for the run (k6 sends everything from one IP) and runs
+# on one database (DB_SHARDS=0), whose commits it counts: sharded, each batch is one
+# commit per shard. Puts the default settings back at the end. Run from the
+# url-shortener folder with the stack up and load/codes.json seeded.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -24,15 +25,15 @@ k6pid=""
 restore() {
   [[ -n "$k6pid" ]] && kill "$k6pid" 2>/dev/null
   echo "Putting things back: normal settings..."
-  (unset CACHE_ENABLED READ_REPLICA_ENABLED RATE_LIMIT_ENABLED RUBY_REPLICAS CLICKS_ENABLED CLICKS_REDIS_URL QUEUE_MAXMEMORY CLICK_BATCH CLICK_LINGER EDGE_CACHE_SECONDS REDIS_TIMEOUT DB_STATEMENT_TIMEOUT
+  (unset CACHE_ENABLED READ_REPLICA_ENABLED RATE_LIMIT_ENABLED RUBY_REPLICAS CLICKS_ENABLED CLICKS_REDIS_URL QUEUE_MAXMEMORY CLICK_BATCH CLICK_LINGER EDGE_CACHE_SECONDS REDIS_TIMEOUT DB_STATEMENT_TIMEOUT DB_SHARDS
    docker compose up -d --wait >/dev/null 2>&1) || echo "  docker compose up -d --wait failed; check docker compose ps" >&2
 }
 trap restore EXIT
 trap 'exit 130' INT TERM
 
 echo "Settings: $RATE reads/s for $DURATION, CLICK_LINGER=${CLICK_LINGER:-0.5} CLICK_BATCH=${CLICK_BATCH:-1000}," \
-     "hot share ${HOT_SHARE:-0}%${HOT_KEYS:+ to $HOT_KEYS codes}; rate limiter off."
-export RATE_LIMIT_ENABLED=false
+     "hot share ${HOT_SHARE:-0}%${HOT_KEYS:+ to $HOT_KEYS codes}; rate limiter off; one database."
+export RATE_LIMIT_ENABLED=false DB_SHARDS=0
 docker compose up -d --wait ruby click-worker >/dev/null 2>&1
 sleep 8 # nginx asks Docker's DNS for the app instances every 5 s; Prometheus scrapes every 5 s
 

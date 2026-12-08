@@ -1,42 +1,6 @@
 require "minitest/autorun"
 require_relative "../lib/url_store"
-
-# A stand-in for PgPool that answers the lookup and stats queries from hashes. Set
-# `down = true` to make it fail the way PgPool does when its database can't be reached.
-class FakeDbPool
-  Result = Struct.new(:rows) do
-    def ntuples = rows.size
-    def getvalue(row, col) = rows[row][col]
-  end
-
-  attr_reader :queries
-  attr_accessor :down
-
-  def initialize(links = {}, clicks = {})
-    @links = links
-    @clicks = clicks # code => [clicks, last click as epoch seconds]
-    @queries = 0
-    @down = false
-  end
-
-  def size = 5
-  def available = 5
-
-  def with(retry_once: false)
-    @queries += 1
-    raise PgPool::Unavailable, 'could not translate host name "db-replica" to address' if down
-
-    yield self
-  end
-
-  def exec_params(sql, params)
-    code = params.first
-    return Result.new([]) unless @links.key?(code)
-    return Result.new([@clicks.fetch(code, [0, nil])]) if sql.include?("click_counts")
-
-    Result.new([[@links[code], nil]])
-  end
-end
+require_relative "fake_db_pool"
 
 class UrlStoreTest < Minitest::Test
   def setup
@@ -54,6 +18,15 @@ class UrlStoreTest < Minitest::Test
   def test_resolve_gives_a_link_that_never_expires_forever
     assert_equal Link.new(long_url: "https://example.com/a", expires_in: Float::INFINITY), @store.resolve("abc")
     assert_nil @store.resolve("missing")
+  end
+
+  def test_insert_stores_a_new_code_on_the_primary_and_refuses_a_taken_one
+    assert @store.insert("xyz", "https://example.com/x")
+    refute @store.insert("abc", "https://example.com/other")
+
+    assert_equal "https://example.com/x", @primary.links["xyz"]
+    assert_equal "https://example.com/a", @primary.links["abc"]
+    refute @replica.links.key?("xyz")
   end
 
   def test_lookups_go_to_the_replica
