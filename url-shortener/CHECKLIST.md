@@ -233,6 +233,13 @@ first three weekends didn't touch, most important first.
     272-503 writes got 503, 0 reads failed; 1.20 s with 1 miss. A 10 s hang: 4.4-4.5 s, and
     every request waited, reads too. A 2 s hang: 3 misses wait it out; 1 miss kills the primary
     and doubles the outage. `pg_rewind` after a crash needed two start script fixes
+  - Step 3 of 4, confirmed writes lost: `failover.sh` looks up every link writes.js got a
+    201 for. A kill lost none of 34,072 while the standby kept up. With the standby 5 s
+    behind (`LAG=5`), 1,067-1,071 went wrong: 15 gone, and the rest's codes given to new
+    links, because the sequence was behind too; 12% of the clicks were lost. `SYNC=on`
+    lost none, but with no standby left every commit waited: writes down 21-26 s, and
+    43-54% of reads failed. `statement_timeout` doesn't end that wait. `pg_promote()` held
+    up its own promotion for 30 s; both scripts now use `pg_promote(false)`
 - [ ] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test
   tables, what broke and why, what changes at 100x
 

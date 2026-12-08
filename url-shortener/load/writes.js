@@ -3,12 +3,17 @@
 // https://example.com/codes/, so the script can find them and delete them after.
 //
 //   k6 run -e WRITE_RATE=500 -e DURATION=30s load/writes.js
+//
+// CONFIRMED=1 logs each link it got a 201 for: "<code> <long URL> <ms>", the ms
+// when the 201 came. With --console-output=FILE, scripts/failover.sh looks them
+// all up after a failover, to count the confirmed writes the database lost.
 import http from 'k6/http';
 import { check } from 'k6';
 
 const BASE = __ENV.BASE || 'http://localhost:8080';
 const RATE = Number(__ENV.WRITE_RATE || 500);
 const DURATION = __ENV.DURATION || '30s';
+const CONFIRMED = __ENV.CONFIRMED === '1';
 
 export const options = {
   scenarios: {
@@ -21,10 +26,11 @@ export const options = {
 };
 
 export default function () {
-  const res = http.post(`${BASE}/shorten`,
-    JSON.stringify({ url: `https://example.com/codes/${__VU}-${__ITER}-${Date.now()}` }),
+  const url = `https://example.com/codes/${__VU}-${__ITER}-${Date.now()}`;
+  const res = http.post(`${BASE}/shorten`, JSON.stringify({ url }),
     { headers: { 'Content-Type': 'application/json' }, tags: { name: 'POST /shorten' } });
   check(res, { 'write is 201': (r) => r.status === 201 });
+  if (CONFIRMED && res.status === 201) console.log(`${res.json('code')} ${url} ${Date.now()}`);
 }
 
 // One JSON line, for the script's table.

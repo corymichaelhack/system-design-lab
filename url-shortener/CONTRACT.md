@@ -145,6 +145,11 @@ On one database (`DB_SHARDS=0`). The shards have no replicas.
   read connection, check the `in_hot_standby` parameter Postgres reports (14 and
   later); if it is `off`, reconnect. If that finds no standby, try again after 5 s,
   not on every read.
+- **A 201 means the primary has the link.** Replication is asynchronous, so an
+  unplanned failover loses the links that the standby didn't have yet. With
+  `sequence` codes, the new primary can then give a lost link's code to a new link.
+  When the standby keeps up, a kill lost none; 5 s behind, it lost every link of
+  those 5 s (README, "Confirmed writes a failover loses").
 
 ## Sharding
 

@@ -83,11 +83,18 @@ if [[ $cluster_state != "shut down" || $has_all != t ]]; then
   exit 1
 fi
 
-# 4, 5
+# 4, 5. pg_promote(false) asks for the promotion and returns; then check until it
+# takes writes. Not pg_promote(), which waits inside a query that can hold up its
+# own promotion for 30 s (see scripts/watcher.sh).
 printf '%s\n' "$new" > "$record.new" && mv "$record.new" "$record" # a rename: never half written
 t=$(now)
-promoted=$(sql "$new" "SELECT pg_promote()") # waits until it's done (60 s at most)
-[[ $promoted == t ]] || { echo "pg_promote() on $new returned '$promoted'" >&2; exit 1; }
+promoted=$(sql "$new" "SELECT pg_promote(false)")
+[[ $promoted == t ]] || { echo "pg_promote(false) on $new returned '$promoted'" >&2; exit 1; }
+deadline=$((SECONDS + 60))
+until [[ $(sql "$new" "SELECT pg_is_in_recovery()") == f ]]; do
+  ((SECONDS < deadline)) || { echo "$new is still a standby 60 s after the promote request" >&2; exit 1; }
+  sleep 0.05
+done
 say "promoted $new in $(took "$t"); no primary for $(took "$start")"
 
 # 6. Not --wait: the healthcheck runs every 5 s, and streaming is what counts.

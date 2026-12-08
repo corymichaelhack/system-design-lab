@@ -42,6 +42,14 @@ worse: its connections stay open, every app thread waits on it, and reads stop
 too, though few requests fail. And 1 miss turns a 2 s hang the primary would come
 back from into a 4 s failover.
 
+Failover, step 3 of 4: how many confirmed writes a failover loses. writes.js logs
+every link it gets a 201 for, and the script looks each one up afterwards. While
+the standby kept up, a kill lost none of 34,072. With the standby 5 s behind, it
+lost every write of those 5 s, and worse: the new primary's sequence was behind
+too, so it gave 1,052-1,056 of those codes to new links. Synchronous replication
+lost nothing, but with no standby left after the failover, every commit waited:
+writes were down 21-26 s, and half the reads failed with them.
+
 ## What runs now
 
 | Piece | Where | What it does |
@@ -71,8 +79,10 @@ back from into a 4 s failover.
 | Node start | [db/node/start.sh](../db/node/start.sh) | Both nodes: the named one starts as the primary, the other as its standby, after `pg_rewind` if it was a primary (the fence), or a new copy if that fails |
 | Finding the primary | [docker-compose.yml](../docker-compose.yml) | Both nodes in each connection string: `target_session_attrs=read-write` for writes, `prefer-standby` for reads |
 | Switchover | [scripts/switchover.sh](../scripts/switchover.sh) | Checkpoint, stop the primary, check the standby has its last checkpoint, write the record, promote, start the old primary as a standby |
-| Watcher | [scripts/watcher.sh](../scripts/watcher.sh) | Checks the primary every second from this machine; after 3 missed checks: the standby answers? then fence (`docker kill`), write the record, promote |
-| Failover under load | [scripts/failover.sh](../scripts/failover.sh) | `switchover`: there and back; `kill`: the primary dies, the watcher fails over, the old primary rejoins; `pause`: the primary hangs for `PAUSE` s. Writes down, failures, slow requests, clicks queued against counted |
+| Watcher | [scripts/watcher.sh](../scripts/watcher.sh) | Checks the primary every second from this machine; after 3 missed checks: the standby answers? then fence (`docker kill`), write the record, promote (`pg_promote(false)`, then check until it takes writes) |
+| Failover under load | [scripts/failover.sh](../scripts/failover.sh) | `switchover`: there and back; `kill`: the primary dies, the watcher fails over, the old primary rejoins; `pause`: the primary hangs for `PAUSE` s. Writes down, failures, slow requests, clicks queued against counted, and every confirmed write looked up: lost, or its code moved to another link |
+| Lag and sync | `LAG`, `LAG_BY`, `SYNC` in [failover.sh](../scripts/failover.sh) | The standby stops receiving (empty `primary_conninfo`) or applying (`pg_wal_replay_pause()`) `LAG` s before the failure; `SYNC=on` sets `synchronous_standby_names = '*'` on both nodes for the run |
+| Confirmed writes | `CONFIRMED=1` in [load/writes.js](../load/writes.js) | Logs `<code> <long URL> <ms>` for each 201, to a file with `--console-output` |
 
 ## Numbers
 
@@ -168,6 +178,29 @@ Clicks: counted was never below queued (equal, or 1-9 above: clicks the apps
 called `unavailable` that Redis had stored). In 2 of 7 runs the apps' Redis circuit
 breaker opened around the failover and dropped 1,693 and 2,555 clicks; in two runs
 without a failover, no Redis write timed out.
+
+Confirmed writes after a kill, the same load, every 201 looked up on the new
+primary ([README](../README.md#confirmed-writes-a-failover-loses)):
+
+| | Async, keeps up (4 runs) | Async, stopped receiving 5 s before (2 runs) | Async, stopped applying 5 s before | Sync, keeps up | Sync, stopped receiving 5 s before |
+| --- | --- | --- | --- | --- | --- |
+| Standby behind at the kill | 0 kB | 1,127-1,298 kB | 0 kB; 746 kB not applied | 0 kB | 33 kB, none confirmed |
+| Confirmed writes | 8,493-8,578 | 8,604-8,626 | 8,352 | 2,844 | 3,002 |
+| Lost | 0 | 15 | 0 | 0 | 0 |
+| Moved to another link | 0 | 1,052-1,056 | 0 | 0 | 0 |
+| Clicks lost | 0 | 2,767-2,774 | 0 | 0 | 0 |
+| No primary | 2.83-2.94 s | 2.65-2.67 s | 3.93 s | 2.86 s | 2.65 s |
+| Writes down | 2.7-2.8 s | 2.5 s | 3.7 s | 21.4 s | 26.0 s |
+| Reads that failed | 0 | 0 | 0 | 9,605 (54%) | 6,563 (43%) |
+
+The sync run in phases (lb log): before the kill, 2,137 writes and 5,189 reads,
+none failed, slowest 25 ms; the failover, 457 writes got 503; promoted with no
+standby (17 s), 0 writes ok and all 4,602 reads failed (502 and 504); after the old
+primary rejoined, writes down 9.5 s more while nginx still counted the apps as
+failed. With the standby stopped 5 s before the kill: 97 writes and 282 reads
+finished in those 5 s. The writes p50 with sync, 0.9-1.0 ms, was no slower than
+async (0.9-1.1 ms) on one machine. The planned switchover after the changes: no
+primary for 0.80 and 0.89 s, writes down 665 and 727 ms, 0 of 8,774 lost.
 
 ## Decisions and their trade-offs
 
@@ -326,6 +359,24 @@ without a failover, no Redis write timed out.
 - **A perl `alarm` ends each check, not `connect_timeout`.** libpq counts
   `connect_timeout=1` as 2 s. The alarm also covers a query that hangs after the
   connection is made.
+- **Confirmed means what the client got: a 201.** The database can't say which of
+  its writes a client was told about, so writes.js logs each 201, and the check
+  compares the long URL as well as the code. A check of codes alone would have
+  found 15 lost and missed the 1,052-1,056 codes that went to new links.
+- **The lag is an empty `primary_conninfo`, not a slow network.** Slowing the
+  network needs `tc` and `NET_ADMIN` in the container. A broken network does the
+  same to the standby: it stops receiving. A reload starts it, and a restart (the
+  start script writes the setting again) undoes it.
+- **`pg_promote(false)`, then short checks, in both scripts.** `pg_promote()` waits
+  inside a query, and that query can block its own promotion for 30 s. The cost is
+  a loop of `pg_is_in_recovery()` checks; the switchover still takes 0.8-0.9 s.
+- **`SYNC=on` on both nodes, for the run only.** Production would set it on both,
+  so it holds after a failover, and that is what showed the hang with no standby.
+  `ALTER SYSTEM` and a reload set it with no restart; the restore resets it.
+- **No lag guard and no sync manager yet.** Patroni refuses to promote a standby
+  too far behind (`maximum_lag_on_failover`) and turns sync off when no standby is
+  left (`synchronous_mode`). First measure what their absence costs: here, 5 s of
+  writes with their codes given out again, and 21-26 s of writes down.
 
 ## What broke, and what it taught
 
@@ -353,6 +404,11 @@ without a failover, no Redis write timed out.
 | Both failures looked fine at first: the node rejoined in under 1 s | The fallback copied the whole primary, which takes 0.5 s for this database | Read what a fallback did, not only that things work. On a big database it would take hours |
 | A rerun said 0 clicks queued | My awk read the label from the wrong field: with `{`, `}` and `"` as separators it's the 3rd, not the 4th | Test a parser on one known line before trusting a zero |
 | A hang dropped 8 more clicks than it queued, it seemed | The apps' Redis write timed out (50 ms) after Redis had stored the click: counted, but reported `unavailable` | Count every outcome (queued, unavailable, refused), and save the apps' logs before a restore recreates them |
+| With the standby behind on applying, the watcher's `pg_promote()` didn't return for 30 s, and writes were down 33 s | That query's snapshot conflicted with a cleanup record in the backlog, and a standby waits up to `max_standby_streaming_delay` (30 s) for such a query before it cancels it | A call that waits can block what it waits for. Ask without waiting (`pg_promote(false)`), then check with short queries: 1.39 s |
+| That run said "writes down 7 ms" | The gap was measured only between two 201s, and no 201 came after the failure | A gap needs an end. One still open at the end of the window now counts to the last failure, as "at least" |
+| The first lag reading said the standby was 6 kB behind; it was not | The script read the standby's position, then the primary's 0.1 s later: 0.1 s of WAL | Read both in one place: the primary's `pg_stat_replication` has what the standby last reported |
+| I expected the 200 ms `statement_timeout` to end a commit's wait for a sync standby, so writes would return 201 unreplicated | Postgres stops the statement timer before the commit | Test the assumption on one session first: `psql` waited the full 3 s, and the runs showed 0 cancels |
+| My test's cleanup missed: the test row appeared after I deleted it | The waiting commit was invisible to my `DELETE`, and finished when I turned sync off | A commit that waits for a standby is neither there nor gone. Find it by its wait event (`SyncRep`) and end it before you clean up |
 
 ## Interview questions this weekend answers
 
@@ -429,7 +485,7 @@ without a failover, no Redis write timed out.
 - *Can a switchover lose writes with async replication?* Not a planned one: stop
   the primary cleanly first, and its shutdown sends the standby all its WAL. Then
   check that the standby has it, and promote. Measured: about 1 s of writes down,
-  nothing lost. An unplanned one can lose writes (next step).
+  nothing lost. An unplanned one can lose writes (below).
 - *How do you know the primary is dead?* You don't: you know it didn't answer.
   Check it on a schedule and fail over after N misses. Few misses notice a death
   fast (1.2 s here) but kill primaries that were only slow; more misses wait those
@@ -446,6 +502,25 @@ without a failover, no Redis write timed out.
   the network from one place. Run several and fail over only on a majority (Redis
   Sentinel's quorum), or make the primary hold a lease in a consensus store and
   stop when it can't renew it (Patroni with etcd).
+- *How many writes does async replication lose in a failover?* The ones the
+  standby didn't have when the primary died. While it keeps up, that is a fraction
+  of a millisecond of writes: 0 of 34,072 here. When it falls behind (a network
+  problem, a slow disk, a standby that restarted), all of them since: 5 s behind
+  lost 5 s of writes and 12% of the clicks. So watch the lag, and decide how far
+  behind a standby may be and still be promoted (Patroni: 1 MB by default).
+- *What is worse than a lost write?* Its id given out again. The new primary's
+  sequence was as far behind as its data, so codes that clients already had went
+  to new links: someone's shared short link now leads to someone else's page.
+  Random codes avoid it, or a failover moves the sequence far ahead first.
+- *Why not make replication synchronous?* A commit then waits for a standby. With
+  one standby, losing either node stops every write: here the new primary had no
+  standby, writes were down 21-26 s, and the waiting writes took the reads down
+  with them. Use two or more standbys and wait for any one (`ANY 1 (a, b)`), or
+  turn sync off when none is left and accept the risk until one is back.
+- *If a write times out, did it fail?* Not always. A commit that waits for a sync
+  standby ignores `statement_timeout`, outlives its client, and can finish later;
+  a cancel ends the wait, and the write stays on the primary. A client can't
+  know, so a retry needs an idempotency key.
 
 ## Next: ideas from sharding
 
@@ -456,4 +531,12 @@ without a failover, no Redis write timed out.
 - A client-side timeout on database calls, or separate thread pools for reads and
   writes, so a hung primary can't stop reads.
 - The click Redis timeout (50 ms) is tight for a burst: around a failover it opened
-  the circuit breaker twice in 7 runs and dropped 8-13% of a run's clicks.
+  the circuit breaker twice in 7 runs and dropped 8-13% of a run's clicks (and
+  twice more in step 3's 11 runs: 817 and 829 clicks).
+- A lag guard in the watcher: keep the primary's WAL position from each check, and
+  don't promote a standby more than N bytes behind it (Patroni's
+  `maximum_lag_on_failover`). Writes then stay down until a person decides.
+- Move the sequence far ahead (`setval`) right after a promotion, so a lost link's
+  code is never given to another link.
+- Sync that survives a lost standby: turn it off when no standby is left, and
+  promote only a standby that was synchronous (Patroni's `synchronous_mode`).

@@ -13,7 +13,7 @@
 #      (split brain): the apps connect to the first node that takes writes. If it
 #      still runs after the kill, stop here and promote nothing.
 #   3. Write the leader record: the standby is the primary now.
-#   4. Promote the standby: pg_promote().
+#   4. Promote the standby, and wait until it takes writes (60 s at most).
 # Then it watches the new primary. The old one stays down: `docker compose up -d
 # db` starts it again, and its start script (db/node/start.sh) rewinds it and
 # makes it the new standby.
@@ -65,12 +65,13 @@ why() { # psql's exit code and output -> a short reason
 }
 
 fail_over() { # $1: the primary that stopped answering
-  local old=$1 new start out id promoted
+  local old=$1 new start out id promoted received unapplied deadline
   new=$(other "$old")
   start=$(now)
 
-  # 1
-  out=$(ask "$TIMEOUT" "$new" "SELECT pg_is_in_recovery(), pg_last_wal_receive_lsn()") || out=
+  # 1. Also: the WAL it received, and how much of that (kB) it hasn't applied yet.
+  out=$(ask "$TIMEOUT" "$new" "SELECT pg_is_in_recovery(), pg_last_wal_receive_lsn(),
+          pg_wal_lsn_diff(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn())::bigint / 1024") || out=
   if [[ $out != t\|* ]]; then
     say "$new can't take over (${out:-no answer}); keeping $old as the primary"
     return 1
@@ -85,15 +86,29 @@ fail_over() { # $1: the primary that stopped answering
   fi
   say "fenced $old: killed ($(took "$start"))"
 
-  # 3, 4. pg_promote() replays all the WAL the standby received, then waits until
-  # it takes writes (60 s at most).
+  # 3, 4. pg_promote(false) asks for the promotion and returns at once. The standby
+  # applies all the WAL it received, then takes writes. Not pg_promote(), which
+  # waits inside its query: a record that removes old row versions can conflict
+  # with that query's snapshot, and the standby waits for a conflicting query to
+  # end (max_standby_streaming_delay, 30 s) before it cancels it. The promotion
+  # then waits 30 s for its own caller. Short checks hold no snapshot for long.
   printf '%s\n' "$new" > "$record.new" && mv "$record.new" "$record" # a rename: never half written
-  promoted=$(ask 60 "$new" "SELECT pg_promote()")
+  promoted=$(ask "$TIMEOUT" "$new" "SELECT pg_promote(false)")
   if [[ $promoted != t ]]; then
-    say "pg_promote() on $new: '$promoted'. NO PRIMARY: the record names $new; promote it by hand"
+    say "pg_promote(false) on $new: '$promoted'. NO PRIMARY: the record names $new; promote it by hand"
     return 1
   fi
-  say "promoted $new, with the WAL it had received up to ${out#t|} ($(took "$start") after the last miss)"
+  deadline=$((SECONDS + 60))
+  until [[ $(ask "$TIMEOUT" "$new" "SELECT pg_is_in_recovery()") == f ]]; do
+    if ((SECONDS >= deadline)); then
+      say "$new is still a standby 60 s after the promote request. NO PRIMARY: the record names $new"
+      return 1
+    fi
+    sleep 0.05
+  done
+  IFS='|' read -r _ received unapplied <<< "$out"
+  say "promoted $new, with the WAL it had received up to $received ($unapplied kB of it not yet" \
+      "applied at the first check; $(took "$start") after the last miss)"
 }
 
 watching='' misses=0 warned=''
