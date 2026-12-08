@@ -8,64 +8,103 @@ load tested side by side.
 ## Architecture
 
 Solid boxes run today. Dashed boxes arrive in later weekends; the label says when.
+Dotted arrows are the other setup (`DB_SHARDS=0`), files, and monitoring.
+The links live on 3 shards by default (`DB_SHARDS=3`). The pair `db` and
+`db-replica` holds them instead with `DB_SHARDS=0`: one database and its standby,
+where either node can be the primary.
 
 ```mermaid
 flowchart TB
   client([Client<br/>browser or k6])
-  cdn["Edge: nginx in place of a CDN<br/>:8081 HTTP, :8443 HTTPS<br/>caches redirects (s-maxage), limits writes"]
-  lb["nginx load balancer (origin)<br/>:8080"]
+  edge["Edge: nginx in place of a CDN<br/>:8081 HTTP, :8443 HTTPS<br/>limits writes per client; caches<br/>redirects only if EDGE_CACHE_SECONDS > 0"]
+  lb["Load balancer: nginx, :8080<br/>tries another instance<br/>if a connect fails"]
 
   subgraph apps ["App instances (any language)"]
-    ruby["Ruby / Sinatra × 3<br/>1 vCPU, 512 MB each"]
+    ruby["Ruby / Sinatra × 3<br/>1 vCPU, 512 MB, 5 threads each"]
     more["TypeScript, Go, Rust<br/>(later)"]:::later
   end
 
   cache[("Redis: cache<br/>cache-aside, 256 MB LRU<br/>rate-limit buckets")]
-  db[("Postgres primary<br/>urls table")]
-  replica[("Postgres read replica<br/>streaming, read-only")]
   queue[["Redis: queue<br/>clicks stream<br/>noeviction, AOF every 1 s"]]
-  worker["Click worker<br/>up to 1,000 events per batch,<br/>one upsert each"]
+  worker["Click worker<br/>batches of up to 1,000;<br/>waits 0.5 s after a partial one"]
+
+  subgraph shards ["Links by code: DB_SHARDS=3, the default"]
+    s0[("shard-0")]
+    s1[("shard-1")]
+    s2[("shard-2")]
+    s3[("shard-3<br/>joins with add-shard.sh")]
+  end
+
+  subgraph pair ["One database: DB_SHARDS=0"]
+    db[("db<br/>the primary")]
+    replica[("db-replica<br/>its standby, answers reads")]
+  end
+
+  layout[/"runtime/shard-layout<br/>the shards in use;<br/>apps read it every second"/]
+  record[/"runtime/primary<br/>the leader record"/]
+  watcher["scripts/watcher.sh<br/>checks the primary every second;<br/>3 misses: fence, record, promote"]
   metrics["Prometheus + Grafana<br/>:9090, :3000"]
 
-  client -- "through the edge" --> cdn
-  cdn -- "misses, with the client<br/>in X-Forwarded-For" --> lb
+  client -- "through the edge" --> edge
+  edge -- "misses, with the client<br/>in X-Forwarded-For" --> lb
   client -- "direct" --> lb
   lb --> apps
-  apps -- "~4,000 reads/s<br/>GET /code" --> cache
-  apps -- "cache misses" --> replica
-  apps -- "not found on replica:<br/>check primary" --> db
-  apps -- "~40 writes/s<br/>POST /shorten" --> db
-  apps -- "rate limit per IP<br/>POST /shorten" --> cache
-  db -- "WAL streaming (async)" --> replica
+  apps -- "~4,000 reads/s GET /code;<br/>rate limit per IP on writes" --> cache
+  apps -- "cache misses and ~40 writes/s:<br/>the code's shard (hash ring)" --> shards
+  apps -. "DB_SHARDS=0: writes to the primary,<br/>misses to the standby" .-> pair
+  apps -. "follows" .-> layout
   apps -- "XADD per redirect" --> queue
-  worker -- "XREADGROUP,<br/>XACKDEL" --> queue
-  worker -- "~4 commits/s<br/>click_counts" --> db
-  metrics -- "scrapes /metrics" --> apps
-  metrics -- "scrapes /metrics" --> worker
-  metrics -- "scrapes, via exporter" --> queue
-  metrics -- "scrapes, via exporters" --> db
-  metrics -- "scrapes, via exporters" --> replica
+  worker -- "XREADGROUP, XACKDEL" --> queue
+  worker -- "one upsert per shard per batch" --> shards
+  db -- "WAL streaming (async)" --> replica
+  watcher -- "fence (docker kill), promote" --> pair
+  watcher -- "writes" --> record
+  record -. "start script: primary or standby" .-> pair
+  metrics -. "scrapes the apps, the worker,<br/>the queue, db and db-replica" .-> apps
 
   classDef later stroke-dasharray: 5 5
 ```
 
+What each part is for, and what we measured (one laptop, so numbers compare one
+setup with another; they aren't capacity):
+
+| Part | Why it's there | Measured | Details |
+| --- | --- | --- | --- |
+| Edge | Refuses floods before they reach the origin; could answer redirects | A 3,000 writes/s flood: 650 of 180,000 reached the apps, readers' p99 94 → 8 ms. Caching hot redirects answered 89.5% at the edge, but those clicks were never counted: off by default | [The edge](#the-edge-a-second-nginx-in-place-of-a-cdn) |
+| Load balancer + 3 app instances | Stateless apps, so more instances means more reads | ~3,300 reads/s with one instance, ~6,000 with three (1.8×: the Mac's cores). One instance killed at 6,000 req/s: 0 requests failed, but p99 1.3 s on the two left | [Scale out](#scale-out-3-ruby-instances-1-vcpu-each-no-cache), [Kill an instance](#break-it-kill-one-app-instance) |
+| Redis cache | Reads outnumber writes 100 to 1, and a link's answer doesn't change | Postgres CPU 77% → 6% at 5,000 req/s. Redis stopped: 0 errors, reads fall back to Postgres | [Cache-aside](#cache-aside-3-ruby-instances-cache-off-vs-on), [Stop Redis](#break-it-stop-redis-mid-test) |
+| Rate limiter | One client can't fill the database or slow the readers | A 3,000 writes/s flood: 59 links stored instead of 170,644; readers' p99 1.4 s → 26 ms | [Rate limiting](#rate-limiting-one-client-floods-post-shorten) |
+| Random codes | No shared counter, and nobody can walk from one code to the next | ~1 ms per write; a scanner found 0 of 1,000 guesses (sequence codes: 1,000 of 1,000) | [Code generation](#code-generation-four-ways-to-make-a-code) |
+| Shards + hash ring | No one database takes every write | ~780 transactions/s each, where one database's replica ran 2,010. Adding a 4th under load: the ring moved 25% of the links in 6 s, 0 errors | [Sharding](#sharding-which-shard-holds-a-code), [Adding a shard](#adding-a-fourth-shard-while-serving) |
+| Standby + watcher | The data survives a dead primary, and writes come back by themselves | Switchover: writes down 0.6-0.8 s. Primary killed: 2.4-3.1 s, and 0 of 34,072 confirmed writes lost while the standby kept up | [Failover](#failover-either-node-can-be-the-primary) |
+| Click queue + worker | A redirect doesn't wait for a database write | 90,001 clicks: 116 commits, not 52,230. A crash between commit and ack: 0 counted twice | [Click tracking](#click-tracking-a-queue-a-worker-and-batches-that-dont-form-by-themselves), [Click pipeline](#break-it-the-click-pipeline) |
+
 ### Request flows
 
-Shortening a URL (two database round trips, no cache involved):
+Shortening a URL (the default: random codes, 3 shards):
 
 ```mermaid
 sequenceDiagram
   participant C as Client
   participant A as App
-  participant P as Postgres
+  participant R as Redis (cache)
+  participant S as The code's shard
   C->>A: POST /shorten {"url": "https://..."}
   A->>A: validate: JSON, http(s), ≤ 2048 chars
-  A->>P: SELECT nextval('urls_id_seq')
-  P-->>A: 916132832
-  A->>A: base62(916132832) = "100000"
-  A->>P: INSERT INTO urls (id, code, long_url)
-  A-->>C: 201 {"code": "100000", "short_url": ".../100000"}
+  A->>R: token bucket for the client's IP (one Lua call)
+  R-->>A: allowed (or 429 with Retry-After)
+  A->>A: code = 7 random base62 characters, e.g. "aUL5BH7"
+  A->>A: shard = the ring's owner of MD5(code) → shard-1
+  A->>S: INSERT (code, long_url) ON CONFLICT (code) DO NOTHING RETURNING code
+  alt the code was taken (rare: links stored / 62^7)
+    S-->>A: no row: a new code, up to 5 tries
+  end
+  S-->>A: "aUL5BH7"
+  A-->>C: 201 {"code": "aUL5BH7", "short_url": ".../aUL5BH7"}
 ```
+
+On one database (`DB_SHARDS=0`) the code is base62 of the table's sequence by
+default (`CODE_STRATEGY=sequence`): `nextval`, then the `INSERT`, on the primary.
 
 Following a short link (cache-aside; the exact rules are in [CONTRACT.md](CONTRACT.md#caching)):
 
@@ -75,25 +114,45 @@ sequenceDiagram
   participant A as App
   participant R as Redis (cache)
   participant Q as Redis (queue)
-  participant RP as Postgres replica
-  participant P as Postgres primary
-  C->>A: GET /100000
+  participant S as The code's shard
+  C->>A: GET /aUL5BH7
   A->>A: not base62? → 404 with no DB call
-  A->>R: GET url:100000
+  A->>R: GET url:aUL5BH7
   alt cache hit
     R-->>A: long_url (or "" = cached not-found → 404)
   else cache miss
-    A->>RP: SELECT long_url WHERE code = $1 AND not expired
-    RP-->>A: long_url
-    opt not on the replica (it may be a few ms behind)
-      A->>P: same SELECT on the primary
-      P-->>A: long_url (or nothing → 404)
-    end
-    A->>R: SET url:100000 long_url EX ttl (unknown code: "" for 30 s)
+    A->>S: SELECT long_url WHERE code = $1 AND not expired
+    S-->>A: long_url (or nothing → 404)
+    A->>R: SET url:aUL5BH7 long_url EX ttl (unknown code: "" for 30 s)
   end
-  A->>Q: XADD clicks * code 100000 (full or down: drop the click)
+  A->>Q: XADD clicks * code aUL5BH7 (full or down: drop the click)
   A-->>C: 302 Location: long_url
-  Note over Q,P: later, the click worker counts the event into Postgres
+  Note over Q,S: later, the click worker counts the event into the code's shard
+```
+
+On one database a miss asks the standby, then the primary if the standby doesn't
+have the link yet (it may be a few ms behind).
+
+The primary dies (`DB_SHARDS=0`; [details](#an-unplanned-failover-the-watcher)):
+
+```mermaid
+sequenceDiagram
+  participant W as watcher.sh
+  participant P as db (primary)
+  participant S as db-replica (standby)
+  participant F as runtime/primary
+  participant A as Apps
+  loop every second
+    W->>P: SELECT pg_is_in_recovery() within 1 s (a primary says false)
+  end
+  Note over P: dies
+  W->>P: 3 checks in a row get no answer (~2-3 s)
+  W->>S: do you answer, and how much WAL do you have?
+  W->>P: docker kill (the fence: it can't come back as a primary)
+  W->>F: db-replica
+  W->>S: pg_promote(false), then pg_is_in_recovery() until false
+  A->>S: next connect: target_session_attrs=read-write finds it
+  Note over P,S: when db starts again, its start script reads the record,<br/>runs pg_rewind, and follows db-replica as its standby
 ```
 
 ## Layout

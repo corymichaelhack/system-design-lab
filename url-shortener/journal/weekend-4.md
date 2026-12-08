@@ -59,6 +59,14 @@ experiment's load (2,000 reads/s with the cache on, 20 writes/s), two runs gave
 the same numbers: writes down 2.37 s, 46 failed, no read failed. Then the cluster
 ran with no standby for 30 s, until the old primary rejoined.
 
+README as an interview walkthrough, step 1 of 4: the design as it is now. The
+README's diagram still showed one primary and one replica, and an edge that caches
+redirects, which it doesn't by default. It now shows what runs: the edge, the 3
+shards, the pair where either node can be the primary, the watcher, and the two
+files the apps and nodes follow. A table gives each part's reason and its key
+number, linked to the evidence, and three request flows show a write, a read and
+a failover.
+
 ## What runs now
 
 | Piece | Where | What it does |
@@ -457,6 +465,8 @@ switchover; `db-replica` primary 6 s after the kill (one scrape late), then stan
 | The roles timeline showed two rows for `db`, and `db` as the primary while it was dead | Its exporter repeated the last `pg_replication_is_replica` it had read, while `pg_up` was 0, and the two queries made separate series | An exporter that can't reach its target can still serve old values. Check `pg_up` with every value, and `max by (node)` merges the rows |
 | The experiment's FAULT label read "Kill the primary while scripts/watcher" | The label is the question's text up to its first ".", and the file name `scripts/watcher.sh` has one | Read the output the reader sees, not only the code. The question no longer names the file |
 | The summary said "14 clicks counted twice" | It said that for any count above the clicks queued. Here they were clicks the apps reported `unavailable` (their Redis write timed out) that Redis had stored | A message that names a cause must be the only cause. Now it says "most likely ... timed out" when the excess fits in the unavailable count |
+| The README's diagram said the edge caches redirects | By default it doesn't (`EDGE_CACHE_SECONDS=0`): a redirect the edge answers is a click never counted. The label said what the edge can do, not what it does | A diagram goes stale silently. Check each box against the settings it runs with |
+| The failover diagram didn't render: "Parse error ... Expecting 'SOLID_ARROW'" | In a Mermaid sequence diagram a `;` ends the line, so "(1 s limit; a primary says false)" became two statements | Render a diagram before committing it. Here: the page in a browser with Mermaid from a CDN |
 
 ## Interview questions this weekend answers
 

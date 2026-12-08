@@ -248,6 +248,10 @@ first three weekends didn't touch, most important first.
     (cache on) + 20 writes/s, 2 runs: writes down 2.37 s, 46 failed, 0 reads failed
 - [ ] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test
   tables, what broke and why, what changes at 100x
+  - Step 1 of 4, the design as it is now: the architecture diagram with the edge, 3 shards,
+    the `db`/`db-replica` pair where either can be the primary, the watcher and the records;
+    a table of what each part is for and what we measured; request flows for a write, a
+    read and a failover
 
 Smaller versions are enough:
 
