@@ -50,6 +50,15 @@ too, so it gave 1,052-1,056 of those codes to new links. Synchronous replication
 lost nothing, but with no standby left after the failover, every commit waited:
 writes were down 21-26 s, and half the reads failed with them.
 
+Failover, step 4 of 4: the tools from earlier weekends follow the roles.
+`experiment.sh failover` kills the primary with the watcher running and switches
+back at the end, and the other database experiments act on whichever node is the
+primary. The dashboard names each node and reads its role from the node itself;
+the panel draws the node the leader record names as the primary. At the
+experiment's load (2,000 reads/s with the cache on, 20 writes/s), two runs gave
+the same numbers: writes down 2.37 s, 46 failed, no read failed. Then the cluster
+ran with no standby for 30 s, until the old primary rejoined.
+
 ## What runs now
 
 | Piece | Where | What it does |
@@ -83,6 +92,9 @@ writes were down 21-26 s, and half the reads failed with them.
 | Failover under load | [scripts/failover.sh](../scripts/failover.sh) | `switchover`: there and back; `kill`: the primary dies, the watcher fails over, the old primary rejoins; `pause`: the primary hangs for `PAUSE` s. Writes down, failures, slow requests, clicks queued against counted, and every confirmed write looked up: lost, or its code moved to another link |
 | Lag and sync | `LAG`, `LAG_BY`, `SYNC` in [failover.sh](../scripts/failover.sh) | The standby stops receiving (empty `primary_conninfo`) or applying (`pg_wal_replay_pause()`) `LAG` s before the failure; `SYNC=on` sets `synchronous_standby_names = '*'` on both nodes for the run |
 | Confirmed writes | `CONFIRMED=1` in [load/writes.js](../load/writes.js) | Logs `<code> <long URL> <ms>` for each 201, to a file with `--console-output` |
+| Failover experiment | `failover` in [scripts/experiment.sh](../scripts/experiment.sh) | Starts the watcher before the load, kills the primary at `FAULT_AT`, marks the promotion, starts the old primary after `FAULT_FOR`; the restore switches back. `restart-primary`, `stop-primary`, `stop-replica` and `lock-writes` act on the node the record names |
+| Roles in the metrics | [monitoring/prometheus.yml](../monitoring/prometheus.yml), [the dashboard](../monitoring/grafana/dashboards/url-shortener.json), [timeline.py](../scripts/timeline.py) | A fixed `node` label per exporter; the role from `pg_replication_is_replica` on nodes that are up (`pg_up`). Transactions by node and role, the standby's lag, a roles timeline (primary, standby, down) |
+| Failover in the panel | [panel/](../panel/) | The primary drawn on top, whichever node it is; Kill the primary, Switch over, Start or Stop the watcher (`runtime/watcher.log`; clicking the primary shows its last line). The replication line reads "watched" while it runs |
 
 ## Numbers
 
@@ -201,6 +213,25 @@ failed. With the standby stopped 5 s before the kill: 97 writes and 282 reads
 finished in those 5 s. The writes p50 with sync, 0.9-1.0 ms, was no slower than
 async (0.9-1.1 ms) on one machine. The planned switchover after the changes: no
 primary for 0.80 and 0.89 s, writes down 665 and 727 ms, 0 of 8,774 lost.
+
+`./scripts/experiment.sh failover`: 2,000 reads/s with the cache on, 20 writes/s,
+the primary killed at 30 s and started again at 60 s
+([README](../README.md#failover-in-the-experiments-the-panel-and-the-dashboard)):
+
+| | Run 1 | Run 2 |
+| --- | --- | --- |
+| First miss to promoted | 2.36 s (0.33 s after the 3rd miss) | 2.34 s (0.30 s after the 3rd miss) |
+| Writes down (gap between two 201s) | 2.37 s | 2.37 s |
+| Writes that failed | 46 of 1,800 | 46 of 1,800 |
+| Slowest write | 2,024 ms | 233 ms |
+| Reads that failed | 0 of 180,001 | 0 of 180,001 |
+| Reads p99 | 6.4 ms | 6.3 ms |
+| Clicks dropped by the apps | 6,782 (the breaker) | 116 |
+| No standby | 30 s, until the old primary rejoined | 30 s |
+
+The roles, as Prometheus saw them in run 1: `db` primary, down 5 s after the kill,
+standby 4 s after it was started again, primary again after the restore's
+switchover; `db-replica` primary 6 s after the kill (one scrape late), then standby.
 
 ## Decisions and their trade-offs
 
@@ -377,6 +408,19 @@ primary for 0.80 and 0.89 s, writes down 665 and 727 ms, 0 of 8,774 lost.
   too far behind (`maximum_lag_on_failover`) and turns sync off when no standby is
   left (`synchronous_mode`). First measure what their absence costs: here, 5 s of
   writes with their codes given out again, and 21-26 s of writes down.
+- **A node keeps its name; its role is read from it.** The exporters had fixed
+  `role` labels, which a failover makes wrong. Now the label says which node, and
+  `pg_replication_is_replica` says what it is at that moment. The leader record
+  could give the role too, but it says what the node should be, not what it is.
+- **Only a node that is up has a role.** Its exporter keeps the last value it got,
+  so a dead primary still said "primary". Every role filter also needs `pg_up == 1`,
+  and the roles timeline shows down before any role.
+- **The experiment starts its own watcher, and the restore switches back.** Each
+  run then starts from `db`, so runs compare. It refuses to start while another
+  watcher runs: two watchers would both fence and both promote.
+- **The panel leaves the roles as they are.** It is for exploring: after a kill,
+  you start the old primary yourself and see it rejoin as the standby. Switch over
+  puts it back. Ctrl-C stops only a watcher the panel started.
 
 ## What broke, and what it taught
 
@@ -409,6 +453,10 @@ primary for 0.80 and 0.89 s, writes down 665 and 727 ms, 0 of 8,774 lost.
 | The first lag reading said the standby was 6 kB behind; it was not | The script read the standby's position, then the primary's 0.1 s later: 0.1 s of WAL | Read both in one place: the primary's `pg_stat_replication` has what the standby last reported |
 | I expected the 200 ms `statement_timeout` to end a commit's wait for a sync standby, so writes would return 201 unreplicated | Postgres stops the statement timer before the commit | Test the assumption on one session first: `psql` waited the full 3 s, and the runs showed 0 cancels |
 | My test's cleanup missed: the test row appeared after I deleted it | The waiting commit was invisible to my `DELETE`, and finished when I turned sync off | A commit that waits for a standby is neither there nor gone. Find it by its wait event (`SyncRep`) and end it before you clean up |
+| The new role filters matched series with no `node` label | The old series, labeled only with `role`, were still in the range I queried, and `and on (node)` matched their empty `node` to each other | Old series stay after a label change. Filter them out (`{node!=""}`) |
+| The roles timeline showed two rows for `db`, and `db` as the primary while it was dead | Its exporter repeated the last `pg_replication_is_replica` it had read, while `pg_up` was 0, and the two queries made separate series | An exporter that can't reach its target can still serve old values. Check `pg_up` with every value, and `max by (node)` merges the rows |
+| The experiment's FAULT label read "Kill the primary while scripts/watcher" | The label is the question's text up to its first ".", and the file name `scripts/watcher.sh` has one | Read the output the reader sees, not only the code. The question no longer names the file |
+| The summary said "14 clicks counted twice" | It said that for any count above the clicks queued. Here they were clicks the apps reported `unavailable` (their Redis write timed out) that Redis had stored | A message that names a cause must be the only cause. Now it says "most likely ... timed out" when the excess fits in the unavailable count |
 
 ## Interview questions this weekend answers
 
@@ -521,6 +569,14 @@ primary for 0.80 and 0.89 s, writes down 665 and 727 ms, 0 of 8,774 lost.
   standby ignores `statement_timeout`, outlives its client, and can finish later;
   a cancel ends the wait, and the write stays on the primary. A client can't
   know, so a retry needs an idempotency key.
+- *How do dashboards and alerts survive a failover?* Name each node by what it is
+  (its host), not by its role, and read the role from the node: here
+  `pg_replication_is_replica`, on nodes that are up. Then the graphs follow the
+  failover by themselves, and you can alert on "no primary" or "no standby".
+- *After a failover, is everything fine?* No: the cluster has one copy of the data
+  until a new standby is made. The old primary must rewind, or be copied again,
+  before it can follow. Here that was 30 s with no standby, because the test
+  started it again. A real dead node doesn't come back by itself.
 
 ## Next: ideas from sharding
 
@@ -540,3 +596,5 @@ primary for 0.80 and 0.89 s, writes down 665 and 727 ms, 0 of 8,774 lost.
   code is never given to another link.
 - Sync that survives a lost standby: turn it off when no standby is left, and
   promote only a standby that was synchronous (Patroni's `synchronous_mode`).
+- An alert when there is no standby, and a script that makes one from the primary
+  (`pg_basebackup`) when the old primary doesn't come back.

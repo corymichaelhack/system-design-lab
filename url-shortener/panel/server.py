@@ -61,12 +61,53 @@ SWITCHES = {
 }
 SHARDS = ["shard-0", "shard-1", "shard-2", "shard-3"]  # every one docker-compose.yml defines
 LAYOUT_FILE = ROOT / "runtime" / "shard-layout"  # SHARD_LAYOUT_FILE: wins over DB_SHARDS while it has lines
+RECORD = ROOT / "runtime" / "primary"  # the leader record: which of db and db-replica is the primary
+WATCHER_PID = ROOT / "runtime" / "watcher.pid"  # scripts/watcher.sh writes it while it runs
+WATCHER_LOG = ROOT / "runtime" / "watcher.log"  # what the watcher this panel starts says
+# What the failover actions showed (README, "An unplanned failover: the watcher").
+KILL_WATCH = ("Watcher on: after 3 missed checks it fences this node and promotes the standby, about 3 s with no "
+              "primary; this node becomes the standby when you start it. Watcher off: writes get 503 until you "
+              "start it again.")
+SWITCHOVER_WATCH = ("A planned switchover (scripts/switchover.sh): the standby becomes the primary, writes are down "
+                    "for under 1 s, nothing is lost. Refused while the watcher runs.")
 # What ./scripts/experiment.sh stop-shard showed (README, "Three shard databases").
 SHARD_STOP_WATCH = ("New links whose code lands here get 503: about 1 write in 3. Reads of its codes carry on from "
                     "the cache (turn it off to see them fail). Click counting stops on every shard: one stream for all.")
 SHARD_START_WATCH = "Writes succeed at once. The click worker counts what waited: 63,000 clicks in 1.3 s after 30 s down."
 RATES = [500, 1000, 2000, 3000, 5000]
 HOT_SHARES = [0, 90]
+
+
+def primary_node():
+    """The primary of db and db-replica, as the leader record names it (db when there is none)."""
+    try:
+        name = RECORD.read_text().strip()
+    except OSError:
+        name = ""
+    return name or "db"
+
+
+def standby_node():
+    return "db-replica" if primary_node() == "db" else "db"
+
+
+def watcher_pid():
+    """scripts/watcher.sh's pid while it runs (whoever started it), else None."""
+    try:
+        pid = int(WATCHER_PID.read_text())
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return None
+    return pid
+
+
+def watcher_state():
+    """On or off, and what it last said (if this panel started it): its log without the "watching" lines."""
+    try:
+        lines = [line.strip() for line in WATCHER_LOG.read_text().splitlines() if " watching " not in line]
+    except OSError:
+        lines = []
+    return {"on": watcher_pid() is not None, "lines": lines[-4:]}
 
 
 def log(message):
@@ -206,11 +247,19 @@ def one(query):
     return result[0][1] if result else None
 
 
+def tx_of(is_replica):
+    """Transactions/s on the node that is the primary (0) or the standby (1) now. Each
+    node reports its role; a dead node's exporter repeats its last one, so only nodes
+    that are up count."""
+    return ('sum(sum by (node) (rate(pg_stat_database_xact_commit{datname="shortener"}[10s]))'
+            f' and on (node) (pg_replication_is_replica{{node!=""}} == {is_replica} and pg_up == 1))')
+
+
 QUERIES = {
     "hit": '100 * sum(rate(cache_lookups_total{result=~"hit|negative_hit"}[10s]))'
            ' / sum(rate(cache_lookups_total[10s]))',
-    "primary_tx": 'sum(rate(pg_stat_database_xact_commit{datname="shortener",role="primary"}[10s]))',
-    "replica_tx": 'sum(rate(pg_stat_database_xact_commit{datname="shortener",role="replica"}[10s]))',
+    "primary_tx": tx_of(0),
+    "replica_tx": tx_of(1),
     "pool_wait": '1000 * histogram_quantile(0.99, sum by (le) (rate(db_pool_wait_seconds_bucket[10s])))',
     # Redis answers reads but refuses writes when it is out of memory.
     "refused": 'sum(rate(cache_writes_total{result="refused"}[10s]))',
@@ -219,7 +268,7 @@ QUERIES = {
     "collisions": 'sum(rate(code_collisions_total[10s]))',
 }
 
-# The newest links, from the replica. Not ORDER BY created_at: it has no index,
+# The newest links, from the standby. Not ORDER BY created_at: it has no index,
 # so that reads the whole table (~40 ms) on every poll. Each strategy's ids live
 # in their own range (sequence and random below 10^10, ranges from 10^10,
 # Snowflake from 10^15), so the newest of each range come from the primary-key
@@ -277,12 +326,14 @@ class Inside:
         numbers["keys"] = int(lines[0]) if lines and lines[0].isdigit() else None
         numbers["mem_used"] = int(memory["used_memory"]) if "used_memory" in memory else None
         numbers["mem_max"] = int(memory["maxmemory"]) if "maxmemory" in memory else None
-        ok, out = run("docker", "compose", "exec", "-T", "db-replica", "psql", "-U", "app", "-d", "shortener",
+        ok, out = run("docker", "compose", "exec", "-T", standby_node(), "psql", "-U", "app", "-d", "shortener",
                       "-Atc", NEWEST_CODES, timeout=5)
         codes = [c for c in out.split() if CODE.fullmatch(c)] if ok else []
         numbers["shards"] = self.poll_shards(containers)
         numbers["shards_tx"] = sum(s["tx"] or 0 for s in numbers["shards"].values()) if numbers["shards"] else None
         numbers["layout_file"] = read_layout_file()
+        numbers["primary"] = primary_node()
+        numbers["watcher"] = watcher_state()
         numbers["t"] = int(time.time())
         with self.lock:
             self.containers = containers
@@ -367,9 +418,16 @@ class Lab:
         self.load = None  # {"rate": ..., "hot_share": ..., "since": ...}
         self.events = deque(maxlen=50)
         self.inside = None  # set in main(): the scan reads the newest codes from it
+        self.watcher = None  # the scripts/watcher.sh this panel started (a Popen)
 
     # Each action: (label, what to watch, function returning (ok, output)).
     def actions(self, target):
+        # Either node can be the primary: the leader record says which (db/node/start.sh).
+        primary, standby = primary_node(), standby_node()
+        watcher = (("watcher-off", "Stop the watcher", "Killing the primary then leaves writes down until you start it.",
+                    self.stop_watcher) if watcher_pid() else
+                   ("watcher-on", "Start the watcher", "scripts/watcher.sh checks the primary every second and fails "
+                    "over after 3 missed checks. Then kill the primary.", self.start_watcher))
         service = {
             "cache": [
                 ("stop", "Stop Redis", "Reads fall back to the replica: replica tx/s jumps; errors should stay at 0.",
@@ -379,22 +437,26 @@ class Lab:
                 ("flush", "Empty the cache", "Every read misses once, then hits: a short spike in replica tx/s.",
                  lambda: run("docker", "compose", "exec", "-T", "cache", "redis-cli", "FLUSHALL")),
             ],
-            "db": [
+            primary: [
                 ("scan", "Scan for links", "A scanner tries the next 5 numbers after each of the 20 newest codes. "
                  "Sequence and ranges: most guesses find a link. Random: none. Snowflake: the result says.",
                  self.scan),
                 ("restart", "Restart the primary", "Writes fail for a few seconds (503), then recover without restarting the apps.",
-                 lambda: run("docker", "compose", "restart", "--no-deps", "db")),
-                ("stop", "Stop the primary", "Writes get 503 with Retry-After; reads carry on from the cache and replica.",
-                 lambda: run("docker", "compose", "stop", "db")),
+                 lambda: run("docker", "compose", "restart", "--no-deps", primary)),
+                ("stop", "Stop the primary", "Writes get 503 with Retry-After; reads carry on from the cache and the standby.",
+                 lambda: run("docker", "compose", "stop", primary)),
                 ("start", "Start the primary", "Writes recover within a second of Postgres being ready.",
-                 lambda: run("docker", "compose", "start", "db")),
+                 lambda: run("docker", "compose", "start", primary)),
+                ("kill", "Kill the primary", KILL_WATCH, lambda: run("docker", "compose", "kill", primary)),
+                ("switchover", "Switch over", SWITCHOVER_WATCH, lambda: run("./scripts/switchover.sh")),
+                watcher,
             ],
-            "db-replica": [
-                ("stop", "Stop the replica", "Cache misses move to the primary. Turn the cache off first to make it count.",
-                 lambda: run("docker", "compose", "stop", "db-replica")),
-                ("start", "Start the replica", "After ~5 s the circuit closes and reads return to the replica.",
-                 lambda: run("docker", "compose", "start", "db-replica")),
+            standby: [
+                ("stop", "Stop the standby", "Cache misses move to the primary. Turn the cache off first to make it count.",
+                 lambda: run("docker", "compose", "stop", standby)),
+                ("start", "Start the standby", "It streams from the primary within ~2 s (a node that was the primary "
+                 "rewinds first); after ~5 s the circuit closes and reads return to it.",
+                 lambda: run("docker", "compose", "start", standby)),
             ],
         }
         for shard in SHARDS:
@@ -477,10 +539,36 @@ class Lab:
         threading.Thread(target=work, daemon=True).start()
         return True
 
+    def start_watcher(self):
+        """scripts/watcher.sh in the background, its output in runtime/watcher.log."""
+        if watcher_pid():
+            return False, "a watcher runs already"
+        with open(WATCHER_LOG, "w") as out:  # the child keeps its own copy of the file
+            self.watcher = subprocess.Popen(["./scripts/watcher.sh"], cwd=ROOT, stdout=out, stderr=subprocess.STDOUT)
+        time.sleep(1)
+        if self.watcher.poll() is not None:
+            return False, WATCHER_LOG.read_text()
+        return True, "watching"
+
+    def stop_watcher(self):
+        pid = watcher_pid()
+        if pid:
+            os.kill(pid, signal.SIGTERM)  # it removes its pid file as it exits
+        if self.watcher:
+            try:
+                self.watcher.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                return False, "the watcher didn't stop"
+            self.watcher = None
+        return True, "stopped" if pid else "not running"
+
     def restore(self):
         """Normal settings and every service running: what experiment.sh does at
-        the end of every run."""
+        the end of every run. A watcher this panel started stops; the roles of db
+        and db-replica stay as they are (Switch over swaps them)."""
         self.stop_load()
+        if self.watcher:
+            self.stop_watcher()
         log("Putting things back: normal settings, every service running...")
         ok, output = run("docker", "compose", "up", "-d", "--wait", env=compose_env({}))
         if not ok:
@@ -573,6 +661,8 @@ class Handler(BaseHTTPRequestHandler):
             if target.startswith("url-shortener-ruby-"):
                 label = label.replace("this instance", f"app {target.rsplit('-', 1)[1]}")
             label = label.replace("this shard", target)
+            if target in ("db", "db-replica") and not action.startswith("watcher"):
+                label = f"{label} ({target})"  # which node: either can be the primary
             # The scan's answer is its output; other actions show theirs only on failure.
             started = lab.perform(label, function, watch, show_output=action == "scan")
         elif self.path == "/api/settings":

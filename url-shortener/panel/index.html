@@ -177,9 +177,11 @@ const ROLES = {
   lb: ['nginx', 'The single entry point. Spreads requests over the app instances, and retries a request on another instance if one does not answer.'],
   app: ['App instance', 'Sinatra on Puma: 5 threads, 1 vCPU. Stateless, so any instance can answer any request.'],
   cache: ['Redis cache', 'Cache-aside: reads try Redis first; a miss reads Postgres and stores the answer for about an hour. If Redis is down, reads go straight to Postgres.'],
-  db: ['Postgres primary', 'Every write goes here. Reads come here only if the replica is down or turned off. ' +
-       'With sequence codes, every new link also asks its one id counter; with random codes, nothing does.'],
-  'db-replica': ['Postgres replica', 'A read-only copy, streamed from the primary. Cache misses read from here.'],
+  primary: ['Postgres primary', 'Every write goes here. Reads come here only if the standby is down or turned off. ' +
+            'With sequence codes, every new link also asks its one id counter; with random codes, nothing does. ' +
+            'Either node can be the primary: the leader record (runtime/primary) names it.'],
+  standby: ['Postgres standby', 'A read-only copy, streamed from the primary. Cache misses read from here. ' +
+            'A failover promotes it (Kill the primary with the watcher on, or Switch over).'],
   shard: ['Postgres shard', 'Holds the links whose code hashes to it (the ring in CONTRACT.md, "Sharding"), with ' +
           'their click counts. Every write and cache miss for those codes comes here, and nowhere else. No replica.'],
 };
@@ -198,6 +200,11 @@ const containers = () => state.inside.containers;
 const service = (name) => containers().find((c) => c.service === name);
 const apps = () => containers().filter((c) => c.service === 'ruby').sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
 const latest = () => state.inside.latest || {};
+// [primary, standby] of db and db-replica, as the leader record names them.
+function nodeRoles() {
+  const p = latest().primary || 'db';
+  return [p, p === 'db' ? 'db-replica' : 'db'];
+}
 // The shards the apps use: none on one database; otherwise DB_SHARDS, unless the
 // layout file says otherwise (scripts/add-shard.sh), and while links move, the old
 // layout's shards too.
@@ -306,20 +313,23 @@ function drawDiagram() {
     });
     return;
   }
+  // Either node can be the primary: the boxes keep their places, the names move.
+  const [P, S] = nodeRoles();
   edge(edges, 'M580,190 L630,190', prim || 0);
   // The counter: round trips to the shared id counter, the piece random codes remove.
-  node(nodes, 'db', 630, 150, 180, 80, 'Postgres primary', `${fmt(prim)} tx/s · counter ${fmt(L.counter_calls)}/s`, status(service('db')));
+  node(nodes, P, 630, 150, 180, 80, `Primary: ${P}`, `${fmt(prim)} tx/s · counter ${fmt(L.counter_calls)}/s`, status(service(P)));
   edge(edges, 'M580,320 L630,320', replicaOff ? 0 : repl || 0);
-  node(nodes, 'db-replica', 630, 280, 180, 80, 'Postgres replica', `${fmt(repl)} tx/s · reads`, status(service('db-replica'), replicaOff));
+  node(nodes, S, 630, 280, 180, 80, `Standby: ${S}`, `${fmt(repl)} tx/s · reads`, status(service(S), replicaOff));
   svg('path', { d: 'M720,230 L720,280', class: 'edge', 'stroke-dasharray': '2 3' }, edges);
-  text(edges, 726, 259, 'edge-label', 'replication');
+  text(edges, 726, 259, 'edge-label', L.watcher?.on ? 'replication · watched' : 'replication');
 }
 
 // --- Inspector -------------------------------------------------------------------
 function drawInspector() {
   const box = $('inspector');
   const app = selected.startsWith('url-shortener-ruby-') ? containers().find((c) => c.name === selected) : null;
-  const key = app ? 'app' : selected.startsWith('shard-') ? 'shard' : selected;
+  const [P, S] = nodeRoles();
+  const key = app ? 'app' : selected.startsWith('shard-') ? 'shard' : selected === P ? 'primary' : selected === S ? 'standby' : selected;
   const [title, role] = ROLES[key] || ['', ''];
   const c = app || service(selected);
   const L = latest(), now = recent(5), perSec = (v) => fmt(v / Math.max(1, now.n));
@@ -333,12 +343,14 @@ function drawInspector() {
     cache: [['Keys', fmt(L.keys)], ['Hit rate', L.hit == null ? '–' : `${fmt(L.hit, 1)}%`],
             ['Refused writes', L.refused == null ? '–' : `${fmt(L.refused)}/s`],
             ['Memory', L.mem_max == null ? '–' : `${fmt(L.mem_used / 1048576, 1)} MB used of ${fmt(L.mem_max / 1048576, 1)} MB`]],
-    db: [['Transactions', `${fmt(L.primary_tx)}/s`], ['Pool wait, p99', L.pool_wait == null ? '–' : `${fmt(L.pool_wait, 2)} ms`],
+    primary: [['Transactions', `${fmt(L.primary_tx)}/s`], ['Pool wait, p99', L.pool_wait == null ? '–' : `${fmt(L.pool_wait, 2)} ms`],
+         ['Watcher', L.watcher?.on ? 'on: fails over after 3 missed checks' : 'off'],
+         ...(L.watcher?.lines?.length ? [['Watcher said, last', L.watcher.lines.at(-1)]] : []),
          ['Codes made by', state.settings.CODE_STRATEGY],
          ['Calls to the shared id counter', `${fmt(L.counter_calls, 1)}/s`],
          ['Random codes already taken', `${fmt(L.collisions, 1)}/s`],
          ['Newest codes', state.inside.codes.slice(0, 4).join(' ') || '– (start the load)']],
-    'db-replica': [['Transactions', `${fmt(L.replica_tx)}/s`], ['Pool wait, p99', L.pool_wait == null ? '–' : `${fmt(L.pool_wait, 2)} ms`]],
+    standby: [['Transactions', `${fmt(L.replica_tx)}/s`], ['Pool wait, p99', L.pool_wait == null ? '–' : `${fmt(L.pool_wait, 2)} ms`]],
     shard: [['Transactions', `${fmt(((L.shards || {})[selected] || {}).tx)}/s`],
             ['Links', fmt(((L.shards || {})[selected] || {}).links)],
             ['Layout', shardLayout()?.text || 'not used: the links are on one database'],
@@ -350,7 +362,8 @@ function drawInspector() {
   const st = c ? (key === 'cache' ? cacheStatus(c) : status(c)) : null;
   box.innerHTML = '';
   const h = document.createElement('h3');
-  h.textContent = app ? `App instance ${app.name.split('-').pop()}` : key === 'shard' ? `Postgres ${selected}` : title;
+  h.textContent = app ? `App instance ${app.name.split('-').pop()}` : key === 'shard' ? `Postgres ${selected}`
+    : key === 'primary' || key === 'standby' ? `${title}: ${selected}` : title;
   box.appendChild(h);
   if (st) {
     const pill = document.createElement('span');

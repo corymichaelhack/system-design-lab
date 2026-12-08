@@ -221,7 +221,10 @@ database with its replica. During `./scripts/add-shard.sh` the diagram follows t
 layout file, shard-3 included. "Codes" switches `CODE_STRATEGY`: shards take only
 random codes, so the others need one database first. There, click the Postgres
 primary for its newest codes and "Scan for links"
-([code generation](#code-generation-four-ways-to-make-a-code)). Redis turns
+([code generation](#code-generation-four-ways-to-make-a-code)). The two Postgres
+boxes follow the leader record: the top one is the primary, whichever node that is.
+Click it to kill it, switch over, or start the watcher, which then fails over by
+itself ([failover in the panel](#failover-in-the-experiments-the-panel-and-the-dashboard)). Redis turns
 amber when it's up but refusing writes (out of memory). Every action is also
 marked on the Grafana dashboard. Ctrl-C stops the load and puts normal settings and
 every service back.
@@ -1670,3 +1673,80 @@ primary killed:
   and writes, keep a waiting commit from taking the reads with it. Not done here.
 - **The apps' Redis breaker opened again** in 2 of these 11 runs, around the
   failover, and dropped 817 and 829 clicks, as in step 2.
+
+#### Failover in the experiments, the panel and the dashboard
+
+Step 4 of 4: the tools from earlier weekends now know that either node can be the
+primary.
+
+- **`./scripts/experiment.sh failover`** starts the watcher before the load. At
+  `FAULT_AT` it kills the primary, and it marks the watcher's promotion on the
+  timeline and the dashboard. After `FAULT_FOR` it starts the old primary, which
+  rejoins as the standby. At the end, the restore switches back
+  (`switchover.sh`), so the next run starts from `db` again. It refuses to run
+  while another watcher runs.
+- **The other database experiments follow the record.** `restart-primary`,
+  `stop-primary`, `stop-replica` and `lock-writes` act on the node that
+  `runtime/primary` names, and on the other node as its standby. Before, they
+  always broke `db`, which after a failover is the standby.
+- **The dashboard shows each node and its role.** Prometheus gives each
+  postgres-exporter a fixed `node` label (`db`, `db-replica`). The role comes
+  from the node itself: `pg_replication_is_replica` is 0 on the primary and 1 on
+  the standby. Before, the label said `role="primary"` for `db`, which a failover
+  made wrong. Now the transactions panel shows `db (primary)` until the failover,
+  then `db-replica (primary)`. The lag panel shows whichever node is the standby.
+  A new panel, "Postgres roles", draws a row for each node: primary, standby or
+  down.
+- **`timeline.py` follows the roles too.** "primary tx/s" and "replica tx/s" are
+  the transactions of whichever node had that role at the time.
+- **The panel draws the roles.** The top Postgres box is the primary that the
+  leader record names, whichever node that is. Its actions add Kill the primary, Switch over, and Start or Stop
+  the watcher. The watcher's output goes to `runtime/watcher.log`, and clicking the
+  primary shows its last line. Switch over is refused while the watcher runs, as
+  `switchover.sh` refuses. Ctrl-C stops a watcher that the panel started, and
+  leaves the roles as they are.
+
+```sh
+./scripts/experiment.sh failover                 # ~3 minutes
+FAULT_FOR=10 ./scripts/experiment.sh failover    # the old primary rejoins after 10 s
+```
+
+The experiment's default load: 2,000 reads/s with the cache on, 20 writes/s, 90 s.
+Two runs:
+
+| | Run 1 | Run 2 |
+| --- | --- | --- |
+| The watcher: first miss, then promoted | 2.36 s later (0.33 s after the 3rd miss) | 2.34 s later (0.30 s after the 3rd miss) |
+| Writes down (the gap between two 201s) | 2.37 s | 2.37 s |
+| Writes that failed | 46 of 1,800 | 46 of 1,800 |
+| Writes saved / clients got a 201 | 1,754 / 1,754 | 1,754 / 1,754 |
+| Slowest write | 2,024 ms | 233 ms |
+| Reads that failed | 0 of 180,001 | 0 of 180,001 |
+| Reads p99 / slowest | 6.4 / 82 ms | 6.3 / 93 ms |
+| Clicks dropped by the apps | 6,782 (3.8%) | 116 (0.06%) |
+| Clicks counted - queued | +14 | +12 |
+
+What it showed:
+
+- **With the cache on, reads didn't notice.** Every read was a cache hit, so no
+  read needed Postgres. `failover.sh` turns the cache off to make reads reach the
+  database. There too, no read failed.
+- **The outage was shorter than with `failover.sh` (2.4 s, against 2.8-3.3 s),
+  but only by chance.** In both runs a check was in progress when the kill came,
+  so the first miss was at the kill. The 3 misses then took 2 s. A kill just
+  after a check adds up to 1 s.
+- **There was no standby for 30 s.** From the promotion until the old primary
+  rejoined, the timeline's "replica tx/s" is empty, and the roles panel shows
+  `db` as down. Reads that miss the cache then go to the primary
+  (`prefer-standby` falls back to it). In a real failover, a node that died
+  doesn't come back by itself. A new standby must be made, or the cluster runs
+  with one copy of the data.
+- **One write in run 1 took 2.0 s**, most likely the apps' 2 s connect timeout,
+  as in step 2.
+- **The apps' Redis breaker opened again in run 1**, around the failover: 6,782
+  clicks dropped. That is close to what two of the three apps drop in their
+  breaker's 5 s open. In run 2, only 116 Redis writes timed out. The counts came
+  out 12-14 above the clicks queued: clicks that the apps reported as
+  `unavailable` but that Redis had stored. The experiment's summary now says so,
+  where before it said "counted twice". The worker's `click_progress` rules out
+  double counts.

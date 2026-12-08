@@ -44,11 +44,12 @@ meant to get 503 while the primary is down. Read the timeline and the totals.
 Every experiment below was last run end to end with this script on December 6, 2026,
 on one database. Since December 7 the links are on 3 shards by default. The
 experiments on the Postgres primary and its replica (`restart-primary`,
-`stop-primary`, `stop-replica`, `lock-writes`) still run on one database by
+`stop-primary`, `stop-replica`, `lock-writes`, `failover`) still run on one database by
 themselves (`DB_SHARDS=0`), and so do `code-generation.sh`, `click-batching.sh` and
 `cpu-per-request.sh`, which measure it: their results still compare. The others now
 run on the shards; pass `DB_SHARDS=0` to repeat them as measured. `stop-shard` is
-the shards' own.
+the shards' own. Since December 8 either node can be the primary: these experiments
+act on the node that `runtime/primary` names, and on the other as its standby.
 
 ## See it
 
@@ -136,6 +137,7 @@ stay in history: keeping a buggy path alive behind a switch costs more than a ch
 | Unplanned failover: the primary hangs | A primary that freezes with its connections open: what do clients see, and does the watcher kill a primary that would come back? | `./scripts/failover.sh pause` (`PAUSE`, default 10 s; `MISSES`) | 10 s, 3 misses, 4 runs: no primary for 4.42-4.51 s, writes down 4.1-6.1 s but only 36-42 failed; 844-858 requests over 1 s, reads too, slowest 6.0 s. 2 s with 3 misses: no failover, writes down 2.1 s, 2 failed. 2 s with 1 miss: the watcher killed it anyway, writes down 4.0 s, 34 failed, plus a rewind | [An unplanned failover](README.md#an-unplanned-failover-the-watcher) |
 | Confirmed writes lost: async replication | How many writes that got a 201 does an unplanned failover lose? | `./scripts/failover.sh kill`; `LAG=5` (the standby stops receiving WAL 5 s before), `LAG_BY=replay` (it stops applying instead) | 500 reads/s (cache off) + 205 writes/s, every 201 looked up after. The standby keeping up, 4 runs: 0 of 34,072 lost. 5 s behind (1.1-1.3 MB), 2 runs: 1,067-1,071 confirmed writes went wrong: 15 gone, and 1,052-1,056 codes given to new links (the sequence was behind too); 2,767-2,774 clicks lost (12%). Behind on applying only: 0 lost, but `pg_promote()` waited 30 s for its own query until fixed | [Confirmed writes a failover loses](README.md#confirmed-writes-a-failover-loses) |
 | Confirmed writes lost: sync replication | Does synchronous replication keep every confirmed write, and what does it cost? | `SYNC=on ./scripts/failover.sh kill` (`LAG=5` too) | 0 lost of 2,844 and 3,002. But the new primary had no standby, so every commit waited until the old primary rejoined: writes down 21.4-26.0 s, and 43-54% of reads failed once nginx timed out the waiting writes. The apps' 200 ms `statement_timeout` doesn't end a commit's wait for the standby | [Confirmed writes a failover loses](README.md#confirmed-writes-a-failover-loses) |
+| `failover` | The primary dies with the watcher running: how long are writes down, and do reads notice? | `./scripts/experiment.sh failover` (`FAULT_FOR`: when the old primary is started again) | 2,000 reads/s (cache on) + 20 writes/s, 2 runs: promoted 2.3 s after the first miss, writes down 2.37 s, 46 writes failed, 0 reads failed (all cache hits), reads p99 6.3-6.4 ms. No standby until the old primary rejoined, 30 s later. The apps dropped 6,782 clicks in one run (their Redis breaker), 116 in the other. The restore switches back | [Failover in the experiments](README.md#failover-in-the-experiments-the-panel-and-the-dashboard) |
 
 ## Add an experiment
 

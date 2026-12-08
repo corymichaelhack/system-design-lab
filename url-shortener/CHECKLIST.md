@@ -219,7 +219,7 @@ first three weekends didn't touch, most important first.
     experiments and the panel learn shards; what measures `db` runs on one database by itself.
     `experiment.sh stop-shard`: one shard of 3 down cost 1 write in 3 and no reads (warm
     cache); counting stopped everywhere, then caught up 63,189 clicks in 1.3 s
-- [ ] Failover: promote the replica when the primary dies. How long are writes down, and how
+- [x] Failover: promote the replica when the primary dies. How long are writes down, and how
   many confirmed writes are lost with async replication?
   - Step 1 of 4, either node can be the primary: a leader record (`runtime/primary`), one
     start script for both nodes that fences a returning primary with `pg_rewind`, and
@@ -240,6 +240,12 @@ first three weekends didn't touch, most important first.
     lost none, but with no standby left every commit waited: writes down 21-26 s, and
     43-54% of reads failed. `statement_timeout` doesn't end that wait. `pg_promote()` held
     up its own promotion for 30 s; both scripts now use `pg_promote(false)`
+  - Step 4 of 4, the tools follow the roles: `./scripts/experiment.sh failover` kills the
+    primary with the watcher running, and the restore switches back; the other database
+    experiments act on the node the record names. The dashboard labels each node and reads
+    its role from the node (`pg_replication_is_replica`), with a roles timeline; the panel
+    draws the primary on top and can kill it, switch over and run the watcher. 2,000 reads/s
+    (cache on) + 20 writes/s, 2 runs: writes down 2.37 s, 46 failed, 0 reads failed
 - [ ] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test
   tables, what broke and why, what changes at 100x
 

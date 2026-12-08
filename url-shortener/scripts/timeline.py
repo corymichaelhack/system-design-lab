@@ -78,13 +78,21 @@ def per_row(counter):
             if i + 1 in values and values[i + 1] >= values[i]}  # an app restart resets its count
 
 
+# Transactions/s on the node that was the primary (0) or the standby (1) at the
+# time: each node reports its role, which a failover changes (pg_replication_is_replica).
+# A dead node's exporter repeats its last role, so only nodes that are up count.
+def tx_of(is_replica):
+    return prometheus('sum(sum by (node) (rate(pg_stat_database_xact_commit{datname="shortener"}[10s]))'
+                      f' and on (node) (pg_replication_is_replica{{node!=""}} == {is_replica} and pg_up == 1))')
+
+
 inside = {
     "hit %": prometheus('100 * sum(rate(cache_lookups_total{result=~"hit|negative_hit"}[10s]))'
                         ' / sum(rate(cache_lookups_total[10s]))'),
     # Reads Redis didn't have; each one became a Postgres query.
     "misses": per_row('cache_lookups_total{result="miss"}'),
-    "primary tx/s": prometheus('sum(rate(pg_stat_database_xact_commit{datname="shortener",role="primary"}[10s]))'),
-    "replica tx/s": prometheus('sum(rate(pg_stat_database_xact_commit{datname="shortener",role="replica"}[10s]))'),
+    "primary tx/s": tx_of(0),
+    "replica tx/s": tx_of(1),
     "apps up": prometheus('count(up{job="app"} == 1)'),
     # 100% = one full core, the most one instance can use (1 vCPU each).
     "busiest app %": prometheus('100 * max(rate(process_cpu_seconds_total{job="app"}[10s]))'),
