@@ -28,8 +28,10 @@
 #              (the one-Redis setup); crash-queue then kills that one
 #   App switches, passed to Compose: CACHE_ENABLED, READ_REPLICA_ENABLED,
 #   RATE_LIMIT_ENABLED, DB_POOL, PUMA_THREADS, RUBY_REPLICAS, REDIS_TIMEOUT,
-#   DB_STATEMENT_TIMEOUT. RATE_LIMIT_ENABLED defaults to false (k6 sends
-#   everything from one IP) except for write-flood.
+#   DB_STATEMENT_TIMEOUT, DB_SHARDS. RATE_LIMIT_ENABLED defaults to false (k6 sends
+#   everything from one IP) except for write-flood. The experiments on the Postgres
+#   primary and its replica (restart-primary, stop-primary, stop-replica,
+#   lock-writes) run on one database, DB_SHARDS=0; stop-shard needs shards.
 #   RUBY_SRC   build the app from another folder, e.g. an old commit:
 #              git worktree add ../old 483718d
 #              RUBY_SRC=../old/url-shortener/apps/ruby ./scripts/experiment.sh stop-redis
@@ -63,11 +65,12 @@ about() {
     crash-queue)     echo "Kill the Redis that holds the clicks ($(clicks_service)); start it after $FAULT_FOR s. Which clicks are lost?" ;;
     slow-redis)      echo "Make the cache's Redis slow for $FAULT_FOR s: each call waits up to 80 ms. It never fails; does the breaker notice? (REDIS_TIMEOUT=0.5: the old timeout)" ;;
     lock-writes)     echo "Lock the urls table against writes for $FAULT_FOR s. Do stuck writes take every thread, and stall reads the cache could answer? (DB_STATEMENT_TIMEOUT=0: no limit)" ;;
+    stop-shard)      echo "Stop shard-1 for $FAULT_FOR s. Its codes' writes fail; do the other shards' codes notice? Does click counting stop on every shard?" ;;
     *) return 1 ;;
   esac
 }
 experiments=(none stop-redis flush-redis restart-primary stop-primary stop-replica kill-app write-flood
-             expire-hot kill-worker crash-mid-batch crash-queue slow-redis lock-writes)
+             expire-hot kill-worker crash-mid-batch crash-queue slow-redis lock-writes stop-shard)
 
 if [[ "$name" == list || -z "$name" ]] || ! about "$name" >/dev/null; then
   [[ "$name" == list || -z "$name" ]] || echo "Unknown experiment: $name" >&2
@@ -80,11 +83,19 @@ fi
 export RATE_LIMIT_ENABLED="${RATE_LIMIT_ENABLED:-$([[ $name == write-flood ]] && echo true || echo false)}"
 [[ $name == stop-replica ]] && export CACHE_ENABLED="${CACHE_ENABLED:-false}"
 [[ $name == expire-hot ]] && HOT_SHARE="${HOT_SHARE:-50}" HOT_KEYS="${HOT_KEYS:-1}"
+# The primary and replica experiments break db: sharded, the apps wouldn't use it.
+case $name in
+  restart-primary | stop-primary | stop-replica | lock-writes)
+    export DB_SHARDS="${DB_SHARDS:-0}"
+    [[ $DB_SHARDS == 0 ]] || { echo "$name breaks db, which the apps don't use with DB_SHARDS=$DB_SHARDS. Leave DB_SHARDS unset." >&2; exit 1; } ;;
+  stop-shard)
+    [[ "${DB_SHARDS:-3}" != 0 ]] || { echo "stop-shard needs shards: leave DB_SHARDS unset, or set it to 2-4." >&2; exit 1; } ;;
+esac
 hot=() # k6 options for hot keys, only when asked for
 [[ -n "${HOT_SHARE:-}" ]] && hot+=(-e "HOT_SHARE=$HOT_SHARE")
 [[ -n "${HOT_KEYS:-}" ]] && hot+=(-e "HOT_KEYS=$HOT_KEYS")
 export CACHE_ENABLED READ_REPLICA_ENABLED DB_POOL PUMA_THREADS RUBY_REPLICAS RUBY_SRC CACHE_MAXMEMORY \
-       REDIS_TIMEOUT DB_STATEMENT_TIMEOUT 2>/dev/null
+       REDIS_TIMEOUT DB_STATEMENT_TIMEOUT DB_SHARDS 2>/dev/null
 build=() # rebuild the app image only when it comes from another folder
 if [[ -n "${RUBY_SRC:-}" ]]; then
   [[ -f "$RUBY_SRC/Dockerfile" ]] || { echo "RUBY_SRC=$RUBY_SRC has no Dockerfile" >&2; exit 1; }
@@ -122,6 +133,7 @@ fault() {
     restart-primary) docker compose restart --no-deps db ;;
     stop-primary)    docker compose stop db ;;
     stop-replica)    docker compose stop db-replica ;;
+    stop-shard)      docker compose stop shard-1 ;;
     kill-app)        docker kill "$victim" ;;
     kill-worker)     docker compose kill click-worker ;;
     crash-mid-batch) docker compose kill -s USR1 click-worker ;; # it crashes after its next commit
@@ -129,8 +141,16 @@ fault() {
   esac >/dev/null 2>&1
 }
 cached_keys() { docker compose exec -T cache redis-cli DBSIZE 2>/dev/null | tr -d '\r'; }
-# Clicks: the total in Postgres, and the events still on the stream.
-clicks_counted() { docker compose exec -T db psql -U app -d shortener -Atc 'SELECT coalesce(sum(clicks), 0) FROM click_counts'; }
+# Clicks: the total in Postgres (db and every shard: only the ones in use change),
+# and the events still on the stream.
+clicks_counted() {
+  local d n total=0
+  for d in $(docker compose ps --services --status running | grep -E '^(db|shard-[0-9]+)$'); do
+    n=$(docker compose exec -T "$d" psql -U app -d shortener -Atc 'SELECT coalesce(sum(clicks), 0) FROM click_counts' < /dev/null)
+    total=$((total + n))
+  done
+  echo "$total"
+}
 clicks_waiting() { docker compose exec -T "$(clicks_service)" redis-cli XLEN clicks 2>/dev/null | tr -d '\r'; }
 clicks_drain() { # wait up to $1 s for the worker to count everything on the stream
   local i
@@ -206,6 +226,7 @@ recover() { # returns 1 if this experiment has nothing to undo
     stop-redis)   docker compose start cache ;;
     stop-primary) docker compose start db ;;
     stop-replica) docker compose start db-replica ;;
+    stop-shard)   docker compose start shard-1 ;;
     kill-app)     docker start "$victim" ;;
     kill-worker | crash-mid-batch) docker compose start click-worker ;;
     crash-queue)  docker compose start "$(clicks_service)" ;;
@@ -229,7 +250,8 @@ restore() {
   fi
   echo "Putting things back: normal settings, every service running..."
   (unset CACHE_ENABLED READ_REPLICA_ENABLED RATE_LIMIT_ENABLED DB_POOL PUMA_THREADS RUBY_REPLICAS RUBY_SRC CACHE_MAXMEMORY \
-          CLICKS_ENABLED CLICKS_REDIS_URL QUEUE_MAXMEMORY CLICK_BATCH CLICK_LINGER EDGE_CACHE_SECONDS REDIS_TIMEOUT DB_STATEMENT_TIMEOUT
+          CLICKS_ENABLED CLICKS_REDIS_URL QUEUE_MAXMEMORY CLICK_BATCH CLICK_LINGER EDGE_CACHE_SECONDS REDIS_TIMEOUT DB_STATEMENT_TIMEOUT \
+          DB_SHARDS
    docker compose up -d --wait ${build[@]+"${build[@]}"} >/dev/null 2>&1) || echo "  docker compose up -d --wait failed; check docker compose ps" >&2
   sleep 6 # nginx asks Docker's DNS for the app instances every 5 s
 }
@@ -241,7 +263,8 @@ echo "Experiment: $name. $(about "$name")"
   echo "load sent to $BASE$([[ $name == write-flood ]] && echo ", flood of $ABUSE_RATE writes/s")"
   echo "CACHE_ENABLED=${CACHE_ENABLED:-default} READ_REPLICA_ENABLED=${READ_REPLICA_ENABLED:-default}" \
        "RATE_LIMIT_ENABLED=$RATE_LIMIT_ENABLED DB_POOL=${DB_POOL:-default} RUBY_REPLICAS=${RUBY_REPLICAS:-default}"
-  echo "REDIS_TIMEOUT=${REDIS_TIMEOUT:-default (0.05)} DB_STATEMENT_TIMEOUT=${DB_STATEMENT_TIMEOUT:-default (0.2)}"
+  echo "REDIS_TIMEOUT=${REDIS_TIMEOUT:-default (0.05)} DB_STATEMENT_TIMEOUT=${DB_STATEMENT_TIMEOUT:-default (0.2)}" \
+       "DB_SHARDS=${DB_SHARDS:-default}"
   if [[ -n "${HOT_KEYS:-}" ]]; then echo "reads: ${HOT_SHARE:-0}% to the $HOT_KEYS hottest codes"
   elif [[ -n "${HOT_SHARE:-}" ]]; then echo "reads: $HOT_SHARE% to the hottest 1% of codes"
   else echo "reads: every code equally likely"; fi

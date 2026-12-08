@@ -116,7 +116,7 @@ url-shortener/
   edge/rate-limit/     the edge's write limit, on or off (RATE_LIMIT_ENABLED picks the file)
   monitoring/          Prometheus scrape config, Grafana datasource and dashboard
   scripts/smoke.sh     checks any running app against CONTRACT.md
-  scripts/seed.sh      bulk-loads links and writes load/codes.json (git-ignored)
+  scripts/seed.sh      bulk-loads links into db, copies them to the shards, writes load/codes.json (git-ignored)
   scripts/ceiling.sh   runs the load test at rising rates, one table row per step
   scripts/cpu-per-request.sh  CPU each container spends per request at a fixed rate
   scripts/click-batching.sh   how well the click worker batches: commits, rows, CPU
@@ -208,11 +208,15 @@ python3 panel/server.py      # from url-shortener/; then open http://localhost:8
 ```
 
 The architecture as a diagram, with what users see updating every second. Start
-some load, then click a box: stop Redis, restart Postgres, kill an app instance.
+some load, then click a box: stop Redis, stop a shard, kill an app instance.
 The design switches change the setup (cache off, a smaller DB pool, a 3 MB cache),
-and "Which codes" sends 90% of reads to 1% of the codes. "Codes" switches
-`CODE_STRATEGY`; click the Postgres primary for its newest codes and "Scan for
-links" ([code generation](#code-generation-four-ways-to-make-a-code)). Redis turns
+and "Which codes" sends 90% of reads to 1% of the codes. "Links on" switches
+between 3 shards (the default; each box shows its transactions/s and links) and one
+database with its replica. During `./scripts/add-shard.sh` the diagram follows the
+layout file, shard-3 included. "Codes" switches `CODE_STRATEGY`: shards take only
+random codes, so the others need one database first. There, click the Postgres
+primary for its newest codes and "Scan for links"
+([code generation](#code-generation-four-ways-to-make-a-code)). Redis turns
 amber when it's up but refusing writes (out of memory). Every action is also
 marked on the Grafana dashboard. Ctrl-C stops the load and puts normal settings and
 every service back.
@@ -1189,18 +1193,23 @@ Where the moving codes go (from the shard in each row, to the shard in each colu
 
 #### Three shard databases
 
-`DB_SHARDS=3` puts the links on `shard-0`, `shard-1` and `shard-2`, three more
-Postgres containers, routed by the ring above ([CONTRACT.md](CONTRACT.md#sharding)).
-Each shard's `urls` table has the code as its key, with no id and no sequence:
-codes are random, so a shard needs nothing from any other database to store a link.
-A code's click counts live on its shard, and the click worker writes one upsert per
-shard, each with its own "counted up to here" row. That keeps counting exactly once
-without a transaction across databases.
+`DB_SHARDS=3`, the default, puts the links on `shard-0`, `shard-1` and `shard-2`,
+three more Postgres containers, routed by the ring above
+([CONTRACT.md](CONTRACT.md#sharding)). Each shard's `urls` table has the code as its
+key, with no id and no sequence: codes are random, so a shard needs nothing from any
+other database to store a link. A code's click counts live on its shard, and the
+click worker writes one upsert per shard, each with its own "counted up to here"
+row. That keeps counting exactly once without a transaction across databases.
+
+`db` and its replica stay, for the one-database setting (`DB_SHARDS=0`) and the
+experiments that need it. `./scripts/seed.sh` writes its links to `db`, then copies
+them to the shards, so the load test finds its codes with either setting. Links
+made through the API afterwards are only on the side that made them.
 
 ```sh
-docker compose run --rm --no-deps -T -e DB_SHARDS=3 -v ./apps/ruby:/app:ro \
-  -v ./scripts/shard_backfill.rb:/shard_backfill.rb:ro ruby ruby /shard_backfill.rb
-DB_SHARDS=3 docker compose up -d ruby click-worker
+./scripts/seed.sh                                              # db, then the shards
+docker compose exec -T ruby ruby - < scripts/shard_backfill.rb # only the copy: db's links the shards don't have
+DB_SHARDS=0 docker compose up -d ruby click-worker             # one database again, until the next `up`
 ```
 
 The backfill copies what is on the one database to the shards:
@@ -1235,6 +1244,29 @@ p99 ranges are over five runs of each (one run for random codes on one database)
 - **Count what the database counts.** Postgres reports each connection's
   transactions at most once a second, and an idle one only after 10 s, so the
   script waits 11 s before reading the totals. Without the wait they came up 3-4% short.
+
+#### One shard down
+
+`./scripts/experiment.sh stop-shard`: 2,000 reads/s and 20 writes/s, the cache warm,
+shard-1 stopped from 30 s to 60 s:
+
+| | While shard-1 was down | The whole run |
+| --- | --- | --- |
+| Reads | 0 errors: the cache answered every one (hit rate 100%), shard-1's codes too | 0 of 180,000 failed |
+| Writes | 199 got 503, about 1 in 3: the new codes that landed on shard-1 | 1,602 stored; p99 12.9 ms |
+| Clicks | Counting stopped on every shard; 63,189 waited in the stream | 180,001 queued, 180,001 counted |
+
+- **One shard down costs a third of the writes, not all of them.** With one
+  database, every write fails while the primary is down (`stop-primary`).
+- **The cache hides a dead shard from readers**, as it hid a dead primary. With the
+  cache off, the reads of shard-1's codes would fail too.
+- **Writes didn't have to fail.** The code picks the shard, so a write whose shard
+  is down could draw another code, for a shard that's up. Not built yet.
+- **One stream stops counting everywhere, and per-shard progress makes the restart
+  safe.** The batch in flight when shard-1 stopped had already committed on shard-0
+  and shard-2. On the retry, their progress rows skipped those 341 events, so
+  nothing was counted twice. With shard-1 back, the worker counted the 63,189
+  waiting clicks in 1.3 s. A stream per shard would have kept the other two counting.
 
 #### Adding a fourth shard while serving
 
@@ -1272,14 +1304,18 @@ reverse move (below).
 ./scripts/add-shard.sh modulo
 ```
 
-Each router: 3 shards filled from db (383,688 links), then 60 s of 1,000 reads/s
-with the cache off (each redirect is a click) and 110 writes/s. The move starts 10 s
-in. Two runs each:
+Each run starts from `db`'s links, so the script first saves each shard's tables
+(as `saved_*` tables on the same shard) and puts them back at the end, with the
+layout file: links made on the shards survive it.
+
+Each router: 3 shards filled from db (383,688-383,740 links), then 60 s of 1,000
+reads/s with the cache off (each redirect is a click) and 110 writes/s. The move
+starts 10 s in. Three runs each:
 
 | Router | Links moved | Copy | Clean | Whole move | Errors | Reads p99 | Clicks queued / counted | During the move |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Ring | 96,577 / 96,551 (25%) | 1.6 / 1.5 s | 0.9 / 0.9 s | 6 s | 0 of ~66,600 | 3.2 ms | 60,001 / 60,001 | 5 and 3 of ~6,660 requests over 20 ms; slowest 42 ms |
-| Modulo | 288,516 / 288,502 (75%) | 3.1 / 3.1 s | 1.5 / 1.4 s | 8 s | 0 of ~66,600 | 3.0-3.3 ms | 60,001 / 60,001 | 4 and 4 of 8,879 over 20 ms; slowest 35 ms |
+| Ring | 96,551-96,577 (25%) | 1.5-1.6 s | 0.9 s | 6 s | 0 of ~66,600 | 3.2 ms | 60,001 / 60,001 | 3-5 of ~6,660 requests over 20 ms; slowest 30-42 ms |
+| Modulo | 288,502-288,530 (75%) | 3.0-3.1 s | 1.4-1.5 s | 8 s | 0 of ~66,600 | 3.0-3.3 ms | 60,001 / 60,001 | 4-9 of 8,879-9,990 over 20 ms; slowest 26-35 ms |
 
 Afterwards: 383,688 links plus every one written during the run (6,601 or 6,602),
 97,229 to 97,915 on each shard, none on the wrong shard and none on two.
@@ -1291,7 +1327,7 @@ Afterwards: 383,688 links plus every one written during the run (6,601 or 6,602)
   work. Its moves go between the old shards too, so when the copy reaches a shard,
   that shard already holds the rows copied into it. It read 481,328 rows to copy
   288,516 links. The ring sends everything to the empty new shard.
-- **Clients barely noticed.** During the move, 3 to 5 requests in about 7,000 took
+- **Clients barely noticed.** During the move, 3 to 9 requests in 6,660-9,990 took
   20-42 ms, and p99 stayed where it was. Each run's slowest request (up to 72 ms)
   came in its first second, from freshly started apps, not from the move. So the
   script also reports the move's own window, from the load balancer's log.

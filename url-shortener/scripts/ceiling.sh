@@ -31,8 +31,18 @@ cpu_of() { # cpu_of <service> → CPU % of each of its instances, e.g. 98%/97%/9
   awk -v s="^url-shortener-$1-[0-9]+$" '$1 ~ s { sub(/\.[0-9]+%/, "%", $2); out = out (out ? "/" : "") $2 } END { print out }' \
     <<<"$(sort <<<"$stats")"
 }
+# Sharded (the default), the links are on the shards: their CPU goes in the db
+# column, one value per shard, and there's no replica.
+shards="$(docker compose exec -T ruby printenv DB_SHARDS 2>/dev/null)"
+[[ "$shards" =~ ^[1-9][0-9]*$ ]] || shards=0
+db_cpu() {
+  ((shards)) || { cpu_of db; return; }
+  local i out=""
+  for ((i = 0; i < shards; i++)); do out+="${out:+/}$(cpu_of "shard-$i")"; done
+  echo "$out"
+}
 
-printf '\n%-7s %-9s %-9s %-9s %-9s %-7s %-8s %-14s %-6s %-8s %-6s %s\n' \
+printf '\n%-7s %-9s %-9s %-9s %-9s %-7s %-8s %-14s %-9s %-8s %-6s %s\n' \
   target achieved p50_ms p95_ms p99_ms err% dropped ruby db replica lb verdict
 for rate in "${steps[@]}"; do
   result="load/results/rate-$rate.k6.json"
@@ -52,7 +62,7 @@ for rate in "${steps[@]}"; do
     continue
   fi
 
-  python3 - "$rate" "$(cpu_of ruby)" "$(cpu_of db)" "$(cpu_of db-replica)" "$(cpu_of lb)" <<'EOF'
+  python3 - "$rate" "$(cpu_of ruby)" "$(db_cpu)" "$( ((shards)) || cpu_of db-replica)" "$(cpu_of lb)" <<'EOF'
 import json, sys
 rate, ruby, db, replica, lb = sys.argv[1:]
 m = json.load(open(f"load/results/rate-{rate}.k6.json"))["metrics"]
@@ -61,7 +71,7 @@ ok = all(t["ok"] for x in m.values() for t in x.get("thresholds", {}).values())
 dropped = m.get("dropped_iterations", {}).get("values", {}).get("count", 0)
 print(f"{rate:<7} {m['http_reqs']['values']['rate']:<9.0f} {r['p(50)']:<9.1f} {r['p(95)']:<9.1f} "
       f"{r['p(99)']:<9.1f} {m['http_req_failed']['values']['rate']*100:<7.2f} {dropped:<8} "
-      f"{ruby:<14} {db:<6} {replica or '-':<8} {lb:<6} {'PASS' if ok else 'FAIL'}")
+      f"{ruby:<14} {db:<9} {replica or '-':<8} {lb:<6} {'PASS' if ok else 'FAIL'}")
 EOF
   sleep 5   # let queues drain between steps
 done
@@ -69,4 +79,5 @@ rm -f /tmp/ceiling-$$.txt
 echo
 echo "Latencies are for reads (GET /{code}). Full k6 output per step: load/results/rate-<N>.k6.json"
 echo "CPU: 100% = one full core. Each ruby instance is capped at 1 core; one value per instance."
-echo "db is the Postgres primary (writes); replica is the read replica (lookups)."
+if ((shards)); then echo "db is each of the $shards shards (DB_SHARDS), which take reads and writes; they have no replica."
+else echo "db is the Postgres primary (writes); replica is the read replica (lookups)."; fi

@@ -16,8 +16,10 @@
 #   ./scripts/code-generation.sh random snowflake   # some
 #   WRITE_RATE=1000 DURATION=20 ./scripts/code-generation.sh
 #
-# The links it makes all have long URLs under https://example.com/codes/; it deletes
-# them after each strategy. Normal settings (CODE_STRATEGY=sequence) come back at the end.
+# It runs on one database (DB_SHARDS=0): the strategies other than random make codes
+# from a counter in db, and refuse to start on shards. The links it makes all have
+# long URLs under https://example.com/codes/; it deletes them after each strategy.
+# The default settings (random codes on 3 shards) come back at the end.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
@@ -42,10 +44,10 @@ app_metric() {
 }
 
 restore() {
-  echo "Putting things back: CODE_STRATEGY=sequence, links from this run deleted..."
+  echo "Putting things back: the default settings, links from this run deleted..."
   delete_links
-  (unset CODE_STRATEGY CODE_LENGTH RATE_LIMIT_ENABLED
-   docker compose up -d --wait ruby >/dev/null 2>&1) || echo "  docker compose up failed; check docker compose ps" >&2
+  (unset CODE_STRATEGY CODE_LENGTH RATE_LIMIT_ENABLED DB_SHARDS
+   docker compose up -d --wait ruby click-worker >/dev/null 2>&1) || echo "  docker compose up failed; check docker compose ps" >&2
   sleep 6 # nginx asks Docker's DNS for the app instances every 5 s
 }
 trap restore EXIT
@@ -56,7 +58,8 @@ echo "Writes: $WRITE_RATE/s for ${DURATION}s per strategy. Results in $dir/"
 for s in "${strategies[@]}"; do
   echo "$s:"
   # --force-recreate: fresh counters, and ranges start without a block.
-  CODE_STRATEGY=$s RATE_LIMIT_ENABLED=false docker compose up -d --wait --force-recreate ruby >/dev/null 2>&1 ||
+  CODE_STRATEGY=$s DB_SHARDS=0 RATE_LIMIT_ENABLED=false \
+    docker compose up -d --wait --force-recreate ruby click-worker >/dev/null 2>&1 ||
     { echo "  the apps didn't come up with CODE_STRATEGY=$s" >&2; exit 1; }
   sleep 6
   k6 run -q -e WRITE_RATE="$WRITE_RATE" -e DURATION="${DURATION}s" load/writes.js 2>/dev/null |

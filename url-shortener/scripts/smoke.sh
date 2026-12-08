@@ -13,8 +13,10 @@
 # link the check expires in Postgres until purged (README, The edge).
 #
 # Requires curl, Python 3 (JSON parsing), and Docker Compose. Run from url-shortener
-# with the stack up (docker compose up -d). The expiry check edits that stack's DB,
-# so BASE must point at an app using it. DB credentials come from the db container.
+# with the stack up (docker compose up -d). The expiry check edits the database that
+# holds the links: db, or with DB_SHARDS every running shard (only the code's shard
+# has its row). So BASE must point at an app using this stack, and the Ruby app's
+# DB_SHARDS says which. DB credentials come from each database's container.
 set -uo pipefail
 
 BASE="${1:-http://localhost:8080}"
@@ -52,11 +54,12 @@ check() { # check <name> <expected> <actual>
 
 status_of() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 
-# SQL helpers. Both run inside the db container and use its credentials; the
-# replica is reached over the Docker network. Codes are validated as base62 before
-# they appear in SQL.
-primary() { docker compose exec -T db sh -c \
-  'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -Atq -c "$1"' sh "$1"; }
+# SQL helpers. Each runs inside a database's container and uses its credentials;
+# the replica is reached from db over the Docker network. Codes are validated as
+# base62 before they appear in SQL.
+sql_on() { docker compose exec -T "$1" sh -c \
+  'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -Atq -c "$1"' sh "$2"; }
+primary() { sql_on db "$1"; }
 replica() { docker compose exec -T db sh -c \
   'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -h db-replica -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -Atq -c "$1"' sh "$1"; }
 has_replica() { [[ "$(replica 'SELECT pg_is_in_recovery()' 2>/dev/null)" == t ]]; }
@@ -79,7 +82,16 @@ clicks_of() { # clicks_of <code>: the clicks field of GET /{code}/stats, or the 
   sed '$d' <<<"$body" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("clicks"))'
 }
 
-echo "Testing $BASE"
+# Where the links are: db, or with DB_SHARDS (CONTRACT.md, Sharding) every running shard.
+if [[ "$(docker compose exec -T ruby printenv DB_SHARDS 2>/dev/null)" =~ ^[1-9] ]]; then
+  read -ra link_dbs <<<"$(docker compose ps --services --status running | grep '^shard-' | sort | tr '\n' ' ')"
+  sharded=true
+else
+  link_dbs=(db)
+  sharded=false
+fi
+
+echo "Testing $BASE (links on ${link_dbs[*]})"
 
 # This script creates ~15 links from one client (your machine). Empty the rate-limit
 # buckets first so they fit in the burst however often it runs (CONTRACT.md, Rate limiting).
@@ -130,7 +142,9 @@ check "non-base62 code's stats return 404" 404 "$(status_of "$BASE/abc-def/stats
 # not answer 404 (and cache "not found" for 30 s). Inside Docker, lag is usually
 # under a millisecond, so without the pause this check would pass by luck.
 echo "Read replica"
-if has_replica; then
+if $sharded; then
+  echo "  SKIP  the shards have no read replicas"
+elif has_replica; then
   trap 'replica "SELECT pg_wal_replay_resume()" >/dev/null 2>&1' EXIT # never leave replay paused
   replica 'SELECT pg_wal_replay_pause()' >/dev/null
   response="$(shorten '{"url":"https://example.com/fresh"}')"
@@ -145,15 +159,21 @@ else
 fi
 
 # A Postgres restart closes every connection. Do the same without the downtime:
-# close the app's connections on both servers. The next requests must succeed,
-# because the app reconnects, rather than fail until the app restarts. Fresh
-# links are read once each, so the reads use the database, not the cache.
+# close the app's connections on every database it uses. The next requests must
+# succeed, because the app reconnects, rather than fail until the app restarts.
+# Fresh links are read once each, so the reads use the database, not the cache.
 echo "Dropped database connections"
-drop_connections() { # drop_connections primary|replica: prints how many it closed
-  "$1" "SELECT count(*) FILTER (WHERE pg_terminate_backend(pid, 1000)) FROM pg_stat_activity
+drop_connections() { # drop_connections <SQL helper and its arguments>: prints how many it closed
+  "$@" "SELECT count(*) FILTER (WHERE pg_terminate_backend(pid, 1000)) FROM pg_stat_activity
         WHERE backend_type = 'client backend' AND datname = current_database() AND pid <> pg_backend_pid()"
 }
-echo "  closed $(drop_connections primary) on the primary, $(has_replica && drop_connections replica || echo 0) on the replica"
+if $sharded; then
+  closed=""
+  for d in "${link_dbs[@]}"; do closed+="${closed:+, }$(drop_connections sql_on "$d") on $d"; done
+  echo "  closed $closed"
+else
+  echo "  closed $(drop_connections primary) on the primary, $(has_replica && drop_connections replica || echo 0) on the replica"
+fi
 writes=0
 reads=0
 for i in {1..6}; do # 6 = two per instance with 3 instances behind nginx
@@ -182,19 +202,23 @@ fixture_status="$(status_of "$BASE/$expiring")"
 check "expiry fixture initially redirects" 302 "$fixture_status"
 [[ "$fixture_status" == 302 ]] || exit 1
 
-if ! updated="$(docker compose exec -T db sh -c \
-  'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -Atq --set=code="$1"' \
-  sh "$expiring" <<'SQL'
+updated=0
+for d in "${link_dbs[@]}"; do # sharded, only the code's shard has the row
+  if ! n="$(docker compose exec -T "$d" sh -c \
+    'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -Atq --set=code="$1"' \
+    sh "$expiring" <<'SQL'
 WITH expired AS (
   UPDATE urls SET expires_at = now() - interval '1 minute'
-  WHERE code = :'code' RETURNING id
+  WHERE code = :'code' RETURNING code
 )
 SELECT count(*) FROM expired;
 SQL
-)"; then
-  echo "Failed to update expiry fixture in the Compose database" >&2
-  exit 1
-fi
+  )"; then
+    echo "Failed to update expiry fixture on $d" >&2
+    exit 1
+  fi
+  updated=$((updated + n))
+done
 check "expiry update affects one row" 1 "$updated"
 [[ "$updated" == 1 ]] || exit 1
 # The redirect above cached this link. Changing the database behind the cache's
@@ -202,7 +226,7 @@ check "expiry update affects one row" 1 "$updated"
 # (cache key format: CONTRACT.md, Caching). Wait for the replica first: if the key
 # were deleted while the replica still had the old row, the next read could copy
 # that stale row straight back into the cache.
-wait_for_replica || exit 1
+$sharded || wait_for_replica || exit 1
 docker compose exec -T cache redis-cli DEL "url:$expiring" >/dev/null
 check "expired code returns 404" 404 "$(status_of "$BASE/$expiring")"
 

@@ -32,7 +32,7 @@ delete_links() {
 }
 
 restore() {
-  echo "Putting things back: one database, cache and rate limiter on..."
+  echo "Putting things back: the default settings (3 shards), cache and rate limiter on..."
   delete_links
   (unset DB_SHARDS CACHE_ENABLED RATE_LIMIT_ENABLED CODE_STRATEGY
    docker compose up -d --wait ruby click-worker >/dev/null 2>&1) || echo "  docker compose up failed; check docker compose ps" >&2

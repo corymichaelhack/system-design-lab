@@ -22,8 +22,10 @@
 #   ./scripts/add-shard.sh modulo
 #   RATE=2000 WRITE_RATE=300 DURATION=90 ./scripts/add-shard.sh
 #
-# At the end the first 3 shards hold db's links again (ring), and the apps are
-# back on one database.
+# Each run starts from db's links, so the shards' own links (the ones made since
+# the default became DB_SHARDS=3) are saved first, in tables on each shard, and put
+# back at the end with the layout file: the shards end as they started, and the
+# apps go back to the default settings.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
@@ -79,13 +81,30 @@ fill_three() {
     -v ./scripts/shard_backfill.rb:/shard_backfill.rb:ro ruby ruby /shard_backfill.rb 2>&1 | grep -E '^  urls'
 }
 
+tables="urls click_counts click_progress"
+saved_layout=$(cat "$layout_file" 2>/dev/null)
+save() { # each shard's tables, as saved_<table> on the same shard
+  local s t sql
+  for s in "${shards[@]}"; do
+    sql="SET client_min_messages = warning; BEGIN;"
+    for t in $tables; do sql+=" DROP TABLE IF EXISTS saved_$t; CREATE TABLE saved_$t AS TABLE $t;"; done
+    psql_on "$s" "$sql COMMIT;" >/dev/null || return 1
+  done
+}
 restore() {
-  echo "Putting things back: 3 shards filled from db, the apps on one database..."
-  fill_three ring >/dev/null
+  echo "Putting things back: the shards as they were, the default settings..."
+  local s t sql
+  for s in "${shards[@]}"; do
+    sql="BEGIN; TRUNCATE ${tables// /, };"
+    for t in $tables; do sql+=" INSERT INTO $t SELECT * FROM saved_$t; DROP TABLE saved_$t;"; done
+    psql_on "$s" "$sql COMMIT;" >/dev/null || echo "  couldn't restore $s: its saved_* tables are still there" >&2
+  done
+  printf '%s' "$saved_layout" > "$layout_file"
   (unset DB_SHARDS SHARD_ROUTER CACHE_ENABLED RATE_LIMIT_ENABLED CODE_STRATEGY
    docker compose up -d --wait ruby click-worker >/dev/null 2>&1) || echo "  docker compose up failed; check docker compose ps" >&2
   sleep 6 # nginx asks Docker's DNS for the app instances every 5 s
 }
+save || { echo "Couldn't save the shards' tables; nothing was changed" >&2; exit 1; }
 trap restore EXIT
 trap 'exit 130' INT TERM
 

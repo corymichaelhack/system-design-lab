@@ -3,8 +3,8 @@
 name: url-shortener
 
 # One shard of the links (DB_SHARDS, CONTRACT.md "Sharding"): a Postgres of its own,
-# with db/shards' schema. The shards always run; the apps use them only when
-# DB_SHARDS is set. No replicas yet: the cache takes most reads.
+# with db/shards' schema. The shards always run; the apps use the first 3 unless
+# DB_SHARDS says otherwise (0: db). No replicas yet: the cache takes most reads.
 x-shard: &shard
   image: postgres:17
   environment:
@@ -165,9 +165,10 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-shortener}
       CLICKS_REDIS_URL: ${CLICKS_REDIS_URL:-redis://queue:6379}
       CLICK_WORKER_NAME: counter-1   # the same after every restart: see bin/click_worker
-      # Sharding (CONTRACT.md, "Sharding"): DB_SHARDS=3 splits the links across
-      # shard-0..2 by code; 0 keeps one database. SHARD_ROUTER: ring or modulo.
-      DB_SHARDS: ${DB_SHARDS:-0}
+      # Sharding (CONTRACT.md, "Sharding"): the links are split across shard-0..2
+      # by code (DB_SHARDS=3, the default); DB_SHARDS=0 keeps them on one database,
+      # db and its replica. SHARD_ROUTER: ring or modulo.
+      DB_SHARDS: ${DB_SHARDS:-3}
       DATABASE_SHARD_URLS: *shard-urls
       SHARD_ROUTER: ${SHARD_ROUTER:-ring}
       SHARD_VNODES: ${SHARD_VNODES:-1000}
@@ -234,9 +235,10 @@ services:
       # (CONTRACT.md, "Code generation"); CODE_LENGTH is for random codes. Empty:
       # sequence on one database, random when sharded (the only one that works).
       CODE_STRATEGY: ${CODE_STRATEGY:-}
-      # Sharding (CONTRACT.md, "Sharding"): DB_SHARDS=3 splits the links across
-      # shard-0..2 by code; 0 keeps one database. SHARD_ROUTER: ring or modulo.
-      DB_SHARDS: ${DB_SHARDS:-0}
+      # Sharding (CONTRACT.md, "Sharding"): the links are split across shard-0..2
+      # by code (DB_SHARDS=3, the default); DB_SHARDS=0 keeps them on one database,
+      # db and its replica. SHARD_ROUTER: ring or modulo.
+      DB_SHARDS: ${DB_SHARDS:-3}
       DATABASE_SHARD_URLS: *shard-urls
       SHARD_ROUTER: ${SHARD_ROUTER:-ring}
       SHARD_VNODES: ${SHARD_VNODES:-1000}

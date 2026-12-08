@@ -199,7 +199,7 @@ first three weekends didn't touch, most important first.
     7 characters: 0.03% of writes retry at a billion links. Recommended: random, 7 characters
     (the default stays `sequence`, so earlier results stay comparable)
   - Control panel: a "Codes" switch, counter calls/s on the Postgres primary, "Scan for links"
-- [ ] Shard the links table across 3 Postgres containers by code. Add a fourth: how many keys
+- [x] Shard the links table across 3 Postgres containers by code. Add a fourth: how many keys
   move with modulo hashing, and how many with consistent hashing?
   - Make random codes the default here, and `code` the primary key: the table's id sequence is
     the last counter left, and with random codes no shard needs a shared one
@@ -215,7 +215,10 @@ first three weekends didn't touch, most important first.
     click worker paused while `scripts/shard_move.rb` copies. Under 1,000 reads/s + 110
     writes/s: 0 errors, every click counted once; the ring moved 25% of links in 6 s, modulo
     75% in 8 s (`./scripts/add-shard.sh`)
-  - Next: the panel and experiments learn shards, and sharding becomes the default (4)
+  - Step 4 of 4, the default: `DB_SHARDS=3` and random codes unless set. Smoke, seed, ceiling,
+    experiments and the panel learn shards; what measures `db` runs on one database by itself.
+    `experiment.sh stop-shard`: one shard of 3 down cost 1 write in 3 and no reads (warm
+    cache); counting stopped everywhere, then caught up 63,189 clicks in 1.3 s
 - [ ] Failover: promote the replica when the primary dies. How long are writes down, and how
   many confirmed writes are lost with async replication?
 - [ ] README as an interview walkthrough: architecture diagram, back-of-envelope math, load-test

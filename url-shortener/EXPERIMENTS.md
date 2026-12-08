@@ -24,7 +24,7 @@ are in the [README's Results](README.md#results).
 
 Settings: `RATE`, `DURATION`, `FAULT_AT`, `FAULT_FOR`, `STEP` (seconds per row), the
 app's switches `CACHE_ENABLED`, `READ_REPLICA_ENABLED`, `RATE_LIMIT_ENABLED`, `DB_POOL`,
-`PUMA_THREADS`, `RUBY_REPLICAS`, the timeouts `REDIS_TIMEOUT` and `DB_STATEMENT_TIMEOUT`, how codes are made `CODE_STRATEGY`, Redis's memory limit `CACHE_MAXMEMORY` (3mb holds
+`PUMA_THREADS`, `RUBY_REPLICAS`, the timeouts `REDIS_TIMEOUT` and `DB_STATEMENT_TIMEOUT`, where the links are `DB_SHARDS` (default 3; `0` is one database), how codes are made `CODE_STRATEGY`, Redis's memory limit `CACHE_MAXMEMORY` (3mb holds
 ~8,500 of the 100,000 codes), and the traffic's shape: `HOT_SHARE` percent of reads go
 to the `HOT_KEYS` hottest codes (default 1% of them). For example:
 
@@ -41,7 +41,14 @@ k6's PASS/FAIL verdict is about the load test's targets (every request succeeds,
 under 100 ms), not about the experiment. `stop-primary` shows FAIL because writes are
 meant to get 503 while the primary is down. Read the timeline and the totals.
 
-Every experiment below was last run end to end with this script on December 6, 2026.
+Every experiment below was last run end to end with this script on December 6, 2026,
+on one database. Since December 7 the links are on 3 shards by default. The
+experiments on the Postgres primary and its replica (`restart-primary`,
+`stop-primary`, `stop-replica`, `lock-writes`) still run on one database by
+themselves (`DB_SHARDS=0`), and so do `code-generation.sh`, `click-batching.sh` and
+`cpu-per-request.sh`, which measure it: their results still compare. The others now
+run on the shards; pass `DB_SHARDS=0` to repeat them as measured. `stop-shard` is
+the shards' own.
 
 ## See it
 
@@ -122,7 +129,8 @@ stay in history: keeping a buggy path alive behind a switch costs more than a ch
 | Random code collisions | How many tries does a random code take as the space fills? | `docker compose run --rm --no-deps -T -v ./scripts/code_collisions.rb:/code_collisions.rb:ro ruby ruby /code_collisions.rb 3 0.9` | Exactly 1 / (1 − fill): 1.05 tries at 0–10% full, 7.01 at 80–90% (math 6.93) | [Code generation](README.md#code-generation-four-ways-to-make-a-code) |
 | Shard moves | From 3 shards to 4: how many codes change shard with modulo, and with a consistent-hash ring? | `docker compose run --rm --no-deps -T -v ./apps/ruby:/app:ro -v ./scripts/shard_moves.rb:/shard_moves.rb:ro ruby ruby /shard_moves.rb` | Of 380,001 codes: modulo moves 75.0%, 50.0% between the old shards; a ring with 1,000 points per shard moves 25.1%, all to the new shard. 1 point per shard: shards held 22-45% | [Sharding](README.md#sharding-which-shard-holds-a-code) |
 | One database against three shards | Does splitting the links across three Postgres containers change what clients wait, and where the work lands? | `./scripts/sharding.sh` (after `scripts/shard_backfill.rb`; `RATE`, `WRITE_RATE`, `DURATION`; or name the settings, e.g. `3`) | 2,000 reads/s (cache off) + 320 writes/s: p50 the same (0.8 ms reads). Each shard ran ~780 transactions/s where one replica ran 2,010. p99 5.1-6.7 ms sharded; 5.2-40.4 ms on one database with sequence codes, 6.7 ms with random codes | [Three shard databases](README.md#three-shard-databases) |
-| Add a fourth shard while serving | Can links move from 3 shards to 4 under load with no errors, no lost click and no restart? Modulo against the ring | `./scripts/add-shard.sh` (`RATE`, `WRITE_RATE`, `DURATION`; or name a router) | 1,000 reads/s (cache off) + 110 writes/s, two runs each: 0 errors, 60,001 clicks queued and counted, 0 rows misplaced. Ring: 25% of links moved, copy 1.5 s, move 6 s. Modulo: 75%, copy 3.1 s, move 8 s. 3-5 of ~7,000 requests over 20 ms during the move; p99 unchanged | [Adding a fourth shard](README.md#adding-a-fourth-shard-while-serving) |
+| Add a fourth shard while serving | Can links move from 3 shards to 4 under load with no errors, no lost click and no restart? Modulo against the ring | `./scripts/add-shard.sh` (`RATE`, `WRITE_RATE`, `DURATION`; or name a router) | 1,000 reads/s (cache off) + 110 writes/s, three runs each: 0 errors, 60,001 clicks queued and counted, 0 rows misplaced. Ring: 25% of links moved, copy 1.5 s, move 6 s. Modulo: 75%, copy 3.1 s, move 8 s. 3-9 of 6,660-9,990 requests over 20 ms during the move; p99 unchanged | [Adding a fourth shard](README.md#adding-a-fourth-shard-while-serving) |
+| `stop-shard` | One shard of 3 down for 30 s: what fails, and does click counting stop everywhere? | `./scripts/experiment.sh stop-shard` | Reads: 0 errors (the warm cache answered). Writes: 199 got 503, about 1 in 3. Counting stopped on every shard; 63,189 clicks waited, then were counted in 1.3 s; 180,001 queued, 180,001 counted, 341 skipped as already counted | [One shard down](README.md#one-shard-down) |
 
 ## Add an experiment
 

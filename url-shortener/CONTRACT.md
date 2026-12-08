@@ -94,7 +94,8 @@ after a deploy would be invisible. Histogram buckets start at 0.25 ms:
 
 ## Code generation
 
-The default, `CODE_STRATEGY=sequence`:
+With shards (the default, see [Sharding](#sharding)), codes are `random`, below. On
+one database (`DB_SHARDS=0`), unset `CODE_STRATEGY` means `sequence`:
 
 1. Reserve an id: `SELECT nextval('urls_id_seq')`.
 2. Encode it in base62, most significant digit first, with this alphabet:
@@ -111,15 +112,17 @@ offers one must make codes the same way:
 
 | `CODE_STRATEGY` | How | Round trips to a shared counter | Codes |
 | --- | --- | --- | --- |
-| `sequence` (default) | Steps 1-3 above | One per link | 6 characters for the first 56 billion; consecutive |
+| `sequence` (default on one database) | Steps 1-3 above | One per link | 6 characters for the first 56 billion; consecutive |
 | `ranges` | `SELECT nextval('url_id_blocks')` reserves ids N to N+999 (that sequence counts in thousands, from 10^10). Hand them out in order from memory, then reserve another block. Steps 2-3 | One per 1,000 links per instance | 6 characters; an instance that stops loses the rest of its block |
 | `snowflake` | id = (milliseconds since 2026-01-01T00:00:00Z) << 22 \| worker << 12 \| counter. The worker is `nextval('snowflake_workers') % 1024`, taken once per process on its first write. The counter starts at 0 each millisecond; after 4,096 ids in one, wait for the next. If the clock steps back up to 10 ms, wait until it passes the last id's time; further back, refuse (500). Steps 2-3 | One per process | 10 characters (11 from May 2032); ordered by time |
-| `random` | `CODE_LENGTH` (6-16, default 7) characters from the base62 alphabet, from a cryptographically secure generator. `INSERT INTO urls (code, long_url) VALUES ($1, $2) ON CONFLICT (code) DO NOTHING RETURNING code`; no row back means the code was taken: try another, up to 5 times in all, then answer 500 | None | `CODE_LENGTH` characters; no order to guess |
+| `random` (default with shards; the only one they take) | `CODE_LENGTH` (6-16, default 7) characters from the base62 alphabet, from a cryptographically secure generator. `INSERT INTO urls (code, long_url) VALUES ($1, $2) ON CONFLICT (code) DO NOTHING RETURNING code`; no row back means the code was taken: try another, up to 5 times in all, then answer 500 | None | `CODE_LENGTH` characters; no order to guess |
 
 The sequences for `ranges` and `snowflake` are in
 [db/init/005_code_generation.sql](db/init/005_code_generation.sql).
 
 ## Reading from the replica
+
+On one database (`DB_SHARDS=0`). The shards have no replicas.
 
 - Writes (`POST /shorten`) go to the primary, `DATABASE_URL`.
 - Lookups for `GET /{code}` go to the read replica, `DATABASE_REPLICA_URL`, unless
@@ -134,8 +137,9 @@ The sequences for `ranges` and `snowflake` are in
 
 ## Sharding
 
-`DB_SHARDS=N` (N > 0) puts the links on N databases, the shards, in place of
-`DATABASE_URL` and its replica. Unset or `0`: one database, as above.
+The links are on 3 databases, the shards, in place of `DATABASE_URL` and its
+replica: `DB_SHARDS=3`, the default. `DB_SHARDS=N` picks another number; `0` keeps
+the links on one database, as above.
 
 - **The shards** are the first N URLs in `DATABASE_SHARD_URLS` (comma-separated),
   named `shard-0`, `shard-1`, ... by position. Each has the schema in
@@ -370,12 +374,12 @@ still reaches the origin directly.
 
 | Variable | Example | Meaning |
 | --- | --- | --- |
-| `DATABASE_URL` | `postgres://app:app@db:5432/shortener` | Postgres connection |
-| `DATABASE_REPLICA_URL` | `postgres://app:app@db-replica:5432/shortener` | Read replica connection |
+| `DATABASE_URL` | `postgres://app:app@db:5432/shortener` | Postgres connection: the one database, with `DB_SHARDS=0` |
+| `DATABASE_REPLICA_URL` | `postgres://app:app@db-replica:5432/shortener` | Read replica connection, with `DB_SHARDS=0` |
 | `READ_REPLICA_ENABLED` | `true` | `false` sends lookups to the primary, for before/after load tests |
 | `REDIS_URL` | `redis://cache:6379` | Redis connection |
 | `CODE_STRATEGY` | (unset) | How new links get their codes: `sequence`, `ranges`, `snowflake` or `random` (see [Code generation](#code-generation)). Unset: `sequence` on one database, `random` when sharded |
-| `DB_SHARDS` | `0` | Shards to spread the links over; `0` is one database (see [Sharding](#sharding)) |
+| `DB_SHARDS` | `3` | Shards to spread the links over (default 3); `0` is one database and its replica (see [Sharding](#sharding)) |
 | `DATABASE_SHARD_URLS` | `postgres://app:app@shard-0:5432/shortener,...` | Every shard's connection, in order, including ones a later layout may add; the first `DB_SHARDS` hold links |
 | `DB_SHARDS_FROM` | (unset) | Set while links move: the shard count they move from (see [Adding a shard while serving](#adding-a-shard-while-serving)) |
 | `SHARD_LAYOUT_FILE` | `/runtime/shard-layout` | A file whose `DB_SHARDS` and `DB_SHARDS_FROM` lines win over the settings; read again every second |

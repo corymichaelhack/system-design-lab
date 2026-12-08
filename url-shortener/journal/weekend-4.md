@@ -47,7 +47,10 @@ the work moves, the CPUs stay the same.
 | Layout file | `ShardLayoutFile` in [shard_router.rb](../apps/ruby/lib/shard_router.rb), `runtime/shard-layout` | `DB_SHARDS` and `DB_SHARDS_FROM` lines that win over the settings; the apps read it every second, the click worker before each batch |
 | Moving | [sharded_url_store.rb](../apps/ruby/lib/sharded_url_store.rb), [click_counter.rb](../apps/ruby/lib/click_counter.rb) | While `DB_SHARDS_FROM` is set: reads try the new shard, then the old; new links get codes that stay put; the worker pauses |
 | Move | [scripts/shard_move.rb](../scripts/shard_move.rb) | `copy` the rows whose shard changes, `clean` them from their old shards, `check` every row is on its shard and only there |
-| Add a shard | [scripts/add-shard.sh](../scripts/add-shard.sh) | 3 shards to 4 under load, ring then modulo: rows moved, time, errors, clicks queued against counted |
+| Add a shard | [scripts/add-shard.sh](../scripts/add-shard.sh) | 3 shards to 4 under load, ring then modulo: rows moved, time, errors, clicks queued against counted; saves the shards first and puts them back |
+| Shards by default | [docker-compose.yml](../docker-compose.yml) | `DB_SHARDS=3` unless set; random codes with it. `db` and its replica stay for `DB_SHARDS=0` |
+| One shard down | `stop-shard` in [scripts/experiment.sh](../scripts/experiment.sh) | Stops shard-1 for 30 s under load; the primary and replica experiments run on one database by themselves |
+| Scripts and panel | [smoke.sh](../scripts/smoke.sh), [seed.sh](../scripts/seed.sh), [ceiling.sh](../scripts/ceiling.sh), [panel/](../panel/) | Check, seed and measure the shards; the panel draws a box per shard (transactions/s, links, stop and start) and a "Links on" switch |
 
 ## Numbers
 
@@ -92,15 +95,20 @@ Backfill to 3 shards: 380,001 links in 2.7 s (126,626 / 126,269 / 127,106) and
 | Three shards (5 runs) | 0.8 / 5.1-6.7 ms | 1.0 / 5.9-7.4 ms | 773 / 771 / 790 |
 
 From 3 shards to 4 under 1,000 reads/s (cache off) and 110 writes/s, starting from
-383,688 links; two runs each ([README](../README.md#adding-a-fourth-shard-while-serving)):
+383,688 links; three runs each ([README](../README.md#adding-a-fourth-shard-while-serving)):
 
 | | Links moved | Copy / clean | Whole move | Errors | Clicks queued / counted | During the move |
 | --- | --- | --- | --- | --- | --- | --- |
-| Ring | 96,577 / 96,551 | 1.5-1.6 s / 0.9 s | 6 s | 0 | 60,001 / 60,001 | 3-5 requests in ~6,660 over 20 ms, slowest 42 ms |
-| Modulo | 288,516 / 288,502 | 3.1 s / 1.4-1.5 s | 8 s | 0 | 60,001 / 60,001 | 4 in 8,879 over 20 ms, slowest 35 ms |
+| Ring | 96,551-96,577 | 1.5-1.6 s / 0.9 s | 6 s | 0 | 60,001 / 60,001 | 3-5 requests in ~6,660 over 20 ms, slowest 42 ms |
+| Modulo | 288,502-288,530 | 3.0-3.1 s / 1.4-1.5 s | 8 s | 0 | 60,001 / 60,001 | 4-9 in 8,879-9,990 over 20 ms, slowest 35 ms |
 
 Reads p99 3.0-3.3 ms in every run. Removing the fourth shard again (4 to 3) put
 every link back on the shard it came from.
+
+shard-1 stopped for 30 s under 2,000 reads/s and 20 writes/s, cache warm
+([README](../README.md#one-shard-down)): 0 read errors; 199 writes got 503, about 1 in
+3; click counting stopped on every shard, and the 63,189 clicks that waited were
+counted in 1.3 s once it was back (180,001 queued, 180,001 counted).
 
 ## Decisions and their trade-offs
 
@@ -195,6 +203,23 @@ every link back on the shard it came from.
   k6's maximum covers the whole run, and its slowest requests came from the apps
   starting, not from the move.
 
+- **Sharding is the default; `db` and its replica stay.** The scaled design is now
+  the normal state, and every new link is on a shard. The one database stays for
+  `DB_SHARDS=0`, the experiments on a primary and its replica, and failover next.
+- **Experiments that break `db` run on one database by themselves, and refuse shards.**
+  Sharded, stopping `db` would change nothing for the apps, and the experiment would
+  report that nothing happened. The same for the scripts that measure `db`
+  (code generation, click batching, CPU per request): pinned to `DB_SHARDS=0`, their
+  results still compare with the earlier ones.
+- **Seeding still writes to `db`, then copies to the shards.** The load test's codes
+  then exist with either setting. The cost: a link made through the API is only on
+  the side that made it.
+- **`add-shard.sh` saves the shards and puts them back,** in tables on each shard.
+  Refilling them from `db`, as before, would now delete every link made since.
+- **The panel asks each shard itself.** The shards have no Prometheus exporter: one
+  `psql` per shard every 2 s, and transactions/s over the last ~10 s, since Postgres
+  reports a connection's commits up to a second late.
+
 ## What broke, and what it taught
 
 | Symptom | Cause | Lesson |
@@ -211,6 +236,8 @@ every link back on the shard it came from.
 | A second copy said it copied 96,049 links; it wrote none | It counted rows sent, and `ON CONFLICT DO NOTHING` skipped them all | Count what the database did (`cmd_tuples`): now `to move` and `written` are separate |
 | Modulo's slowest request, 71.7 ms, looked like the cost of moving 3 times the rows | The load balancer's log put it in the first second of load, from freshly started apps | Look at the seconds you care about. The move's own worst was 35 ms |
 | `date +%s.%N` gave no fractions | macOS `date` (BSD) has no `%N`, and its bash is 3.2 | Use the timings the Ruby script prints |
+| A short `add-shard.sh` run died with a syntax error on a line that was fine | I edited the script while it ran, and bash reads a script as it goes | Don't edit a running script. The restore trap still ran, and the shards matched their fingerprint |
+| All three app instances stopped: `DB_SHARDS needs CODE_STRATEGY=random, not sequence` | Cory's panel from before step 4 was still running. My test panel couldn't get the port, and my test request went to the old panel, which applied its settings: sequence codes, on the new default of 3 shards | Look for what's already running first. The panel now takes its port before it touches the stack, so a second one stops without changing anything |
 
 ## Interview questions this weekend answers
 
@@ -256,7 +283,7 @@ every link back on the shard it came from.
 - *How do you add a shard without downtime?* Expand, then contract. Tell every
   server the new layout with the old one as a fallback: reads try the new shard,
   then the old. Copy the keys that move, switch to the new layout alone, then delete
-  the old copies. Measured: 0 errors, and a few requests in 7,000 over 20 ms.
+  the old copies. Measured: 0 errors, and 3-9 requests in 6,660-9,990 over 20 ms.
 - *What about writes during the move?* Make sure nothing written needs moving. Here
   new links get codes that both layouts put on the same shard, and click counting
   pauses (the stream buffers it). Rows that do change need double writes or a change
@@ -268,9 +295,15 @@ every link back on the shard it came from.
   ZooKeeper; here a file read every second), and a move that waits until every
   server uses the new version.
 
-## Next: the rest of sharding
+- *What happens when one shard dies?* Only its share fails: here a third of the
+  writes, and none of the reads, because the cache had them. When the system picks
+  the key (random codes), a write could pick one for a live shard instead. A user's
+  own key (a custom alias) can't move. Work that spans every shard, like one click
+  stream for all, stops everywhere unless it's split per shard.
 
-4. The panel, `experiment.sh` and the other scripts learn shards; sharding and
-   random codes become the default. `smoke.sh` first: on shards its 18 API checks
-   pass, then its expiry fixture (an `UPDATE` on `db`) finds no row, and its replica
-   and dropped-connection checks look only at `db`.
+## Next: ideas from sharding
+
+- Route a write around a dead shard: draw another code, for a shard that's up. Then
+  one shard down costs writers nothing.
+- A click stream per shard, so one shard down stops only its own counting.
+- Replicas for the shards, once failover (the next item) works for one primary.

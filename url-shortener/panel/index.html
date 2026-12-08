@@ -180,6 +180,8 @@ const ROLES = {
   db: ['Postgres primary', 'Every write goes here. Reads come here only if the replica is down or turned off. ' +
        'With sequence codes, every new link also asks its one id counter; with random codes, nothing does.'],
   'db-replica': ['Postgres replica', 'A read-only copy, streamed from the primary. Cache misses read from here.'],
+  shard: ['Postgres shard', 'Holds the links whose code hashes to it (the ring in CONTRACT.md, "Sharding"), with ' +
+          'their click counts. Every write and cache miss for those codes comes here, and nowhere else. No replica.'],
 };
 
 async function post(path, body) {
@@ -196,6 +198,16 @@ const containers = () => state.inside.containers;
 const service = (name) => containers().find((c) => c.service === name);
 const apps = () => containers().filter((c) => c.service === 'ruby').sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
 const latest = () => state.inside.latest || {};
+// The shards the apps use: none on one database; otherwise DB_SHARDS, unless the
+// layout file says otherwise (scripts/add-shard.sh), and while links move, the old
+// layout's shards too.
+function shardLayout() {
+  if (state.settings.DB_SHARDS === '0') return null;
+  const f = latest().layout_file || {};
+  const n = Number(f.DB_SHARDS || state.settings.DB_SHARDS), from = Number(f.DB_SHARDS_FROM || n);
+  const text = from !== n ? `moving from ${from} shards to ${n}` : `${n} shards`;
+  return { n, from, text, names: Array.from({ length: Math.max(n, from) }, (_, i) => `shard-${i}`) };
+}
 function recent(seconds) {
   const t = state.traffic.slice(-seconds);
   const sum = (k) => t.reduce((s, b) => s + b[k], 0);
@@ -275,13 +287,25 @@ function drawDiagram() {
     node(nodes, c.name, 380, y, 160, 80, `app ${c.name.split('-').pop()}`,
          c.cpu == null ? 'CPU –' : `CPU ${fmt(c.cpu)}%`, status(c));
   });
-  if (list.length) svg('path', { d: `M580,${(slots[0] ?? 20) + 40} L580,320`, class: 'edge' }, edges);
+  const layout = shardLayout(), shardTop = 130, shardStep = 85; // shard boxes are 75 high
+  const trunkEnd = layout ? shardTop + (layout.names.length - 1) * shardStep + 37 : 320;
+  if (list.length) svg('path', { d: `M580,${(slots[0] ?? 20) + 40} L580,${trunkEnd}`, class: 'edge' }, edges);
+  root.setAttribute('viewBox', `0 0 820 ${Math.max(380, trunkEnd + 48)}`);
 
   const hit = L.hit, prim = L.primary_tx, repl = L.replica_tx; // Prometheus, every few seconds
   const cacheSt = cacheStatus(service('cache'), cacheOff);
   edge(edges, 'M580,60 L630,60', cacheOff ? 0 : total);
   node(nodes, 'cache', 630, 20, 180, 80, `Redis${s.CACHE_MAXMEMORY !== '256mb' ? ` (${s.CACHE_MAXMEMORY})` : ''}`,
        cacheOff ? 'off in the design' : `${fmt(L.keys)} keys · hit ${hit == null ? '–' : fmt(hit, 1) + '%'}`, cacheSt);
+  if (layout) { // the shards take the primary's and the replica's place
+    layout.names.forEach((name, i) => {
+      const y = shardTop + i * shardStep, sh = (L.shards || {})[name] || {};
+      edge(edges, `M580,${y + 37} L630,${y + 37}`, sh.tx || 0);
+      node(nodes, name, 630, y, 180, 75, `Postgres ${name}${i >= layout.from ? ' (new)' : ''}`,
+           `${fmt(sh.tx)} tx/s · ${fmt(sh.links)} links`, status(service(name)));
+    });
+    return;
+  }
   edge(edges, 'M580,190 L630,190', prim || 0);
   // The counter: round trips to the shared id counter, the piece random codes remove.
   node(nodes, 'db', 630, 150, 180, 80, 'Postgres primary', `${fmt(prim)} tx/s · counter ${fmt(L.counter_calls)}/s`, status(service('db')));
@@ -295,7 +319,7 @@ function drawDiagram() {
 function drawInspector() {
   const box = $('inspector');
   const app = selected.startsWith('url-shortener-ruby-') ? containers().find((c) => c.name === selected) : null;
-  const key = app ? 'app' : selected;
+  const key = app ? 'app' : selected.startsWith('shard-') ? 'shard' : selected;
   const [title, role] = ROLES[key] || ['', ''];
   const c = app || service(selected);
   const L = latest(), now = recent(5), perSec = (v) => fmt(v / Math.max(1, now.n));
@@ -315,6 +339,10 @@ function drawInspector() {
          ['Random codes already taken', `${fmt(L.collisions, 1)}/s`],
          ['Newest codes', state.inside.codes.slice(0, 4).join(' ') || '– (start the load)']],
     'db-replica': [['Transactions', `${fmt(L.replica_tx)}/s`], ['Pool wait, p99', L.pool_wait == null ? '–' : `${fmt(L.pool_wait, 2)} ms`]],
+    shard: [['Transactions', `${fmt(((L.shards || {})[selected] || {}).tx)}/s`],
+            ['Links', fmt(((L.shards || {})[selected] || {}).links)],
+            ['Layout', shardLayout()?.text || 'not used: the links are on one database'],
+            ['Pool wait, p99 (every database)', L.pool_wait == null ? '–' : `${fmt(L.pool_wait, 2)} ms`]],
   }[key] || [];
 
   const target = app ? app.name : selected;
@@ -322,7 +350,7 @@ function drawInspector() {
   const st = c ? (key === 'cache' ? cacheStatus(c) : status(c)) : null;
   box.innerHTML = '';
   const h = document.createElement('h3');
-  h.textContent = app ? `App instance ${app.name.split('-').pop()}` : title;
+  h.textContent = app ? `App instance ${app.name.split('-').pop()}` : key === 'shard' ? `Postgres ${selected}` : title;
   box.appendChild(h);
   if (st) {
     const pill = document.createElement('span');
@@ -366,6 +394,7 @@ function drawInspector() {
 
 // --- Controls --------------------------------------------------------------------
 const SWITCH_LABELS = {
+  DB_SHARDS: ['Links on', { 3: '3 shards', 0: 'one database (and its replica)' }],
   CACHE_ENABLED: ['Cache', { true: 'on', false: 'off' }],
   READ_REPLICA_ENABLED: ['Read replica', { true: 'on', false: 'off' }],
   DB_POOL: ['DB connections per instance', null],
@@ -431,7 +460,8 @@ function drawTiles() {
     [fmt(now.errors), 'errors in the last 5 s (5xx)'],
     [now.p99 ? `${fmt(now.p99, now.p99 < 10 ? 1 : 0)} ms` : '–', 'p99, worst second of the last 5'],
     [L.hit == null ? '–' : `${fmt(L.hit, 1)}%`, 'cache hit rate'],
-    [L.primary_tx == null ? '–' : fmt((L.primary_tx || 0) + (L.replica_tx || 0)), 'Postgres transactions/s'],
+    [L.primary_tx == null && L.shards_tx == null ? '–'
+      : fmt((L.primary_tx || 0) + (L.replica_tx || 0) + (L.shards_tx || 0)), 'Postgres transactions/s'],
   ];
   $('tiles').innerHTML = '';
   for (const [value, label] of tiles) {
@@ -459,9 +489,10 @@ function chartDefs() {
     { id: 'answered', title: 'Answered requests/s', series: [{ name: 'answered', color: 'var(--series-1)', points: tr((b) => b.reads + b.writes) }] },
     { id: 'errors', title: 'Errors/s (500, 502, 503, 504)', floor: 10, series: [{ name: 'errors', color: 'var(--series-1)', points: tr((b) => b.errors) }] },
     { id: 'p99', title: 'p99 latency (ms), what users waited', unit: ' ms', series: [{ name: 'p99', color: 'var(--series-1)', points: tr((b) => b.p99) }] },
-    { id: 'pg', title: 'Postgres transactions/s', legend: true, series: [
-      { name: 'primary', color: 'var(--series-1)', points: ins('primary_tx') },
-      { name: 'replica', color: 'var(--series-2)', points: ins('replica_tx') }] },
+    { id: 'pg', title: 'Postgres transactions/s', legend: true, series: shardLayout()
+      ? [{ name: 'every shard', color: 'var(--series-1)', points: ins('shards_tx') }]
+      : [{ name: 'primary', color: 'var(--series-1)', points: ins('primary_tx') },
+         { name: 'replica', color: 'var(--series-2)', points: ins('replica_tx') }] },
     { id: 'hit', title: 'Cache hit rate (%)', max: 100, unit: '%', series: [{ name: 'hit rate', color: 'var(--series-1)', points: ins('hit') }] },
     { id: 'wait', title: 'Wait for a DB connection, p99 (ms)', unit: ' ms', series: [{ name: 'pool wait', color: 'var(--series-1)', points: ins('pool_wait') }] },
     { id: 'counter', title: 'Calls to the shared id counter/s', series: [{ name: 'counter calls', color: 'var(--series-1)', points: ins('counter_calls') }] },

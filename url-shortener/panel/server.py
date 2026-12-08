@@ -34,6 +34,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -48,14 +49,22 @@ GRAFANA = "http://localhost:3000"
 # what the panel starts with. The rate limiter starts off: k6 sends every write
 # from one IP, so a real limit would refuse nearly all of them.
 SWITCHES = {
+    "DB_SHARDS": ["3", "0"],  # CONTRACT.md, "Sharding": 3 shards, or one database and its replica
     "CACHE_ENABLED": ["true", "false"],
     "READ_REPLICA_ENABLED": ["true", "false"],
     "DB_POOL": ["5", "2", "1"],
     "RUBY_REPLICAS": ["3", "2", "1"],
     "RATE_LIMIT_ENABLED": ["false", "true"],
     "CACHE_MAXMEMORY": ["256mb", "3mb"],  # 3mb holds ~8,700 of the 100,000 codes
-    "CODE_STRATEGY": ["sequence", "random", "ranges", "snowflake"],  # CONTRACT.md, "Code generation"
+    # CONTRACT.md, "Code generation". Shards take only random codes; the others need db.
+    "CODE_STRATEGY": ["random", "sequence", "ranges", "snowflake"],
 }
+SHARDS = ["shard-0", "shard-1", "shard-2", "shard-3"]  # every one docker-compose.yml defines
+LAYOUT_FILE = ROOT / "runtime" / "shard-layout"  # SHARD_LAYOUT_FILE: wins over DB_SHARDS while it has lines
+# What ./scripts/experiment.sh stop-shard showed (README, "Three shard databases").
+SHARD_STOP_WATCH = ("New links whose code lands here get 503: about 1 write in 3. Reads of its codes carry on from "
+                    "the cache (turn it off to see them fail). Click counting stops on every shard: one stream for all.")
+SHARD_START_WATCH = "Writes succeed at once. The click worker counts what waited: 63,000 clicks in 1.3 s after 30 s down."
 RATES = [500, 1000, 2000, 3000, 5000]
 HOT_SHARES = [0, 90]
 
@@ -224,6 +233,23 @@ SELECT code FROM (
 """
 CODE = re.compile(r"[0-9a-zA-Z]{1,16}")
 
+# The shards have no Prometheus exporter: ask each one. Transactions committed so
+# far, and the links it holds (Postgres's running count: no scan of the table).
+SHARD_STATS = """
+SELECT xact_commit, (SELECT n_live_tup FROM pg_stat_user_tables WHERE relname = 'urls')
+FROM pg_stat_database WHERE datname = current_database()
+"""
+
+
+def read_layout_file():
+    """The layout file's lines ({"DB_SHARDS": "4", "DB_SHARDS_FROM": "3"}), or {} for the settings."""
+    try:
+        text = LAYOUT_FILE.read_text()
+    except OSError:
+        return {}
+    lines = (line.strip() for line in text.splitlines())
+    return dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("#"))
+
 
 class Inside:
     def __init__(self):
@@ -232,6 +258,7 @@ class Inside:
         self.containers = {}  # service or container name -> details
         self.latest = {}
         self.codes = []  # the newest links' codes, newest first
+        self.commits = {shard: deque(maxlen=6) for shard in SHARDS}  # (time, xact_commit): ~10 s
 
     def poll(self):
         containers = self.read_containers()
@@ -253,12 +280,42 @@ class Inside:
         ok, out = run("docker", "compose", "exec", "-T", "db-replica", "psql", "-U", "app", "-d", "shortener",
                       "-Atc", NEWEST_CODES, timeout=5)
         codes = [c for c in out.split() if CODE.fullmatch(c)] if ok else []
+        numbers["shards"] = self.poll_shards(containers)
+        numbers["shards_tx"] = sum(s["tx"] or 0 for s in numbers["shards"].values()) if numbers["shards"] else None
+        numbers["layout_file"] = read_layout_file()
         numbers["t"] = int(time.time())
         with self.lock:
             self.containers = containers
             self.latest = numbers
             self.codes = codes
             self.history.append(numbers)
+
+    def poll_shards(self, containers):
+        """{"shard-0": {"tx": transactions/s over ~10 s, "links": n}, ...} for each running shard.
+        Postgres reports a connection's commits up to a second late, so one 2-second
+        step would jump about; the rate is over the last ~10 s, like Prometheus's."""
+        running = [c["service"] for c in containers.values() if c["service"] in SHARDS and c["state"] == "running"]
+
+        def ask(shard):
+            ok, out = run("docker", "compose", "exec", "-T", shard, "psql", "-U", "app", "-d", "shortener",
+                          "-Atc", SHARD_STATS, timeout=5)
+            return shard, time.time(), out if ok else ""
+
+        stats = {}
+        with ThreadPoolExecutor(max_workers=len(SHARDS)) as pool:
+            for shard, t, out in pool.map(ask, running):
+                commits, _, links = out.partition("|")
+                if not commits.isdigit():
+                    continue
+                seen = self.commits[shard]
+                seen.append((t, int(commits)))
+                (t0, c0), (t1, c1) = seen[0], seen[-1]
+                stats[shard] = {"tx": (c1 - c0) / (t1 - t0) if t1 > t0 else None,
+                                "links": int(links) if links.isdigit() else None}
+        for shard in SHARDS:  # a stopped shard starts its count again from its next start
+            if shard not in stats:
+                self.commits[shard].clear()
+        return stats
 
     @staticmethod
     def read_containers():
@@ -340,6 +397,12 @@ class Lab:
                  lambda: run("docker", "compose", "start", "db-replica")),
             ],
         }
+        for shard in SHARDS:
+            service[shard] = [
+                ("stop", "Stop this shard", SHARD_STOP_WATCH, lambda shard=shard: run("docker", "compose", "stop", shard)),
+                ("start", "Start this shard", SHARD_START_WATCH,
+                 lambda shard=shard: run("docker", "compose", "start", shard)),
+            ]
         if target in service:
             return service[target]
         if re.fullmatch(r"url-shortener-ruby-\d+", target):
@@ -509,6 +572,7 @@ class Handler(BaseHTTPRequestHandler):
             _, label, watch, function = match[0]
             if target.startswith("url-shortener-ruby-"):
                 label = label.replace("this instance", f"app {target.rsplit('-', 1)[1]}")
+            label = label.replace("this shard", target)
             # The scan's answer is its output; other actions show theirs only on failure.
             started = lab.perform(label, function, watch, show_output=action == "scan")
         elif self.path == "/api/settings":
@@ -516,6 +580,10 @@ class Handler(BaseHTTPRequestHandler):
             bad = [key for key, value in settings.items() if value not in SWITCHES[key]]
             if bad:
                 self.reply(400, {"error": f"invalid value for {', '.join(bad)}"})
+                return
+            if settings["DB_SHARDS"] != "0" and settings["CODE_STRATEGY"] != "random":
+                self.reply(400, {"error": f"Shards take only random codes: {settings['CODE_STRATEGY']} makes codes "
+                                          "from a counter in the one database. Choose one database first."})
                 return
             changed = ", ".join(f"{k}={v}" for k, v in settings.items() if v != lab.settings[k]) or "no change"
             started = lab.perform(f"Apply settings: {changed}", lambda: lab.apply_settings(settings),
@@ -548,6 +616,14 @@ def main():
     if not ok or not output:
         sys.exit("The stack isn't running. Start it first: docker compose up -d")
 
+    # The port first: a second panel must stop here, before it changes the stack
+    # under the one already running.
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    except OSError as e:
+        sys.exit(f"Port {PORT} is taken ({e.strerror}): is a panel running already? Stop it with Ctrl-C first.")
+    server.daemon_threads = True
+
     lab = Lab()
     log("Applying the panel's starting settings (rate limiter off: k6 sends every write from one IP)...")
     ok, output = lab.apply_settings(lab.settings)
@@ -562,8 +638,6 @@ def main():
 
     lab.inside = inside
     Handler.lab, Handler.traffic, Handler.inside = lab, traffic, inside
-    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    server.daemon_threads = True
     # Explicitly, for Ctrl-C too: a process started in the background begins with
     # Ctrl-C ignored, and Python keeps it that way unless told otherwise.
     signal.signal(signal.SIGINT, stop)
