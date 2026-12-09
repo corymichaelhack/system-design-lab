@@ -413,13 +413,19 @@ class Lab:
         self.point_door("server app-1:8000 resolve;")
         nice = lambda v, step: max(step, int(v // step * step))
 
+        def sample():
+            cores = {n: self.cpu.now(n, seconds=3) or 0 for n in ("lab-app-1", "lab-visitors", "lab-door", "lab-db")}
+            return self.traffic.now(seconds=3), cores
+
         def visitors(rate, wait):
             ok, out = self.compose("up", "-d", "--no-deps", "--force-recreate", "visitors", rate=rate, timeout=120)
             if not ok:
                 raise RuntimeError("Could not start the visitors.\n\n" + out[-600:])
             time.sleep(wait)
-            cores = {n: self.cpu.now(n, seconds=3) or 0 for n in ("lab-app-1", "lab-visitors", "lab-door", "lab-db")}
-            return self.traffic.now(seconds=3), cores
+            return sample()
+
+        def full(seen, rate):
+            return seen["p99"] is None or seen["p99"] > 100 or seen["readOk"] < 0.92 * rate
 
         # Find the limit the way mission 2 does: more visitors, step by step, until
         # the slowest replies pass 100 ms or some visitors go unanswered.
@@ -431,8 +437,19 @@ class Lab:
         best = None
         for _ in range(16):
             seen, cores = visitors(rate, 8)   # k6 takes a few seconds to reach a new rate
+            # One slow sample can be a hiccup: a pause of a second somewhere on your computer,
+            # not the server running out of room. A server that is really full stays slow, so
+            # look twice more before calling it the limit. (Stopping at the first slow sample
+            # measured a server at half of what it could really do.)
+            for _ in range(2):
+                if not full(seen, rate):
+                    break
+                time.sleep(4)
+                seen, cores = sample()
             self.step("measure", "doing", f"{rate:,} visitors a second: slowest replies {seen['p99'] or 0:.0f} ms")
-            if seen["p99"] is None or seen["p99"] > 100 or seen["readOk"] < 0.92 * rate:
+            log(f"measure: {rate}/s answered {seen['readOk']:.0f}/s, p99 {seen['p99']} ms, "
+                f"app {cores['lab-app-1']:.2f} cores")
+            if full(seen, rate):
                 break
             best = (rate, seen, cores)
             rate = int(rate * 1.12)
