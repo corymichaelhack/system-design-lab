@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Testing Design Lab</title>
+<meta name="claude:search" content="A friendly, hands-on way to learn system design by building a link shortener one small step at a time, on a real system running on your own computer. Guided missions each ask one question and add one idea: one server and its limit, a load balancer, more servers, a server that crashes. Every block is a real container, the visitors are real requests sent by k6, and every number is measured. Plain language for beginners, with interview phrases and a free build mode.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=Caveat:wght@600&family=Figtree:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="lab.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 28 28" width="28" height="28" aria-hidden="true"><rect x="2" y="9" width="9" height="10" rx="3"/><rect x="17" y="2" width="9" height="10" rx="3"/><rect x="17" y="16" width="9" height="10" rx="3"/><path d="M11 14h3M14 7v14M14 7h3M14 21h3"/></svg>
+    <span class="name">Design Lab</span>
+    <span class="course" id="course"></span>
+  </div>
+  <button class="progress" id="progress" type="button" aria-haspopup="dialog" title="See all missions">
+    <span class="bar" id="bar" aria-hidden="true"></span>
+    <span id="progress-text">Mission 1</span>
+  </button>
+  <div class="modes" role="group" aria-label="How you want to work">
+    <button type="button" id="mode-guided" aria-pressed="true">Guided</button>
+    <button type="button" id="mode-free" aria-pressed="false">Free build</button>
+  </div>
+</header>
+
+<main class="layout">
+  <aside class="lesson card" id="lesson" aria-label="Your mission"></aside>
+
+  <div class="work">
+    <section class="boardcard card" aria-label="The board">
+      <div class="traffic">
+        <button class="btn primary" id="run" type="button">Pause</button>
+        <label class="rate" for="rate" id="rate-box">
+          <span class="rate-text">Visitors: <output id="rate-out" for="rate">1,000</output> a second</span>
+          <input id="rate" type="range" min="50" max="1000" step="50" value="200">
+          <span class="marks" aria-hidden="true"><i style="left:0">a few</i><i style="right:0">up to <span id="rate-top">–</span>, all your computer can send</i></span>
+        </label>
+        <button class="btn quiet" id="reset" type="button">Start this mission over</button>
+      </div>
+
+      <div class="tray" id="tray" role="group" aria-label="Blocks you can add: drag one onto the board, or click it" hidden>
+        <span class="tray-label">Add to your design</span>
+      </div>
+
+      <div class="boardarea">
+        <div class="stagewrap" id="stagewrap">
+          <div class="stage" id="stage">
+            <svg id="wires" aria-hidden="true"></svg>
+            <canvas id="pulses" aria-hidden="true"></canvas>
+            <div id="ghosts"></div>
+            <div id="nodes"></div>
+          </div>
+        </div>
+        <div class="toast" id="toast" role="status" hidden></div>
+        <div class="setup" id="setup" role="status" aria-live="polite" hidden></div>
+      </div>
+      <ul class="key" aria-label="What the moving dots mean">
+        <li><i class="k-read"></i>a click on a link</li>
+        <li><i class="k-write"></i>a new link</li>
+        <li><i class="k-event"></i>background work</li>
+        <li><i class="k-bad"></i>failing</li>
+      </ul>
+      <ul class="notices" id="notices" aria-live="polite"></ul>
+    </section>
+
+    <div class="below">
+      <section class="gauges card" aria-label="How is it doing?">
+        <div class="card-head">
+          <h2>How is it doing?</h2>
+          <button class="btn quiet small" id="more" type="button" aria-pressed="false">More numbers</button>
+        </div>
+        <div class="gauge-grid" id="gauges"></div>
+      </section>
+      <section class="panel card" id="panel" aria-live="polite" aria-label="The block you picked"></section>
+    </div>
+
+    <details class="about card" id="hood">
+      <summary>Under the hood: what is running on your computer</summary>
+      <p>Every block on the board is a real program in a Docker container. The visitors are real requests, sent by k6. Every number under the board is measured: what visitors saw comes from the front door every request passes through, how busy each part is comes from Docker, and the database's work comes from Postgres itself.</p>
+      <div id="hood-body"></div>
+    </details>
+  </div>
+</main>
+
+<dialog id="map" aria-labelledby="map-title">
+  <div class="dialog-head"><h2 id="map-title">All missions</h2><button class="btn quiet small" id="map-close" type="button">Close</button></div>
+  <div id="map-list"></div>
+</dialog>
+
+<script src="js/blocks.js"></script>
+<script src="js/live.js"></script>
+<script src="/course.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

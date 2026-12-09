@@ -1,0 +1,212 @@
+// The link shortener, as a course: small missions that grow one design. Each asks
+// one question, adds one idea, and ends with what you measured.
+//
+// Everything runs for real: the conductor starts these blocks as containers
+// (lab.compose.yaml in this folder). How many visitors a mission sends depends on
+// your computer: K.one is how many visitors one app server handles on it, measured
+// when the lab first starts, and K.max is how many your computer can send in all.
+(function () {
+  const Lab = (window.Lab = window.Lab || {});
+  const mk = (nodes, cfg, extra) => Lab.design(Object.assign({ nodes, cfg }, extra));
+
+  // --- The board at the start of each mission: the last one, plus what was learned. ---
+  const SPREAD = { client: [170, 190], app: [470, 178], db: [770, 190] }; // three blocks in a row
+  const FIRST = ['client', 'app', 'db'];
+  const SCALED = ['client', 'lb', 'app', 'db'];
+  const visitors = (reads) => ({ reads });
+
+  const dead = (x) => x.D.appState.slice(0, x.c.app.n).some((s) => s === 'crashed');
+  const share = (part, all) => (all > 0 ? part / all : 0);
+
+  const num = (v) => Math.round(v).toLocaleString('en-US');
+  const ms = (v) => (v == null ? '–' : v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
+  const pct = (v) => `${v > 99.5 && v < 100 ? v.toFixed(1) : Math.round(v)}%`;
+  // Round numbers of visitors, sized to this computer.
+  const nice = (v) => (v < 1000 ? Math.max(50, Math.round(v / 50) * 50) : Math.round(v / 100) * 100);
+  const one = (K) => K.one || 500;
+  const rate = {
+    hello: (K) => nice(0.3 * one(K)),
+    limit: (K) => nice(0.4 * one(K)),
+    push: (K) => nice(0.8 * one(K)),
+    scale: (K) => nice(1.3 * one(K)),
+    crash: (K) => Math.min(nice(2.1 * one(K)), nice(0.8 * (K.max || 3 * one(K)))),
+  };
+
+  Lab.SCENARIO = {
+    id: 'url-shortener',
+    name: 'Build a link shortener',
+    levels: ['Make it work', 'Make it fast', 'Make it survive'],
+
+    // The numbers under the board. Each mission shows the three that matter to it.
+    // verdict: how the number is doing, as a tone and a word.
+    gauges: {
+      speed: {
+        label: 'Slowest replies', value: (x) => (x.M.on ? x.M.p99 : null), show: ms, goal: 100,
+        help: 'How long the unluckiest 1 in 100 visitors waited for a reply over the last few seconds. Engineers call it p99 latency. The goal here is under 100 ms, a tenth of a second.',
+        verdict: (v, x) => (!x.M.on ? ['', 'paused'] : v == null ? ['bad', 'nobody gets a reply'] : v < 100 ? ['good', 'fast'] : ['bad', 'too slow']),
+      },
+      busy: {
+        label: 'How busy each server is', value: (x) => x.M.cpu, show: pct, max: 100,
+        help: 'How much of its share of your computer a server is using. Near 100% it has no room left, and visitors start waiting in line.',
+        verdict: (v) => (v < 75 ? ['good', 'room to spare'] : v < 95 ? ['warn', 'working hard'] : ['bad', 'maxed out']),
+      },
+      answered: {
+        label: 'Visitors answered', value: (x) => (x.M.on ? Math.min(100, 100 * share(x.M.readOk + x.M.writeOk, x.M.reads + x.M.writes)) : null), show: pct, max: 100,
+        help: 'Out of everyone who arrived, how many got a proper reply.',
+        verdict: (v, x) => (!x.M.on ? ['', 'paused'] : v >= 98 ? ['good', 'everyone'] : v >= 90 ? ['warn', 'some are left waiting'] : ['bad', 'many are left waiting']),
+      },
+      errors: {
+        label: 'Errors a second', value: (x) => x.M.readErr + x.M.writeErr, show: num,
+        help: 'Visitors who got an error page instead of what they asked for.',
+        verdict: (v) => (v < 0.5 ? ['good', 'none'] : ['bad', 'visitors see error pages']),
+      },
+      dbwork: {
+        label: 'Database lookups a second', value: (x) => x.M.tx.db, show: num,
+        help: 'How many questions the database answered every second, counted by Postgres itself.',
+        verdict: () => ['', ''],
+      },
+    },
+    freeGauges: ['speed', 'errors', 'busy', 'answered', 'dbwork'],
+
+    // What the buttons for breaking and fixing things say, and what to watch after.
+    actions: {
+      'app:kill': ['Crash one server', 'Watch the errors and the slowest replies. Behind a load balancer, visitors go to the servers that are left.'],
+      'app:start': ['Start them again', 'The crashed servers start up again. It takes a few seconds.'],
+    },
+
+    missions: [
+      {
+        id: 'hello', level: 0, short: 'Say hello',
+        title: 'What happens when someone clicks a short link?',
+        intro: (K) => [
+          `Welcome! You are going to build a link shortener like Bitly, one small piece at a time. It turns a long web address into a short one, and sends anyone who clicks the short one to the right page.`,
+          `On the board is the smallest design that can work. <b>Visitors</b> send requests. An <b>app server</b> answers them. A <b>database</b> remembers every link.`,
+          `None of it is pretend. Each block is a real program running on your computer, and the visitors are ${num(rate.hello(K))} real requests a second. Nothing can break for real, though: it's all yours, and it starts fresh whenever you like.`,
+        ],
+        tasks: [
+          { text: `Press <b>Send visitors</b> and watch the dots travel`, target: 'run', hint: `The button is just above the board. The visitors take a few seconds to arrive.`, test: (x) => x.M.on && x.M.readOk > 0 },
+          { text: `Click the <b>App server</b> on the board to see what it does`, target: 'app', test: (x) => x.ui.seen.app },
+          { text: `Now click the <b>Database</b>`, target: 'db', test: (x) => x.ui.seen.db },
+        ],
+        gauges: ['answered', 'speed', 'busy'],
+        done: {
+          learned: [
+            `Every dot is one request. A blue dot is a visitor clicking a link: the app looks up where it leads and sends them on. An orange dot is someone creating a new link, which the database saves.`,
+            `For every new link there are about 100 clicks. A system like this is called <b>read-heavy</b>: it mostly looks things up. That one fact shapes every choice you are about to make.`,
+          ],
+          words: [['Request', 'One visitor asking your system for something.'], ['Server', 'A computer running your program, waiting for requests.'], ['Read-heavy', 'Looking things up far more often than saving new things.']],
+          say: `A link shortener is read-heavy: about 100 redirects for every new link. So I'll design for fast reads first.`,
+          yours: (K, R) => `${num(R.rate || rate.hello(K))} visitors a second reached your app server, which was ${pct(R.busy || 0)} busy. The slowest replies took ${ms(R.p99)}.`,
+        },
+        start: (K) => mk(FIRST, { client: visitors(rate.hello(K)) }, { at: SPREAD, run: false }),
+      },
+      {
+        id: 'limit', level: 0, short: 'Find the limit',
+        title: 'How many visitors can one server handle?',
+        intro: (K) => [
+          `Right now ${num(rate.limit(K))} visitors arrive every second, and one server keeps up easily. But how far can it go? The only way to know is to push it.`,
+          `Keep an eye on <b>Slowest replies</b> under the board. It shows how long the unluckiest visitors wait. You want it under 100 milliseconds, which is a tenth of a second.`,
+        ],
+        tasks: [
+          { text: (K) => `Drag the <b>Visitors</b> slider up to ${num(rate.push(K))} a second`, target: 'rate', hint: `The slider is above the board. You can also click it and use the arrow keys.`, test: (x) => x.M.reads >= rate.push(Lab.K) && x.M.readOk > 0 },
+          { text: `Keep going until <b>Slowest replies</b> goes over 100 ms`, target: 'rate', hint: (K) => `Go a little at a time and wait a few seconds after each move. It happens somewhere past ${num(one(K))}.`, hold: 2, test: (x) => x.M.usable === 1 && x.M.p99 > 100 },
+        ],
+        gauges: ['speed', 'busy', 'answered'],
+        done: {
+          learned: [
+            `You found the limit. Up to a point, replies come back in a few milliseconds. A little past it, the server is busy all the time, requests start waiting in line, and the wait grows very quickly.`,
+            `Notice what was fine the whole time: the database. The part that runs out first is called the <b>bottleneck</b>. Here it is the app server, so that is the part to fix.`,
+          ],
+          words: [['Latency', 'How long a visitor waits for a reply.'], ['p99', 'The wait of the slowest 1 in 100 visitors. Averages hide the unlucky ones, so engineers watch this instead.'], ['Bottleneck', 'The one part that runs out first and holds everything else back.']],
+          say: `Before adding anything, I'd load test one server to find where it tops out and which part is the bottleneck.`,
+          yours: (K, R) => (R.bestOne
+            ? `Your server kept the slowest replies under 100 ms up to about ${num(R.bestOne)} visitors a second. When the lab first started, it measured about ${num(one(K))}.`
+            : `When the lab first started, it measured one server's limit at about ${num(one(K))} visitors a second.`),
+        },
+        start: (K) => mk(FIRST, { client: visitors(rate.limit(K)) }, { at: SPREAD }),
+      },
+      {
+        id: 'scale', level: 0, short: 'Add more servers',
+        title: 'One server is full. Now what?',
+        intro: (K) => [
+          `Good news: people love your link shortener. ${num(rate.scale(K))} visitors a second now. Bad news: look at the board. One server can't keep up, and visitors wait in line.`,
+          `You could buy one bigger computer. But big computers get expensive fast, and there is always a biggest one. The usual answer is to add <b>more servers</b> and share the visitors between them.`,
+          `Sharing needs someone at the door. That is the <b>load balancer</b>. Every visitor arrives there, and it passes each one to a server that is free, like a host seating guests at a restaurant.`,
+        ],
+        tasks: [
+          { text: `Add the <b>Load balancer</b> to the board`, target: 'tray:lb', hint: `Drag it from "Add to your design" onto the board, or just click it. It takes a second or two to start.`, test: (x) => x.has('lb') && x.M.viaLb },
+          { text: `Click the <b>App server</b> and add servers until replies are fast again`, target: 'app', ctl: 'set.n', hint: `Press + next to "How many servers". Each new server takes a few seconds to start.`, hold: 4,
+            test: (x) => x.c.app.n >= 2 && x.M.viaLb && x.M.usable >= 2 && x.M.reads >= rate.scale(Lab.K) && x.M.p99 < 100 },
+        ],
+        adds: ['lb'], unlock: ['app.n'],
+        gauges: ['speed', 'busy', 'answered'],
+        done: {
+          learned: [
+            `That is <b>scaling out</b>: more servers side by side, with a load balancer in front. It works because the app servers keep nothing to themselves. Every link lives in the database, so any server can answer any visitor.`,
+            `Each server here gets a fixed share of your computer, the way a cloud server does, so two servers really have twice the room. Servers that share one machine without limits get in each other's way, and add less than you'd hope. Always measure.`,
+          ],
+          words: [['Scaling out', 'Adding more servers side by side. Also called horizontal scaling.'], ['Load balancer', 'The front door that shares visitors between servers.'], ['Stateless', 'A server that keeps nothing to itself between requests, so any server can take any request.']],
+          say: `The app servers are stateless, so I can scale them out behind a load balancer.`,
+          yours: (K, R) => `With ${R.n || 2} servers behind the load balancer, ${num(R.rate || rate.scale(K))} visitors a second got their replies in ${ms(R.p99)} at the slowest. One server alone tops out near ${num(one(K))}.`,
+        },
+        start: (K) => mk(FIRST, { client: visitors(rate.scale(K)) }),
+      },
+      {
+        id: 'crash', level: 0, short: 'Lose a server',
+        title: 'What happens when a server crashes?',
+        intro: (K) => [
+          `Computers fail. Disks die, programs crash, someone trips over a cable. With servers running day and night, one of them will go down sooner or later. What matters is what your visitors see when it does.`,
+          `You have three servers and ${num(rate.crash(K))} visitors a second. Let's pull the plug on one. This is a real crash: the lab kills the server's process with no warning.`,
+        ],
+        tasks: [
+          { text: `Click the <b>App servers</b> and press <b>Crash one server</b>`, target: 'app', ctl: 'act.kill', hold: 3, test: (x) => dead(x) && x.M.viaLb && x.M.readOk > 0 },
+          { text: `Two servers are left, and they are struggling. Add a spare, so replies are fast even with one down`, target: 'app', ctl: 'set.n', hint: `Press + to add a fourth server. Leave the crashed one off.`, hold: 4,
+            test: (x) => dead(x) && x.M.usable >= 3 && x.M.reads >= 0.9 * rate.crash(Lab.K) && x.M.p99 < 100 },
+        ],
+        unlock: ['app:kill'],
+        gauges: ['errors', 'speed', 'busy'],
+        done: {
+          learned: [
+            `Look at the errors. The load balancer noticed the dead server straight away and sent everyone to the others. At most a handful of requests that were inside the crashed server at that moment were lost.`,
+            `But two servers could not carry the work of three, so replies got slow. That is why teams run <b>one more server than they need</b>. When one fails, nobody notices.`,
+          ],
+          words: [['Redundancy', 'Having a spare, so that one failure does not hurt.'], ['N+1', 'Running one more of something than you need.'], ['Failover', 'Moving work away from a part that failed, to one that works.']],
+          say: `I'd run N+1 app servers, so we can lose one at peak and still meet the latency goal.`,
+          yours: (K, R) => `When the server crashed, ${R.errors < 1 ? 'no visitor got an error' : `${num(R.errors)} request${Math.round(R.errors) === 1 ? '' : 's'} failed`}. The slowest replies went from ${ms(R.before)} to ${ms(R.worst)}, and back to ${ms(R.p99)} with a spare.`,
+        },
+        start: (K) => mk(SCALED, { client: visitors(rate.crash(K)), app: { n: 3 } }),
+      },
+    ],
+
+    // Missions still being rebuilt on the real system. They show in the list, not yet playable.
+    soon: [
+      { level: 1, short: 'Remember the answers', title: 'Why ask the database the same question twice?' },
+      { level: 1, short: 'Lose the cache', title: 'What if the cache disappears?' },
+      { level: 1, short: 'Count every click', title: 'How do you count every click without slowing anyone down?' },
+      { level: 1, short: 'Stop the spam', title: 'What if someone floods you with fake links?' },
+      { level: 2, short: 'Keep a copy', title: 'What if the database dies?' },
+      { level: 2, short: 'Switch by itself', title: 'It is 3 a.m. Who switches to the copy?' },
+      { level: 2, short: 'Split the data', title: "What if one database isn't big enough?" },
+      { level: 2, short: 'The big day', title: 'Can it survive the big day?' },
+    ],
+
+    free: {
+      intro: 'Every block and choice that runs for real so far is here. Build what you like and see how it holds up.',
+      promises: [
+        { text: 'Replies are fast', test: (x) => (!x.M.on ? 'idle' : x.M.p99 != null && x.M.p99 < 100 ? 'ok' : 'bad') },
+        { text: 'Nobody gets an error', test: (x) => (!x.M.on ? 'idle' : x.M.readErr + x.M.writeErr < 0.5 ? 'ok' : 'bad') },
+        { text: 'Everyone gets an answer', test: (x) => (!x.M.on ? 'idle' : x.M.waiting < 0.02 * x.M.reads ? 'ok' : 'bad') },
+        { text: 'Losing a server would hurt nobody', test: (x) => (!x.M.on ? 'idle' : x.M.viaLb && x.M.usable >= 2 && (x.M.cpu * x.M.usable) / (x.M.usable - 1) < 90 ? 'ok' : 'bad') },
+      ],
+      ideas: [
+        ['Two servers, pushed', 'Give the load balancer two servers and raise the visitors until the slowest replies pass 100 ms. Is it twice what one server could do?'],
+        ['A crash with no load balancer', 'Take the load balancer off the board, then crash a server. Who notices?'],
+        ['Too many servers', 'Add six servers. Do replies keep getting faster? Watch how busy each server is.'],
+      ],
+      presets: [
+        ['The smallest design', () => mk(FIRST, { client: visitors(rate.limit(Lab.K)) }, { at: SPREAD })],
+        ['A load balancer and three servers', () => mk(SCALED, { client: visitors(rate.scale(Lab.K)), app: { n: 3 } })],
+      ],
+    },
+  };
+})();

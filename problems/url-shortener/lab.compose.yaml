@@ -1,0 +1,120 @@
+# The link shortener's blocks, as real containers. The design lab's conductor
+# (lab/conductor) starts and stops these as you build your design on the board.
+# You never need to run this file yourself; it's here so you can see what runs.
+#
+# Every block is a service. Blocks that aren't on your board aren't running.
+name: lab-url-shortener
+
+# One app server. There are six of them below, app-1 to app-6: the board's
+# "How many servers" starts the first ones. Each answers to the name "app" too,
+# which is how the load balancer finds every server that is running.
+x-app: &app
+  build: ./apps/ruby
+  image: lab-url-shortener/app
+  environment:
+    DATABASE_URL: postgres://app:app@db:5432/shortener
+    READ_REPLICA_ENABLED: "false"
+    DB_SHARDS: "0"
+    PUMA_THREADS: "5"
+    DB_POOL: "5"
+    # Blocks you haven't added yet: no cache, no click queue, no spam limit.
+    CACHE_ENABLED: "false"
+    CLICKS_ENABLED: "false"
+    RATE_LIMIT_ENABLED: "false"
+    BASE_URL: http://localhost
+    PORT: "8000"
+  # The size of one server: a share of one of your computer's cores, so that each
+  # server is a fixed size and adding servers really adds room. The conductor picks
+  # it from how many cores your computer has.
+  # Counted in slices of 10 ms (cpu_period), not Docker's usual 100 ms: with a long
+  # slice, a server that uses up its share waits up to 50 ms for the next one, and
+  # that pause would show up in your measurements as if the app were slow.
+  cpu_period: 10000
+  cpu_quota: ${SERVER_CPU_QUOTA:-10000}   # in microseconds per 10 ms: 10000 is one core
+  mem_limit: 384m
+  read_only: true
+  tmpfs:
+    - /tmp:size=32m,mode=1777
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  networks:
+    default:
+      aliases: [app]
+  depends_on:
+    db:
+      condition: service_healthy
+  # Ready = Puma accepts connections. Opening a socket from bash costs almost
+  # nothing; starting Ruby for the check would take a real bite out of a small
+  # server's share every time. Every second while it starts, then every 10 s.
+  healthcheck:
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8000"]
+    start_period: 60s
+    start_interval: 1s
+    interval: 10s
+    timeout: 2s
+    retries: 3
+  restart: "no"
+
+services:
+  db:
+    image: postgres:17
+    container_name: lab-db
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: shortener
+      REPLICATION_PASSWORD: replicator   # used once a database copy joins
+    volumes:
+      - links:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro   # the tables, made on the first start
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d shortener"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+  app-1: { <<: *app, container_name: lab-app-1 }
+  app-2: { <<: *app, container_name: lab-app-2 }
+  app-3: { <<: *app, container_name: lab-app-3 }
+  app-4: { <<: *app, container_name: lab-app-4 }
+  app-5: { <<: *app, container_name: lab-app-5 }
+  app-6: { <<: *app, container_name: lab-app-6 }
+
+  lb:
+    image: nginx:1.30-alpine
+    container_name: lab-lb
+    volumes:
+      - ../../blocks/load-balancer/nginx.conf:/etc/nginx/nginx.conf:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/lb-health"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  # Not a block: where visitors enter, and where the lab measures what they see.
+  door:
+    image: nginx:1.30-alpine
+    container_name: lab-door
+    volumes:
+      - ../../blocks/front-door/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ../../lab/runtime:/lab/runtime
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/door-health"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  visitors:
+    image: grafana/k6:1.4.2
+    container_name: lab-visitors
+    command: ["run", "--quiet", "--no-summary", "--no-usage-report", "/blocks/visitors/visitors.js"]
+    environment:
+      RATE: ${RATE:-100}
+      TARGET: http://door
+    volumes:
+      - ../../blocks/visitors:/blocks/visitors:ro
+      - ../../lab/runtime:/lab/runtime:ro
+    restart: "no"
+
+volumes:
+  links:   # the database's files: your links survive a restart of the lab

@@ -1,0 +1,23 @@
+# The design lab: one container, the conductor, which serves the page at
+# http://localhost:4400 and builds your design out of real containers.
+# Start it with ./start; stop everything with ./stop.
+name: system-design-lab
+
+services:
+  conductor:
+    build: lab/conductor
+    image: system-design-lab/conductor
+    container_name: lab-conductor
+    ports:
+      - "127.0.0.1:${LAB_PORT:-4400}:4400"   # your computer only, not your network
+    environment:
+      LAB_ROOT: ${LAB_ROOT:?Start the lab with ./start}
+      LAB_PORT: ${LAB_PORT:-4400}
+    volumes:
+      # The conductor runs Docker for you, through Docker's socket.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # The repo, at the same path as on your computer. The blocks' files are
+      # mounted by path, and Docker reads those paths on your computer, not here.
+      - .:${LAB_ROOT}
+    working_dir: ${LAB_ROOT}
+    restart: unless-stopped
