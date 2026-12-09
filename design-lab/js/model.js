@@ -141,11 +141,11 @@
         D.flags.autoFailover = true;
         if (lost) D.flags.lostWrites = true;
         D.out.push({
-          label: `The watcher fenced ${Lab.nodeName(old)} and promoted ${Lab.nodeName(B0)}`,
+          label: 'The watchdog put the copy in charge',
           watch: lost
-            ? `${fmt(lost)} confirmed writes were only on the old primary: the standby was 5 s behind.` +
-              (c.app.codes === 'sequence' ? ' Its counter was behind too, so their codes now go to new links.' : '')
-            : 'The standby had every confirmed write: none lost. There is no standby now, until the old primary starts again.',
+            ? `${fmt(lost)} links that people were told were saved existed only on the old database: the copy was 5 seconds behind.` +
+              (c.app.codes === 'sequence' ? ' Its counter was behind too, so those codes now go to new links.' : '')
+            : 'The copy had every saved link, so nothing was lost. Start the old database again and it becomes the new copy.',
         });
       }
     } else D.missFor = 0;
@@ -153,9 +153,9 @@
       D.moveUntil = 0;
       const [share, secs] = c.db.router === 'ring' ? CAL.ringMove : CAL.moduloMove;
       D.flags.addedShard = true;
-      D.out.push({ label: `The fourth shard is in: ${share * 100}% of the links moved in ${secs} s`,
-        watch: c.db.router === 'ring' ? 'The ring moved only the new shard\'s share. 0 errors, every click counted once.'
-          : 'Modulo moved three times as many links as the ring would, half of them between the old shards.' });
+      D.out.push({ label: `The fourth shard has joined: ${share * 100}% of the links moved in ${secs} seconds`,
+        watch: c.db.router === 'ring' ? 'Only the links that belong on the new shard moved. Nobody saw an error.'
+          : 'Three times as many links moved as a hash ring would move, half of them between the old shards.' });
     }
     const moving = t < D.moveUntil;
 
@@ -192,11 +192,11 @@
     let cur = 'client', viaEdge = false;
     const pick = (from, list) => list.find((x) => has(x) && wired(from, x));
     let nxt = pick('client', ['edge', 'lb', 'app']);
-    if (!nxt) failAll('The client is not wired to anything: every request fails.');
+    if (!nxt) failAll('Visitors have nowhere to go, so every request fails.');
     if (nxt === 'edge') {
       const fl = flow('client', 'edge', r, w + f);
       viaEdge = true;
-      if (!D.up.edge) { fl.bad = true; failAll('The edge is down, and it is the only way in.'); }
+      if (!D.up.edge) { fl.bad = true; failAll('The edge is switched off, and it is the only way in. Nobody can reach your servers.'); }
       else {
         if (c.edge.limit && f > 0) { const pass = f * CAL.edgeFloodPass; M.refusedEdge = f - pass; f = pass; }
         const target = c.edge.cache ? (c.client.hot ? CAL.edgeHitHot : CAL.edgeHitEven) : 0;
@@ -207,13 +207,13 @@
         D.tot.hidden += M.edgeAnswered * dt;
       }
       cur = 'edge'; nxt = pick('edge', ['lb', 'app']);
-      if (!nxt && D.up.edge) failAll('The edge has nowhere to send what it does not answer.');
+      if (!nxt && D.up.edge) failAll('The edge has nowhere to send the visitors it cannot answer itself.');
     }
     if (nxt === 'lb') {
       const fl = flow(cur, 'lb', r, w + f);
-      if (!D.up.lb) { fl.bad = true; failAll('The load balancer is down: one nginx is a single point of failure.'); }
+      if (!D.up.lb) { fl.bad = true; failAll('The load balancer is switched off, and every visitor comes through it. Nobody can get in.'); }
       cur = 'lb'; nxt = pick('lb', ['app']);
-      if (!nxt && D.up.lb) failAll('The load balancer has no app to send requests to.');
+      if (!nxt && D.up.lb) failAll('The load balancer has no app server to send visitors to.');
     }
 
     // --- The apps ----------------------------------------------------------------
@@ -229,9 +229,9 @@
       const inFlow = flow(cur, 'app', r, w + f);
       if (!usable) {
         inFlow.bad = true;
-        failAll(viaLb ? 'No app instance is up.' : 'The client only knows instance 1, and it is down. A load balancer would try another.');
+        failAll(viaLb ? 'Every app server has crashed, so nobody gets an answer.' : 'Visitors only know the address of the first server, and it has crashed. A load balancer would send them to another one.');
       } else {
-        if (!viaLb && n > 1) notes.push(`Only 1 of ${n} app instances gets traffic: a client calls one address. Put a load balancer in front.`);
+        if (!viaLb && n > 1) notes.push(`Only 1 of your ${n} servers is getting visitors. Visitors know a single address, so they all arrive at the same server. A load balancer shares them out.`);
 
         // The cache: does a lookup answer, fail, or hold a thread?
         const cacheWired = has('cache') && wired('app', 'cache');
@@ -241,11 +241,11 @@
         let hold = 0, cacheAnswers = false, cacheErr = false;
         if (cs === 'up') cacheAnswers = true;
         else if (cs === 'down') {
-          if (!c.app.fallback) { cacheErr = true; if (on) notes.push('Redis is down and the app has no fallback: every read waits for Redis, then fails.'); }
+          if (!c.app.fallback) { cacheErr = true; if (on) notes.push('The cache is off and the app has no plan B. Every visitor waits for the cache, then gets an error.'); }
         } else if (cs === 'slow') {
           if (CAL.slowRedis <= timeout) {
             cacheAnswers = true; hold = CAL.slowRedis;
-            if (on) notes.push('Redis is slow, not down. No call fails within 0.5 s, so no breaker opens: each read holds a thread for 80 ms.');
+            if (on) notes.push('The cache is slow but still answering. The app waits up to half a second for it, so it never gives up, and every visitor waits too.');
           } else if (!c.app.fallback) { cacheErr = true; hold = timeout; }
           else if (D.breaker) cs = 'skipped';
           else {
@@ -254,7 +254,7 @@
               D.slowFor += dt;
               if (D.slowFor >= CAL.breakerAfter) {
                 D.breaker = true; D.flags.breakerOpened = true;
-                D.out.push({ label: 'The apps\' circuit breakers opened: they stopped calling Redis', watch: 'Reads go straight to Postgres until Redis is fast again.' });
+                D.out.push({ label: 'The servers gave up on the slow cache for now', watch: 'They ask the database directly until the cache is fast again. Engineers call this a circuit breaker.' });
               }
             }
           }
@@ -275,7 +275,7 @@
             D.tokens = Math.min(CAL.bucketBurst, D.tokens + CAL.bucketRefill * dt);
             const take = Math.min(f * dt, D.tokens);
             D.tokens -= take; fAcc = take / dt; fRef = f - fAcc;
-          } else if (f > 0) notes.push('The rate limiter keeps its buckets in Redis. It cannot use Redis now, so it lets every write through (it fails open).');
+          } else if (f > 0) notes.push('The spam limit keeps its counts in the cache. With the cache off it cannot count, so it lets everything through.');
         }
         M.refusedApp = fRef;
 
@@ -307,8 +307,8 @@
           missOk = misses * readFrac;
           M.readErr += misses - missOk;
           if (misses > 0 && readFrac < 1 && on) {
-            notes.push(sharded ? (dbWired ? 'A shard is down: cache misses for its codes get 503.' : 'The app is not wired to Postgres: a cache miss has nowhere to go.')
-              : 'No Postgres can answer a cache miss: those reads get 503.');
+            notes.push(sharded ? (dbWired ? 'One shard is off. Clicks on its links fail unless the cache still remembers them.' : 'The app cannot reach the database, so it cannot look up a link the cache has forgotten.')
+              : 'No database is running. Clicks only work for links the cache still remembers.');
           }
           // Postgres: is the node that answers the misses full?
           if (sharded) {
@@ -338,12 +338,12 @@
         M.writeErr += ws - wOk;
         M.floodStored = fs * writeFrac;
         if (ws > 0 && writeFrac < 1 && on) {
-          notes.push(sharded ? (dbWired ? `${k - shardsUp} of ${k} shards down: new links whose code lands there get 503.` : 'The app is not wired to Postgres: nowhere to store a link.')
-            : syncHang ? 'Sync replication with no standby in sync: every commit waits for a standby that is not there.'
-            : !has('db') ? 'There is no database: nowhere to store a link.'
-            : t < D.noPrimaryUntil ? 'Switching over: no primary for a moment.'
-            : !canUse(P) && ready(P) ? `The app is not wired to the primary (${Lab.nodeName(P)}): writes have nowhere to go.`
-            : 'No primary: writes get 503.');
+          notes.push(sharded ? (dbWired ? `${k - shardsUp} of your ${k} shards ${k - shardsUp === 1 ? 'is' : 'are'} off. New links that belong there cannot be saved.` : 'The app cannot reach the database, so new links have nowhere to go.')
+            : syncHang ? 'Every save waits for the copy to confirm it, and the copy is not answering. New links are stuck.'
+            : !has('db') ? 'There is no database, so new links have nowhere to go.'
+            : t < D.noPrimaryUntil ? 'The copy is taking over. For a moment no database is in charge, so new links wait.'
+            : !canUse(P) && ready(P) ? 'The app cannot reach the database that is in charge, so new links have nowhere to go.'
+            : 'No database is in charge right now, so new links cannot be saved.');
         }
 
         // Stuck commits hold their threads, so reads starve too.
@@ -352,7 +352,7 @@
           hang = true; D.flags.syncHang = true;
           const lostReads = (hits + missOk) * 0.5;
           hits *= 0.5; missOk *= 0.5; M.readErr += lostReads;
-          if (on) notes.push('The stuck writes hold every app thread, so about half the reads fail too.');
+          if (on) notes.push('New links are stuck waiting for the copy. They tie up the servers, so about half the visitors fail too.');
         }
         M.readOk += hits + missOk;
         M.writeOk += wOk;
@@ -425,8 +425,8 @@
       else M.tx[P] += M.commits;
     } else if (pipeline && D.up.worker && D.up.queue && D.backlog > 0 && on) {
       notes.push(moving ? 'Click counting is paused while links move to the new shard.'
-        : sharded ? 'A shard is down, so click counting has stopped on every shard: one stream for all.'
-        : 'The worker cannot reach a primary: clicks wait in the queue.');
+        : sharded ? 'One shard is off, so click counting has stopped everywhere. All clicks wait in one queue, and the counter will not skip ahead.'
+        : 'The click counter cannot reach the database, so clicks wait safely in the queue.');
     }
     M.backlog = D.backlog;
     if (watching) { const fw = flow('watcher', 'db', 0, 0, 1); if (!ready(P)) fw.bad = true; }
@@ -449,12 +449,12 @@
       else if (bad) st.failed += failed * dt;
       else if (st) {
         const secs = t - st.since;
-        if (on && secs >= 0.6) D.out.push({ label: `${word} were down for ${secs.toFixed(1)} s: ${fmt(st.failed)} got an error`, quiet: true });
+        if (on && secs >= 0.6) D.out.push({ label: `${word} failed for ${secs.toFixed(1)} seconds (${fmt(st.failed)} of them), then recovered`, quiet: true });
         D.down[key] = null;
       }
     };
-    watchOutage('w', M.writes, M.writeErr, 'Writes');
-    watchOutage('r', M.reads, M.readErr, 'Reads');
+    watchOutage('w', M.writes, M.writeErr, 'New links');
+    watchOutage('r', M.reads, M.readErr, 'Clicks');
     return M;
   };
 

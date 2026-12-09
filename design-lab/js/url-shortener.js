@@ -1,365 +1,473 @@
-// The URL shortener, as a scenario for the bench: its goals, what the lab measured
-// about each block, and the missions. A mission is one of the lab's questions:
-// build it, load it, break it, then compare with the real result. Every number
-// and every command comes from url-shortener/README.md and EXPERIMENTS.md.
+// The link shortener, as a course: twelve small missions that grow one design.
+// Each mission asks one question, adds one idea, and ends with what to take away.
+// The numbers quoted from "the real lab" come from url-shortener/README.md and
+// EXPERIMENTS.md.
 //
 // Another design problem is another file like this one (see ../README.md).
 (function () {
   const Lab = (window.Lab = window.Lab || {});
-  const D0 = Lab.design;
+  const mk = (nodes, cfg, extra) => Lab.design(Object.assign({ nodes, cfg }, extra));
 
-  // --- Starting benches, one per stretch of the story -------------------------------
-  const oneBox = (reads) => D0({ nodes: ['client', 'app', 'db'], edges: ['client>app', 'app>db'], cfg: { client: { reads: reads || 1000 } } });
-  const scaled = (reads, more) => D0(Object.assign({
-    nodes: ['client', 'lb', 'app', 'db'], edges: ['client>lb', 'lb>app', 'app>db'],
-    cfg: { client: { reads }, app: { n: 3 } },
-  }, more));
-  const cached = (reads, app, more) => D0(Object.assign({
-    nodes: ['client', 'lb', 'app', 'db', 'cache'], edges: ['client>lb', 'lb>app', 'app>db', 'app>cache'],
-    cfg: { client: { reads }, app: Object.assign({ n: 3 }, app) },
-  }, more));
-  const FIXED = { n: 3, fallback: true, redisTimeout: 50 };
-  const counted = (reads, app, db) => D0({
-    nodes: ['client', 'lb', 'app', 'db', 'cache', 'queue', 'worker'],
-    edges: ['client>lb', 'lb>app', 'app>db', 'app>cache', 'app>queue', 'queue>worker', 'worker>db'],
-    cfg: { client: { reads }, app: Object.assign({}, FIXED, { limiter: true }, app), db: db || {} },
-  });
-  const withStandby = (reads) => D0({
-    nodes: ['client', 'lb', 'app', 'db', 'cache', 'replica', 'queue', 'worker'],
-    edges: ['client>lb', 'lb>app', 'app>db', 'app>cache', 'db>replica', 'app>replica', 'app>queue', 'queue>worker', 'worker>db'],
-    cfg: { client: { reads }, app: Object.assign({}, FIXED, { limiter: true }) },
-  });
-  const full = () => D0({
-    nodes: ['client', 'edge', 'lb', 'app', 'db', 'cache', 'queue', 'worker'],
-    edges: ['client>edge', 'edge>lb', 'lb>app', 'app>db', 'app>cache', 'app>queue', 'queue>worker', 'worker>db'],
-    cfg: { client: { reads: 2000 }, app: Object.assign({}, FIXED, { limiter: true, codes: 'random' }), db: { shards: 3 } },
-  });
+  // --- The board at the start of each mission: the last one, plus what was learned. ---
+  const SPREAD = { client: [170, 190], app: [470, 178], db: [770, 190] }; // three blocks in a row
+  const FIRST = ['client', 'app', 'db'];
+  const SCALED = ['client', 'lb', 'app', 'db'];
+  const CACHED = SCALED.concat('cache');
+  const COUNTED = CACHED.concat('queue', 'worker');
+  const COPIED = COUNTED.concat('replica');
+  const GUARDED = COPIED.concat('watcher');
+  const app = (more) => Object.assign({ n: 4, redisTimeout: 50 }, more);
+  const SAFE = { fallback: true }, FAIR = { fallback: true, limiter: true };
+  const visitors = (reads) => ({ reads });
 
-  const path = (x) => (x.wired('client', 'edge') && x.has('edge') ? ['edge'] : []).concat(x.M.viaLb ? ['lb'] : []);
-  const dead = (x) => x.D.appUp.slice(0, x.c.app.n).some((u) => !u);
-  const standbyTx = (x) => x.M.tx[x.M.standby], primaryTx = (x) => x.M.tx[x.M.primary];
+  const dead = (x) => x.D.appUp.slice(0, x.c.app.n).some((up) => !up);
+  const shardsUp = (x) => x.D.shardUp.slice(0, x.c.db.shards).every(Boolean);
+  const share = (part, all) => (all > 0 ? part / all : 0);
+
+  const num = (v) => Math.round(v).toLocaleString('en-US');
+  const ms = (v) => (v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
+  const pct = (v) => `${v > 99.5 && v < 100 ? v.toFixed(1) : Math.round(v)}%`;
 
   Lab.SCENARIO = {
     id: 'url-shortener',
-    name: 'URL shortener',
-    brief: 'A Bitly-style link shortener: POST /shorten makes a short link, GET /{code} redirects, and every click is counted.',
-    numbers: [
-      ['4,000', 'reads a second'], ['12,000', 'at peak'], ['40', 'writes a second'], ['100 ms', 'p99 goal'],
-    ],
-    start: () => oneBox(1000),
-    presets: [
-      ['One box', 'A client, one app, one Postgres: where the lab began.', () => oneBox(1000)],
-      ['Scaled out, with a cache', 'A load balancer, 3 apps, Redis and Postgres.', () => cached(2000, FIXED)],
-      ['The lab as it runs now', 'The edge, 3 apps, Redis, 3 shards, and the click pipeline.', full],
-    ],
+    name: 'Build a link shortener',
+    levels: ['Make it work', 'Make it fast', 'Make it survive'],
 
-    // The requirements, as lights that follow the bench.
-    goals: [
-      { id: 'p99', text: 'p99 under 100 ms', test: (x) => (!x.M.on || x.M.p99 == null ? (x.M.on && x.M.readErr > 0 ? 'bad' : 'idle') : x.M.p99 < 100 ? 'ok' : 'bad') },
-      { id: 'errors', text: 'Errors under 1%', test: (x) => (!x.M.on ? 'idle' : (x.M.readErr + x.M.writeErr) / (x.M.reads + x.M.writes) < 0.01 ? 'ok' : 'bad') },
-      { id: 'clicks', text: 'Every click counted', test: (x) => (!x.M.on ? 'idle' : x.M.counting && x.M.edgeAnswered < 1 && x.M.dropped < 1 ? 'ok' : 'bad') },
-      { id: 'codes', text: 'Codes a stranger cannot walk', test: (x) => (x.c.app.codes === 'random' ? 'ok' : 'bad') },
-      { id: 'failover', text: 'A dead database does not stop writes', test: (x) => (!x.M.sharded && x.M.watching && x.M.repl && x.M.inSync ? 'ok' : 'bad') },
-    ],
-
-    // What the lab measured about each block.
-    facts: {
-      client: 'The mix is 100 reads per write. The estimate: 4,000 reads and 40 writes a second on average, 3 times that at peak.',
-      edge: 'About 75 µs of CPU per request. With hot traffic and its cache on, it answered 89.5% of the redirects, and hid as many clicks.',
-      lb: 'About 0.1 ms of CPU per request. With one app instance killed at 2,000 to 6,000 req/s, 0 requests failed: nginx retried them.',
-      app: 'One instance took about 3,300 reads/s. Three took about 6,000, not 9,900: they share the laptop\'s cores.',
-      cache: 'At 5,000 req/s it took Postgres from 77% to 6% CPU. A cached link takes 177 bytes.',
-      db: 'One Postgres took 9,300 single-row inserts a second on one connection, and 65,000 on 32. The estimate needs 40.',
-      replica: 'Cache off, 6,000 req/s: it took the primary from 64% to 2% CPU. While it kept up, a failover lost 0 of 34,072 confirmed writes.',
-      queue: 'A click event is 14 bytes. Killed for 10 s: 30,052 clicks were dropped at the door, and 0 of the queued ones were lost.',
-      worker: 'About 90,000 clicks took 116 commits when it waited 0.5 s for fuller batches, and 52,230 when it did not.',
-      watcher: '3 missed checks: no primary for 3.25 s. 1 missed check: 1.2 s, but it also killed a primary that only hung for 2 s.',
+    // The numbers under the board. Each mission shows the three that matter to it.
+    // verdict: how the number is doing, as a tone and a word.
+    gauges: {
+      speed: {
+        label: 'Slowest replies', value: (x) => (x.M.on ? x.M.p99 : null), show: ms, goal: 100,
+        help: 'How long the unluckiest 1 in 100 visitors waits for a reply. Engineers call it p99 latency. The goal here is under 100 ms, a tenth of a second.',
+        verdict: (v, x) => (!x.M.on ? ['', 'paused'] : v == null ? ['bad', 'nobody gets a reply'] : v < 100 ? ['good', 'fast'] : ['bad', 'too slow']),
+      },
+      busy: {
+        label: 'How busy each server is', value: (x) => x.M.cpu, show: pct, max: 100,
+        help: 'How much of its time a server spends working. Near 100% it has no room left, and visitors start waiting in line.',
+        verdict: (v) => (v < 75 ? ['good', 'room to spare'] : v < 97 ? ['warn', 'working hard'] : ['bad', 'maxed out']),
+      },
+      answered: {
+        label: 'Visitors answered', value: (x) => (x.M.on ? 100 * share(x.M.readOk + x.M.writeOk, x.M.reads + x.M.writes) : null), show: pct, max: 100,
+        help: 'Out of everyone who asked, how many got a proper reply in time.',
+        verdict: (v, x) => (!x.M.on ? ['', 'paused'] : v >= 99.5 ? ['good', 'everyone'] : v >= 90 ? ['warn', 'some are left waiting'] : ['bad', 'many are left waiting']),
+      },
+      errors: {
+        label: 'Errors a second', value: (x) => x.M.readErr + x.M.writeErr, show: num,
+        help: 'Visitors who got an error page instead of what they asked for.',
+        verdict: (v) => (v < 0.5 ? ['good', 'none'] : ['bad', 'visitors see error pages']),
+      },
+      memory: {
+        label: 'Answered from memory', value: (x) => (x.M.hit == null ? null : x.M.hit * 100), show: pct, max: 100,
+        help: 'The share of lookups the cache answered by itself, without asking the database. Engineers call it the cache hit rate.',
+        verdict: (v, x) => (v == null ? ['', 'no cache in use'] : x.M.cacheState !== 'up' ? ['bad', 'the cache is off'] : v > 90 ? ['good', 'nearly everything'] : ['', 'the cache is filling up']),
+      },
+      dbwork: {
+        label: 'Database lookups a second', value: (x) => x.M.tx.db + x.M.tx.replica + x.M.tx.shards.reduce((a, v) => a + v, 0), show: num,
+        help: 'How many questions the database answers every second. The fewer, the more room it has left.',
+        verdict: () => ['', ''],
+      },
+      waiting: {
+        label: 'Clicks waiting to be counted', value: (x) => x.M.backlog, show: num,
+        help: 'Notes sitting in the click queue. They are safe there until the click counter gets to them.',
+        verdict: (v, x) => (!x.has('queue') ? ['', 'no queue yet'] : v < 3000 ? ['good', 'all caught up'] : ['warn', 'piling up']),
+      },
+      counted: {
+        label: 'Clicks counted so far', value: (x) => x.D.tot.counted, show: num,
+        help: 'Clicks the click counter has added to the database since this mission started.',
+        verdict: (v, x) => (x.M.counting ? ['good', 'counting'] : ['', 'nobody is counting']),
+      },
+      junk: {
+        label: 'Fake links saved', value: (x) => x.D.tot.junk, show: num,
+        help: 'Junk the spammer managed to store in your database. It stays there until someone cleans it up.',
+        verdict: (v) => (v < 1 ? ['good', 'none'] : ['bad', 'junk in the database']),
+      },
+      blocked: {
+        label: 'Fake links turned away a second', value: (x) => x.M.refusedApp + x.M.refusedEdge, show: num,
+        help: 'Requests refused at the door because one person sent too many.',
+        verdict: (v, x) => (x.M.flood > 0 && v < 1 ? ['bad', 'nothing stops the spam'] : ['', '']),
+      },
+      clicksok: {
+        label: 'Clicks that work', value: (x) => (x.M.on ? 100 * share(x.M.readOk, x.M.reads) : null), show: pct, max: 100,
+        help: 'Out of everyone clicking a short link, how many land on the right page.',
+        verdict: (v, x) => (!x.M.on ? ['', 'paused'] : v >= 99.5 ? ['good', 'all of them'] : ['bad', 'some clicks fail']),
+      },
+      newfail: {
+        label: 'New links failing a second', value: (x) => x.M.writeErr, show: num,
+        help: 'People who tried to create a link and got an error.',
+        verdict: (v) => (v < 0.5 ? ['good', 'none'] : ['bad', 'people cannot create links']),
+      },
     },
+    freeGauges: ['speed', 'errors', 'busy', 'memory', 'dbwork', 'waiting'],
 
-    // Gaps in a design, said plainly. Shown when nothing is selected.
-    lint: function (x) {
-      const { c, has, wired } = x, out = [];
-      const cacheUsed = has('cache') && wired('app', 'cache') && c.cache.on;
-      if (!cacheUsed) out.push('No cache: every read goes to Postgres.');
-      if (c.app.n === 1) out.push('One app instance: when it dies, everything stops.');
-      if (cacheUsed && !c.app.fallback) out.push('The app has no fallback: when Redis stops, every read fails.');
-      if (cacheUsed && c.app.redisTimeout === 500) out.push('The app waits up to 0.5 s for Redis: a slow Redis will hold every thread.');
-      if (!c.app.limiter && !(has('edge') && wired('client', 'edge') && c.edge.limit)) out.push('No rate limit: one client can flood POST /shorten.');
-      if (!(has('queue') && has('worker') && wired('app', 'queue') && wired('queue', 'worker') && wired('worker', 'db'))) out.push('Nothing counts the clicks. The requirements ask for a count per link.');
-      if (has('edge') && wired('client', 'edge') && c.edge.cache) out.push('The edge caches redirects: a cached redirect hides its click.');
-      if (c.app.codes !== 'random') out.push(c.app.codes === 'snowflake' ? 'Snowflake ids: 10 characters, and guessable by someone who knows the layout.' : 'Codes come in order: a stranger can walk from one link to the next.');
-      if (has('db') && c.db.shards > 1) out.push('The lab\'s shards have no standby yet: a dead shard takes its codes\' writes with it.');
-      else if (has('db') && !(has('replica') && wired('db', 'replica'))) out.push('One Postgres and no standby: when it dies, writes stop until someone starts it.');
-      else if (has('replica') && !(has('watcher') && wired('watcher', 'db'))) out.push('A standby but no watcher: a failover needs a person.');
-      if (has('replica') && wired('db', 'replica') && !wired('app', 'replica')) out.push('The app is not wired to the standby: it cannot read from it, or find it after a failover.');
-      if (has('replica') && !wired('db', 'replica')) out.push('The standby follows nobody. Wire Postgres to it, so it copies the links.');
-      return out;
+    // Friendly names for what you can do to a block, and what to look for after. Keyed by block:action.
+    actions: {
+      'app:kill': ['Crash one server', 'The load balancer sends visitors to the servers that are left. Watch how busy they get.'],
+      'app:start': ['Start the crashed server', 'The load balancer finds it again within a few seconds.'],
+      'app:scan': ['Guess nearby links', 'A stranger tries the 1,000 codes next to one they know. How many real links they find depends on how codes are made.'],
+      'cache:stop': ['Switch it off', 'With a plan B, visitors notice nothing. Without one, every visitor gets an error.'],
+      'cache:start': ['Switch it back on', 'It comes back empty, and fills up again as visitors arrive.'],
+      'cache:slow': ['Make it slow', 'Every answer now takes 80 ms. A slow part can hurt more than a dead one.'],
+      'cache:unslow': ['Make it fast again', 'Lookups go back to the cache.'],
+      'cache:flush': ['Empty it', 'The database takes over while the cache fills up again.'],
+      'cache:warm': ['Fill it up', 'Puts every link in the cache, so it starts full.'],
+      'db:kill': ['Crash it', 'With a watchdog, the copy takes over in about 3 seconds. Without one, new links fail until you start it again.'],
+      'db:restart': ['Restart it', 'About a second with no database in charge. A few new links fail, then everything reconnects.'],
+      'db:switchover': ['Swap roles on purpose', 'A planned swap: the copy takes charge in under a second, and nothing is lost.'],
+      'db:start': ['Start it again', 'If the copy took over while it was away, it comes back as the new copy.'],
+      'db:stop': ['Switch the copy off', 'Lookups move to the main database. Nobody sees an error.'],
+      'db:lag': ['Hold it 5 seconds behind', 'Visitors notice nothing. Now crash the main database and see what is missing.'],
+      'db:unlag': ['Let it catch up', 'The copy is up to date again.'],
+      'db:stop:': ['Switch off shard', 'New links that belong on this shard fail: about 1 in 3. Everything else carries on.'],
+      'db:start:': ['Switch on shard', 'New links work again at once.'],
+      'db:addshard': ['Add a fourth shard', null],
+      'queue:stop': ['Crash the queue', 'Visitors are still sent on their way. Clicks made now are not counted.'],
+      'queue:start': ['Start the queue', 'It still has everything that was waiting before the crash.'],
+      'worker:stop': ['Switch it off', 'Visitors notice nothing. Their clicks pile up in the queue.'],
+      'worker:start': ['Switch it back on', 'It works through everything that waited, very quickly.'],
+      'watcher:stop': ['Switch it off', 'Nobody is watching the database now. If it dies, it stays dead until someone starts it.'],
+      'watcher:start': ['Switch it back on', 'It checks the database every second again.'],
+      'edge:stop': ['Switch it off', 'Every visitor fails. The edge is the only way in.'],
+      'edge:start': ['Switch it back on', 'Visitors get through again at once.'],
+      'lb:stop': ['Switch it off', 'Every visitor fails. One load balancer is itself a part with no spare.'],
+      'lb:start': ['Switch it back on', 'Visitors get through again at once.'],
     },
-
-    chapters: ['Weekends 1 and 2: scale it, measure it, break it', 'Weekend 3: clicks and the edge', 'Weekend 4: scale the data', 'Past the laptop'],
 
     missions: [
       {
-        id: 'one-box', chapter: 0, title: 'One box',
-        question: 'How many reads per second can one app instance serve?',
-        steps: ['The simplest design that works is on the bench: a client, one app, one Postgres.',
-          'Raise Reads per second, a step at a time.',
-          'The ceiling is where p99 passes 100 ms. Look at the errors when you get there.'],
-        checks: [
-          { text: '1,000 reads/s or more, p99 under 100 ms', hold: 3, test: (x) => x.M.readOk >= 990 && x.M.p99 < 100 },
-          { text: 'Find the ceiling: one instance, p99 over 100 ms', hold: 2, test: (x) => x.M.usable === 1 && x.M.p99 > 100 && x.M.readErr === 0 },
+        id: 'hello', level: 0, short: 'Meet your system',
+        title: 'What happens when someone clicks a short link?',
+        intro: [
+          `Welcome! You are going to build a link shortener like Bitly, one small piece at a time. It turns a long web address into a short one, and sends anyone who clicks the short one to the right page.`,
+          `On the board is the smallest design that can work. <b>Visitors</b> send requests. An <b>app server</b> answers them. A <b>database</b> remembers every link.`,
+          `You don't need to know any of this yet. Just try things. Nothing here can break for real.`,
         ],
-        measured: 'About 3,300 reads/s. At 3,500, p99 was 111 ms. Postgres never passed 24% CPU: the app\'s one core is the limit. Past the ceiling nothing errors. Requests queue, and latency explodes.',
-        say: 'The app\'s CPU limits the reads, not the database. More reads need more app instances first.',
-        rerun: 'RUBY_REPLICAS=1 CACHE_ENABLED=false docker compose up -d   # then: ./scripts/ceiling.sh',
-        section: 'Baseline: 1 Ruby instance (1 vCPU), no cache',
-        setup: () => oneBox(1000),
+        tasks: [
+          { text: `Press <b>Send visitors</b> and watch the dots travel`, target: 'run', hint: `The button is just above the board.`, test: (x) => x.M.on },
+          { text: `Click the <b>App server</b> on the board to see what it does`, target: 'app', test: (x) => x.ui.seen.app },
+          { text: `Now click the <b>Database</b>`, target: 'db', test: (x) => x.ui.seen.db },
+        ],
+        gauges: ['answered', 'speed', 'busy'],
+        done: {
+          learned: [
+            `Every dot is one request. A blue dot is a visitor clicking a link: the app looks up where it leads and sends them on. An orange dot is someone creating a new link, which the database saves.`,
+            `For every new link there are about 100 clicks. A system like this is called <b>read-heavy</b>: it mostly looks things up. That one fact shapes every choice you are about to make.`,
+          ],
+          words: [['Request', 'One visitor asking your system for something.'], ['Server', 'A computer running your program, waiting for requests.'], ['Read-heavy', 'Looking things up far more often than saving new things.']],
+          say: `A link shortener is read-heavy: about 100 redirects for every new link. So I'll design for fast reads first.`,
+          lab: `The lab sends 100 reads for every write. It plans for 4,000 reads and 40 writes a second on a normal day.`,
+        },
+        start: () => mk(FIRST, { client: visitors(1000) }, { at: SPREAD, run: false }),
       },
       {
-        id: 'scale-out', chapter: 0, title: 'Scale out',
-        question: 'Do 3 app instances serve 3 times the reads?',
-        steps: ['Set the app to 3 instances: select it, or drop two more App servers on it.',
-          'Look at the three meters. Only one moves: a client calls one address.',
-          'Drop a Load balancer on the wire between the client and the app.',
-          'Raise the reads until p99 passes 100 ms again.'],
-        checks: [
-          { text: '3 instances behind a load balancer', test: (x) => x.c.app.n >= 3 && x.M.viaLb },
-          { text: '5,000 reads/s answered, p99 under 100 ms', hold: 3, test: (x) => x.M.viaLb && x.M.readOk >= 4950 && x.M.p99 < 100 },
-          { text: 'Find the new ceiling with 3 instances', hold: 2, test: (x) => x.M.viaLb && x.M.usable === 3 && x.M.p99 > 100 },
+        id: 'limit', level: 0, short: 'Find the limit',
+        title: 'How many visitors can one server handle?',
+        intro: [
+          `Right now 1,000 visitors arrive every second, and one server keeps up easily. But how far can it go? The only way to know is to push it.`,
+          `Keep an eye on <b>Slowest replies</b> under the board. It shows how long the unluckiest visitors wait. You want it under 100 milliseconds, which is a tenth of a second.`,
         ],
-        measured: 'About 6,000 reads/s: 1.8 times one instance, not 3 times. The instances share the laptop\'s cores, so each request cost more CPU: 273 µs alone, about 460 µs with three. In the cloud this is a noisy neighbour.',
-        say: 'Stateless apps scale out behind a load balancer. Measure the gain: it is rarely the full multiple.',
-        rerun: './scripts/ceiling.sh   # and ./scripts/cpu-per-request.sh',
-        section: 'Scale out: 3 Ruby instances (1 vCPU each), no cache',
-        setup: () => oneBox(2000),
+        tasks: [
+          { text: `Drag the <b>Visitors</b> slider up to 2,000 a second`, target: 'rate', hint: `The slider is above the board. You can also click it and use the arrow keys.`, test: (x) => x.M.reads >= 2000 },
+          { text: `Keep going until <b>Slowest replies</b> goes over 100 ms`, target: 'rate', hint: `It happens somewhere past 3,000 visitors a second.`, hold: 2, test: (x) => x.M.usable === 1 && x.M.p99 > 100 },
+        ],
+        gauges: ['speed', 'busy', 'answered'],
+        done: {
+          learned: [
+            `You found the limit. Up to about 3,000 visitors a second, replies come back in a few milliseconds. A little past that, the server is busy all the time, requests start waiting in line, and the wait grows very quickly.`,
+            `Notice what was fine the whole time: the database. The part that runs out first is called the <b>bottleneck</b>. Here it is the app server, so that is the part to fix.`,
+          ],
+          words: [['Latency', 'How long a visitor waits for a reply.'], ['p99', 'The wait of the slowest 1 in 100 visitors. Averages hide the unlucky ones, so engineers watch this instead.'], ['Bottleneck', 'The one part that runs out first and holds everything else back.']],
+          say: `Before adding anything, I'd load test one server to find where it tops out and which part is the bottleneck.`,
+          lab: `One Ruby server took about 3,300 reads a second before its replies got slow.`,
+        },
+        start: () => mk(FIRST, { client: visitors(1000) }, { at: SPREAD }),
       },
       {
-        id: 'kill-app', chapter: 0, title: 'Kill an instance',
-        question: 'How many requests fail when an app instance dies?',
-        steps: ['With 2,000 reads/s running, select the app and kill one instance.',
-          'Watch the errors. nginx retries a failed request on another instance.',
-          'Start it again. Then raise the load to 6,000 and kill one again.'],
-        checks: [
-          { text: 'One instance dead at 2,000 reads/s or more: 0 errors', hold: 4, test: (x) => x.M.viaLb && dead(x) && x.M.reads >= 2000 && x.M.readErr === 0 && x.M.usable > 0 },
-          { text: 'See the survivors overload: one dead, p99 over 100 ms', hold: 2, test: (x) => x.M.viaLb && dead(x) && x.M.usable > 0 && x.M.p99 > 100 },
+        id: 'scale', level: 0, short: 'Add more servers',
+        title: 'One server is full. Now what?',
+        intro: [
+          `Good news: people love your link shortener. 4,000 visitors a second now. Bad news: look at the board. One server can't keep up, and replies take over a second.`,
+          `You could buy one bigger computer. But big computers get expensive fast, and there is always a biggest one. The usual answer is to add <b>more servers</b> and share the visitors between them.`,
+          `Sharing needs someone at the door. That is the <b>load balancer</b>. Every visitor arrives there, and it passes each one to a server that is free, like a host seating guests at a restaurant.`,
         ],
-        measured: '0 requests failed at 2,000, 5,000 or 6,000 req/s. At 6,000 the two survivors overloaded (87% CPU each before): p99 was 1.3 s until the third came back.',
-        say: 'Plan for N+1. Each of 3 instances must stay under about 67% at peak, so that two can carry the load.',
-        rerun: './scripts/experiment.sh kill-app   # then: RATE=6000 ./scripts/experiment.sh kill-app',
-        section: 'Break it: kill one app instance',
-        setup: () => scaled(2000),
+        tasks: [
+          { text: `Add the <b>Load balancer</b> to the board`, target: 'tray:lb', hint: `Drag it from "Add to your design" onto the board, or just click it.`, test: (x) => x.has('lb') && x.M.viaLb },
+          { text: `Click the <b>App server</b> and add servers until replies are fast again`, target: 'app', ctl: 'set.n', hint: `Press + next to "How many servers". Two should be enough.`, hold: 3,
+            test: (x) => x.c.app.n >= 2 && x.M.viaLb && x.M.reads >= 4000 && x.M.p99 < 100 },
+        ],
+        adds: ['lb'], unlock: ['app.n'],
+        gauges: ['speed', 'busy', 'answered'],
+        done: {
+          learned: [
+            `That is <b>scaling out</b>: more servers side by side, with a load balancer in front. It works because the app servers keep nothing to themselves. Every link lives in the database, so any server can answer any visitor.`,
+            `One honest surprise from the real lab: three servers did not handle three times as much as one. They shared a laptop and got in each other's way. More servers help, but always measure how much.`,
+          ],
+          words: [['Scaling out', 'Adding more servers side by side. Also called horizontal scaling.'], ['Load balancer', 'The front door that shares visitors between servers.'], ['Stateless', 'A server that keeps nothing to itself between requests, so any server can take any request.']],
+          say: `The app servers are stateless, so I can scale them out behind a load balancer.`,
+          lab: `One server took 3,300 reads a second. Three took 6,000, not 9,900, because they shared one laptop.`,
+        },
+        start: () => mk(FIRST, { client: visitors(4000) }),
       },
       {
-        id: 'cache', chapter: 0, title: 'Add a cache',
-        question: 'What does Redis buy us?',
-        steps: ['Drag a Redis cache onto the bench, then wire the app to it: drag from the dot on the app\'s right edge.',
-          'Watch Postgres transactions fall while the cache fills.',
-          'Warm cache reads every code once, if you do not want to wait.'],
-        checks: [
-          { text: 'The app looks in Redis first', test: (x) => x.M.cacheState === 'up' },
-          { text: 'Hit rate over 90% at 5,000 reads/s', hold: 3, test: (x) => x.M.hit > 0.9 && x.M.reads >= 5000 },
-          { text: 'Postgres answers under 600 reads a second', hold: 2, test: (x) => x.M.hit > 0.5 && x.M.reads >= 5000 && x.M.misses < 600 },
+        id: 'crash', level: 0, short: 'Lose a server',
+        title: 'What happens when a server crashes?',
+        intro: [
+          `Computers fail. Disks die, programs crash, someone trips over a cable. With servers running day and night, one of them will go down sooner or later. What matters is what your visitors see when it does.`,
+          `You have three servers and 5,500 visitors a second. Let's pull the plug on one.`,
         ],
-        measured: 'At 5,000 req/s the cache took Postgres from 77% to 6% CPU. The ceiling did not move: the app is still the limit.',
-        say: 'Cache-aside: read Redis first, and fill it from Postgres after a miss. It protects the database. It does not make the app faster.',
-        rerun: 'RATE=5000 READ_REPLICA_ENABLED=false CACHE_ENABLED=false ./scripts/experiment.sh none   # then with the cache on',
-        section: 'Cache-aside: 3 Ruby instances, cache off vs. on',
-        setup: () => scaled(5000),
+        tasks: [
+          { text: `Click the <b>App servers</b> and press <b>Crash one server</b>`, target: 'app', ctl: 'act.kill', hold: 2, test: (x) => dead(x) && x.M.viaLb && x.M.readErr === 0 },
+          { text: `Two servers are left, and they are struggling. Add a spare, so replies are fast even with one down`, target: 'app', ctl: 'set.n', hint: `Press + to add a fourth server. Leave the crashed one off.`, hold: 3,
+            test: (x) => dead(x) && x.M.usable >= 3 && x.M.reads >= 5000 && x.M.p99 < 100 },
+        ],
+        unlock: ['app:kill'],
+        gauges: ['errors', 'speed', 'busy'],
+        done: {
+          learned: [
+            `Did you see the errors? There were none. The load balancer noticed the dead server within moments and sent everyone to the other two. Nobody got an error page.`,
+            `But two servers could not carry the work of three, so replies got slow. That is why teams run <b>one more server than they need</b>. When one fails, nobody notices.`,
+          ],
+          words: [['Redundancy', 'Having a spare, so that one failure does not hurt.'], ['N+1', 'Running one more of something than you need.'], ['Health check', 'How a load balancer notices that a server has stopped answering.']],
+          say: `I'd run N+1 app servers, so we can lose one at peak and still meet the latency goal.`,
+          lab: `With one of three servers killed at 6,000 reads a second, nobody got an error, but p99 went from 93 ms to 1.3 seconds.`,
+        },
+        start: () => mk(SCALED, { client: visitors(5500), app: { n: 3 } }),
       },
       {
-        id: 'stop-redis', chapter: 0, title: 'Stop Redis',
-        question: 'Redis stops. Does the app fall back to Postgres, or fall over?',
-        steps: ['With the load running, select Redis and stop it. Watch the errors.',
-          'Start Redis. Then select the app, and set If Redis does not answer to read Postgres.',
-          'Stop Redis again.',
-          'Start it once more: it comes back empty.'],
-        checks: [
-          { text: 'See it fall over: Redis down, reads failing', hold: 1, test: (x) => x.M.cacheState === 'down' && x.M.readErr > 100 },
-          { text: 'Fix it: Redis down for 5 s, 0 errors', hold: 5, test: (x) => x.M.cacheState === 'down' && x.c.app.fallback && x.M.reads >= 1000 && x.M.readErr === 0 },
-          { text: 'Redis is back, and the hit rate climbs from 0', hold: 1, test: (x) => x.D.flags.cacheRestarted && x.c.app.fallback && x.M.cacheState === 'up' && x.M.hit > 0.01 },
+        id: 'cache', level: 1, short: 'Remember the answers',
+        title: 'Why ask the database the same question twice?',
+        intro: [
+          `Look at the database. It answers about 4,000 lookups every second, and they are the same questions over and over. Where a link leads almost never changes.`,
+          `A <b>cache</b> is a small, very fast memory that sits beside the app. The app checks the cache first. Only when the answer isn't there does it ask the database, and then it leaves the answer in the cache for next time.`,
+          `It is like keeping the phone numbers you call most on a sticky note, so you don't open the phone book each time.`,
         ],
-        measured: 'Before the fix every read failed, and p99 was 3 s. After it: 0 errors, and Postgres took about 2,000 reads a second while Redis was down. Redis came back empty: 0.94% hits 10 s later.',
-        say: 'A cache must be optional. On a cache error, read the database, and stop asking the cache for a while (a circuit breaker).',
-        rerun: 'DB_SHARDS=0 ./scripts/experiment.sh stop-redis',
-        section: 'Break it: stop Redis mid-test',
-        setup: () => cached(2000, { n: 3 }),
+        tasks: [
+          { text: `Add the <b>Cache</b> to the board`, target: 'tray:cache', hint: `Drag it from "Add to your design" onto the board, or just click it.`, test: (x) => x.M.cacheState === 'up' },
+          { text: `Watch <b>Answered from memory</b> climb past 50%. The cache starts empty and learns as visitors arrive`, hint: `This one only takes patience, about 20 seconds. Watch the database lookups fall at the same time.`, test: (x) => x.M.hit > 0.5 },
+        ],
+        adds: ['cache'],
+        gauges: ['memory', 'dbwork', 'speed'],
+        done: {
+          learned: [
+            `The cache keeps filling until almost every click is answered from memory, and the database has next to nothing to do. That matters, because the database is the hardest part of a system to make bigger.`,
+            `One thing to remember: the cache made the database's job easier. The app servers still handle every visitor, so the cache did not let them serve more people.`,
+          ],
+          words: [['Cache', 'A fast memory for answers you have already looked up.'], ['Cache hit', 'The answer was in the cache.'], ['Cache miss', 'It wasn\'t, so the app asked the database and saved the answer.'], ['Cache-aside', 'This whole pattern: check the cache, fall back to the database, then fill the cache.']],
+          say: `Reads go through a cache-aside layer. A link almost never changes, so the hit rate will be very high and the database stays quiet.`,
+          lab: `At 5,000 requests a second, the cache took Postgres from 77% busy to 6%. A cached link takes 177 bytes.`,
+        },
+        start: () => mk(SCALED, { client: visitors(4000), app: app() }),
+      },
+      {
+        id: 'cache-down', level: 1, short: 'Lose the cache',
+        title: 'What if the cache disappears?',
+        intro: [
+          `The cache does nearly all the lookups now. That feels great, and it is also a trap: you have started to depend on it.`,
+          `A cache keeps everything in memory. When it restarts, it comes back empty. And like any computer, it can crash. Let's see what your visitors get when it does.`,
+        ],
+        tasks: [
+          { text: `Click the <b>Cache</b> and press <b>Switch it off</b>`, target: 'cache', ctl: 'act.stop', hold: 1, test: (x) => x.M.cacheState === 'down' && x.M.readErr > 100 },
+          { text: `Every visitor is getting an error. Click the <b>App servers</b> and choose <b>Ask the database instead</b>`, target: 'app', ctl: 'set.fallback', hold: 3,
+            test: (x) => x.c.app.fallback && x.M.cacheState === 'down' && x.M.readErr === 0 },
+          { text: `Switch the <b>Cache</b> back on, and watch it fill up again`, target: 'cache', ctl: 'act.start', test: (x) => x.M.cacheState === 'up' && x.M.hit > 0.01 },
+        ],
+        unlock: ['cache:stop', 'app.fallback'], warm: true,
+        gauges: ['errors', 'memory', 'dbwork'],
+        done: {
+          learned: [
+            `With no plan B, losing the cache took the whole site down, even though every link was safe in the database the whole time.`,
+            `With a plan B, the app simply asks the database. That is slower, but nobody sees an error. A cache should make things faster. It should never be something you can't live without.`,
+          ],
+          words: [['Fallback', 'What a program does when the thing it wanted is not available.'], ['Circuit breaker', 'After a few failures, stop asking the broken part for a while, instead of waiting on it every time.'], ['Cold cache', 'A cache that has just started and is still empty.']],
+          say: `The cache is an optimization, not a dependency. On a cache error we fall back to the database, with a circuit breaker so we don't keep waiting on a dead cache.`,
+          lab: `Before the fix, stopping Redis failed every read, and p99 hit 3 seconds. After it there were no errors, and Postgres took about 2,000 reads a second on its own.`,
+        },
+        start: () => mk(CACHED, { client: visitors(4000), app: app() }),
+      },
+      {
+        id: 'clicks', level: 1, short: 'Count the clicks',
+        title: 'How do you count every click without slowing anyone down?',
+        intro: [
+          `Your users want to know how often their link gets clicked. The simple way is to add 1 in the database on every click. But then every visitor waits while the database saves something, and saving is the slow part.`,
+          `A better way: write a quick note that says "count this click", drop it in a <b>queue</b>, and send the visitor on their way. A separate <b>click counter</b> works through the notes in the background, many at a time.`,
+        ],
+        tasks: [
+          { text: `Add the <b>Click queue</b>`, target: 'tray:queue', test: (x) => x.has('queue') && x.wired('app', 'queue') },
+          { text: `Add the <b>Click counter</b>`, target: 'tray:worker', hold: 2, test: (x) => x.M.counting && x.M.counted > 0.8 * x.M.redirects },
+          { text: `Click the <b>Click counter</b> and press <b>Switch it off</b>. Watch the clicks wait safely in the queue`, target: 'worker', ctl: 'act.stop', test: (x) => !x.D.up.worker && x.M.backlog > 5000 && x.M.readErr === 0 },
+          { text: `Switch it back on, and watch it catch up`, target: 'worker', ctl: 'act.start', hold: 1, test: (x) => x.D.up.worker && x.M.counting && x.M.backlog < 3000 && x.D.tot.counted > 5000 },
+        ],
+        adds: ['queue', 'worker'], unlock: ['worker:stop'], warm: true,
+        gauges: ['waiting', 'counted', 'speed'],
+        done: {
+          learned: [
+            `While the counter was off, visitors noticed nothing. Their clicks waited in the queue. When the counter came back, it worked through thousands in about a second, and not one click was lost.`,
+            `This idea shows up everywhere: do the urgent part now, and put the rest in a queue for later. Sending emails, resizing photos, counting clicks.`,
+          ],
+          words: [['Queue', 'A waiting line for jobs that can be done a little later.'], ['Asynchronous', 'Done in the background, so the visitor does not wait for it.'], ['Batching', 'Doing many small jobs in one go, which is much cheaper than one at a time.']],
+          say: `Click counting is asynchronous. The redirect only puts an event on a queue, and a worker batches the counts into the database.`,
+          lab: `With the worker off for 30 seconds, 53,065 clicks waited in the queue. Once it was back, it caught up in 0.94 seconds.`,
+        },
+        start: () => mk(CACHED, { client: visitors(4000), app: app(SAFE) }),
+      },
+      {
+        id: 'flood', level: 1, short: 'Stop a spammer',
+        title: 'What if someone floods you with fake links?',
+        intro: [
+          `Not every visitor is friendly. Sooner or later someone writes a small program that creates thousands of fake links a second. Maybe to cause trouble, maybe by accident.`,
+          `Creating a link is the expensive kind of request: it has to be saved for good. A flood of them slows the site down for everyone and fills your database with junk.`,
+        ],
+        tasks: [
+          { text: `Click the <b>Visitors</b> and start a spammer: <b>3,000 a second</b>`, target: 'client', ctl: 'set.flood', hold: 2, test: (x) => x.M.flood > 0 && x.M.floodStored > 1000 && x.M.p99 > 100 },
+          { text: `Click the <b>App servers</b> and switch on <b>Limit how fast one person can create links</b>`, target: 'app', ctl: 'set.limiter', hold: 3,
+            test: (x) => x.M.flood > 0 && x.M.refusedApp > 1000 && x.M.floodStored < 5 },
+        ],
+        unlock: ['client.flood', 'app.limiter'], warm: true,
+        gauges: ['junk', 'speed', 'busy'],
+        done: {
+          learned: [
+            `The limit works like a doorman. Each person may create a few links quickly, and then has to slow down. The spammer is turned away before anything gets saved, and replies are fast again for everyone else.`,
+            `Two things to notice. The fake links saved before you switched it on are still in your database: cleaning up is much harder than stopping a flood at the door. And look how busy the servers still are. Saying no is quick, but it is not free. Big sites turn floods away even earlier, before they reach the servers at all. You can try that later with the Edge block in Free build.`,
+          ],
+          words: [['Rate limit', 'A cap on how many requests one person can make in a given time.'], ['Token bucket', 'A common way to do it: everyone gets a small bucket of tokens that refills slowly, and each request spends one.'], ['Abuse', 'Use of your system that hurts it or its users, on purpose or by accident.']],
+          say: `Writes are rate limited per client with a token bucket, so one abusive client can't slow down everyone else.`,
+          lab: `An unlimited flood of 3,000 writes a second stored 170,644 junk links in a minute and pushed p99 to 1.4 seconds. With the limit on, 59 got through.`,
+        },
+        start: () => mk(COUNTED, { client: visitors(4000), app: app(SAFE) }),
+      },
+      {
+        id: 'copy', level: 2, short: 'Copy the database',
+        title: 'What if the database dies?',
+        intro: [
+          `You have spare app servers. The cache can vanish and nobody notices. But one block has no spare at all: the database. It holds every link. If it dies, nobody can create a link. If its disk dies, the links are gone for good.`,
+          `The fix is a <b>copy</b>: a second database that receives every change a moment after the first one makes it.`,
+        ],
+        tasks: [
+          { text: `Add the <b>Database copy</b>`, target: 'tray:replica', test: (x) => x.M.repl && x.wired('app', 'replica') },
+          { text: `Click the <b>Database</b> and press <b>Crash it</b>`, target: 'db', ctl: 'act.kill', hold: 2, test: (x) => !x.M.primaryOk && x.M.writeErr > 0 && x.M.readErr === 0 },
+          { text: `People can still click links, but nobody can create one. Press <b>Start it again</b>`, target: 'db', ctl: 'act.start', hold: 1, test: (x) => x.D.up.db && x.M.primaryOk && x.M.writeErr === 0 },
+        ],
+        adds: ['replica'], unlock: ['db:kill'], warm: true,
+        gauges: ['clicksok', 'newfail', 'waiting'],
+        done: {
+          learned: [
+            `With the copy in place, a dead database is no longer a disaster. Every link is safe in two places, and clicks kept working because the cache and the copy could still answer them.`,
+            `But creating links stopped until you pressed the button yourself. The copy was ready the whole time, and nobody told it to take over. That is the next mission.`,
+          ],
+          words: [['Replication', 'Keeping a second database up to date with every change in the first.'], ['Primary', 'The database in charge: the one that accepts new data.'], ['Standby', 'The copy that follows the primary. Also called a replica.'], ['Single point of failure', 'A part with no spare. If it dies, the system stops.']],
+          say: `The database is a single point of failure, so I'd add a standby that replicates from the primary and can also serve reads.`,
+          lab: `With the primary stopped, reads carried on with no errors. Writes failed until it was started again, and recovered about 60 ms after Postgres was ready.`,
+        },
+        start: () => mk(COUNTED, { client: visitors(4000), app: app(FAIR) }),
+      },
+      {
+        id: 'failover', level: 2, short: 'Switch over by itself',
+        title: 'It is 3 a.m. Who switches to the copy?',
+        intro: [
+          `Last time, you noticed the database was down and brought it back yourself. In real life that happens at 3 a.m., and every minute you spend waking up is a minute nobody can create a link.`,
+          `A <b>watchdog</b> does that job for you. It checks the database every second. If three checks in a row go unanswered, it makes sure the old database is really off, and puts the copy in charge.`,
+        ],
+        tasks: [
+          { text: `Add the <b>Watchdog</b>`, target: 'tray:watcher', test: (x) => x.M.watching },
+          { text: `Click the <b>Database</b> and press <b>Crash it</b>. This time, don't fix anything`, target: 'db', ctl: 'act.kill', test: (x) => x.D.flags.autoFailover },
+          { text: `The copy is in charge now. Click the old <b>Database</b> and press <b>Start it again</b>. It comes back as the new copy`, target: 'db', ctl: 'act.start', hold: 1,
+            test: (x) => x.D.flags.autoFailover && x.D.up.db && x.D.up.replica && x.M.inSync },
+        ],
+        adds: ['watcher'], warm: true,
+        gauges: ['newfail', 'clicksok', 'waiting'],
+        done: {
+          learned: [
+            `About three seconds. That is how long creating links was broken, and no human had to wake up. This is called a <b>failover</b>.`,
+            `Why does the watchdog switch the old database off first? Imagine it was only slow, not dead. Then two databases would both believe they are in charge, and they would disagree about which links exist.`,
+            `Good to know: the copy runs a moment behind. If the main database dies at the wrong instant, the last few links may not have reached the copy yet. You can close that gap by making every save wait for the copy, and the price is slower saves.`,
+          ],
+          words: [['Failover', 'Switching to the spare when the main one dies.'], ['Fencing', 'Making sure the old primary is really off before the copy takes charge.'], ['Split brain', 'Two databases that both believe they are in charge.'], ['Replication lag', 'How far behind the copy is.']],
+          say: `Failover is automatic: a watcher health-checks the primary, fences it, and promotes the standby. With asynchronous replication we accept losing the last moment of writes.`,
+          lab: `With 3 missed checks, writes were down for about 3.2 seconds. Nothing was lost while the standby was up to date. Held 5 seconds behind, it lost the links saved in those 5 seconds.`,
+        },
+        start: () => mk(COPIED, { client: visitors(4000), app: app(FAIR) }),
+      },
+      {
+        id: 'shards', level: 2, short: 'Split the database',
+        title: 'What if one database isn\'t big enough?',
+        intro: [
+          `So far every link lives in one database, with a copy beside it. One day there may be too many links for one computer's disk, or too many new links a second for one computer to save.`,
+          `<b>Sharding</b> splits the data across several smaller databases. Each link lives on exactly one of them, and the app can work out which from the link's short code. Think of one fat phone book split into three volumes: A to H, I to P, Q to Z.`,
+          `A note about this lab: its shards have no copies or watchdog yet, so those two blocks take a rest during this mission. In real life every shard gets its own.`,
+        ],
+        tasks: [
+          { text: `Click the <b>Database</b> and choose <b>3 smaller ones (shards)</b>`, target: 'db', ctl: 'set.shards', hold: 2, test: (x) => x.M.sharded && x.M.k >= 3 && x.M.on && x.M.writeErr === 0 && x.M.writeOk > 0 },
+          { text: `Switch one of the three shards off`, target: 'db', ctl: 'act.stop', hold: 2, test: (x) => x.M.sharded && share(x.M.writeErr, x.M.writes) > 0.2 && share(x.M.writeErr, x.M.writes) < 0.5 },
+          { text: `Only about a third of new links fail. Switch the shard back on`, target: 'db', ctl: 'act.start', hold: 1, test: (x) => x.M.sharded && shardsUp(x) && x.M.writeErr === 0 },
+        ],
+        unlock: ['db.shards', 'db:stop'], warm: true,
+        gauges: ['newfail', 'dbwork', 'clicksok'],
+        done: {
+          learned: [
+            `Each shard holds a third of the links and does a third of the work. When one went down, only the new links that belonged there failed. The rest carried on.`,
+            `Now the honest part. Sharding makes almost everything else harder: adding a shard means moving data, and any question that spans all the links gets slow. And this system doesn't need it. People create about 40 links a second here, and one database in the lab handled 9,300.`,
+            `So for the last mission you go back to one database and its copy. Knowing when to leave something out is a design skill too.`,
+          ],
+          words: [['Shard', 'One of several smaller databases that together hold all the data.'], ['Shard key', 'The value that decides which shard a record lives on. Here it is the short code.'], ['Consistent hashing', 'A way to pick shards so that adding one moves only a small share of the data.']],
+          say: `One Postgres handles this write load with room to spare, so I wouldn't shard yet. If we had to, I'd shard by short code with consistent hashing.`,
+          lab: `With one of 3 shards stopped, about 1 write in 3 failed and reads carried on. Adding a fourth shard with a hash ring moved 25% of the links in 6 seconds, with no errors.`,
+        },
+        start: () => mk(GUARDED, { client: visitors(4000), app: app(FAIR) }),
+      },
+      {
+        id: 'peak', level: 2, short: 'The big day',
+        title: 'Can it survive the big day?',
+        intro: [
+          `A famous account just shared one of your links. Traffic is about to triple, from 4,000 visitors a second to 12,000. This is the moment the whole design was built for.`,
+          `You are back to one database, with its copy and its watchdog. Everything you built is on the board. Get through the rush, and then survive two failures while it is happening.`,
+        ],
+        tasks: [
+          { text: `Turn the <b>Visitors</b> up to 12,000 a second`, target: 'rate', test: (x) => x.M.reads >= 12000 },
+          { text: `Click the <b>App servers</b> and add servers until replies are fast again`, target: 'app', ctl: 'set.n', hint: `Each server handles about 2,200 visitors a second here. Six only just keep up. Seven leave some room.`, hold: 3, test: (x) => x.M.readOk >= 11900 && x.M.p99 < 100 },
+          { text: `Now <b>crash one server</b>. If replies get slow, add a spare`, target: 'app', ctl: 'act.kill', hint: `With one down, the rest only just keep up. One more server gives them room.`, hold: 4, test: (x) => dead(x) && x.M.readOk >= 11900 && x.M.p99 < 100 },
+          { text: `Last one. Crash the <b>Database</b> in the middle of the rush, and let the watchdog handle it`, target: 'db', ctl: 'act.kill', hold: 2,
+            test: (x) => x.D.flags.autoFailover && x.M.reads >= 12000 && x.M.primaryOk && x.M.writeErr === 0 && x.M.readErr === 0 },
+        ],
         warm: true,
-      },
-      {
-        id: 'hot-keys', chapter: 0, title: 'A cache too small',
-        question: 'The cache holds 9% of the codes. What is the hit rate?',
-        steps: ['Select Redis and set its size to 3 MB: about 8,500 of the 100,000 codes.',
-          'Let the hit rate settle.',
-          'On the load bar, set Which codes to hot keys.'],
-        checks: [
-          { text: '3 MB, every code equally likely: hit rate under 15%', hold: 3, test: (x) => x.c.cache.size === 'small' && !x.c.client.hot && x.M.cacheState === 'up' && x.M.reads >= 1000 && x.M.hit < 0.15 },
-          { text: '3 MB, hot keys: hit rate over 85%', hold: 3, test: (x) => x.c.cache.size === 'small' && x.c.client.hot && x.M.hit > 0.85 },
-        ],
-        measured: '8% hits with even reads. 91% when 90% of the reads went to 1% of the codes. With room for every code: about 100% both ways.',
-        say: 'What a cache gives depends on how the reads spread. Real traffic is skewed, which is why a small cache works.',
-        rerun: 'CACHE_MAXMEMORY=3mb ./scripts/experiment.sh none   # then: CACHE_MAXMEMORY=3mb HOT_SHARE=90 ./scripts/experiment.sh none',
-        section: 'Hot keys: 90% of reads to 1% of codes',
-        setup: () => cached(2000, FIXED),
-        warm: true,
-      },
-      {
-        id: 'replica', chapter: 0, title: 'A read replica',
-        question: 'What does a second Postgres buy us?',
-        steps: ['Drag a Standby onto the bench. Wire Postgres to it (replication), and the app to it (reads).',
-          'Take the cache out of the picture: select Redis and switch Used by the apps to off.',
-          'Compare the two Postgres boxes.',
-          'Stop the standby. Where do the reads go?'],
-        checks: [
-          { text: 'The standby copies the primary, and the app can read it', test: (x) => x.M.repl && x.wired('app', 'replica') },
-          { text: 'The standby answers the reads: the primary runs under 200 tx/s', hold: 3, test: (x) => x.M.repl && x.M.reads >= 3000 && standbyTx(x) > 2500 && primaryTx(x) < 200 },
-          { text: 'Stop the standby: the reads move to the primary, 0 errors', hold: 3, test: (x) => x.M.repl && !x.D.up[x.M.standby] && x.M.reads >= 3000 && x.M.readErr === 0 && primaryTx(x) > 2500 },
-        ],
-        measured: 'Cache off, 6,000 req/s: the primary went from 64% to 2% CPU, and the replica took 63%. With the replica stopped, 0 of 181,802 reads failed.',
-        say: 'A replica takes reads off the primary. A link that is not on the replica yet must be looked up on the primary (read your own writes).',
-        rerun: 'RATE=6000 CACHE_ENABLED=false ./scripts/experiment.sh none   # and: ./scripts/experiment.sh stop-replica',
-        section: 'Read replica: 3 Ruby instances, cache off, replica off vs. on',
-        setup: () => cached(5000, FIXED),
-        warm: true,
-      },
-      {
-        id: 'flood', chapter: 0, title: 'A flood of writes',
-        question: 'One client floods POST /shorten. Do the readers notice?',
-        steps: ['Select the client and set One client floods writes to 3,000/s.',
-          'Watch the readers\' p99, and the junk links.',
-          'Select the app and turn on Rate limit writes per client. Its buckets live in Redis.',
-          'Then drop an Edge on the wire in front of the load balancer, and compare the app\'s CPU.'],
-        checks: [
-          { text: 'See the flood hurt: junk links stored, readers\' p99 over 100 ms', hold: 2, test: (x) => x.M.flood > 0 && x.M.floodStored > 1000 && x.M.p99 > 100 },
-          { text: 'Limit it in the app: under 5 flood writes a second stored', hold: 3, test: (x) => x.M.flood > 0 && x.M.floodAtApp > 1000 && x.M.refusedApp > 1000 && x.M.floodStored < 5 },
-          { text: 'Refuse it at the edge: under 50 flood writes a second reach the apps', hold: 3, test: (x) => x.M.flood > 0 && x.M.refusedEdge > 1000 && x.M.floodAtApp < 50 },
-        ],
-        measured: 'No limiter, 3,000 writes/s: readers\' p99 was 1.4 s, and 170,644 junk links were stored. With the limiter: 59 links, p99 26 ms. Through the edge, 650 of 180,000 writes reached the apps, and their CPU fell from 2.64 to 1.15 cores. A refusal cost about 60 µs at the edge, and 620 µs in the app.',
-        say: 'A token bucket per client. And refuse as early as you can: a refusal at the edge costs a tenth of one in the app.',
-        rerun: './scripts/experiment.sh write-flood   # also with RATE_LIMIT_ENABLED=false, and with BASE=http://localhost:8081',
-        section: 'Rate limiting: one client floods POST /shorten',
-        setup: () => cached(2000, FIXED),
-        warm: true,
-      },
-      {
-        id: 'clicks', chapter: 1, title: 'Count the clicks',
-        question: 'How do you count every click, when a redirect must not wait for a database write?',
-        steps: ['Drag a Click queue and a Click worker onto the bench.',
-          'Wire app → queue → worker → Postgres.',
-          'Kill the worker for 10 s. Watch the queue, and the redirects.',
-          'Start it again.'],
-        checks: [
-          { text: 'Clicks are counted: app → queue → worker → Postgres', hold: 2, test: (x) => x.M.counting && x.M.reads > 0 && x.M.counted > 0.8 * x.M.redirects },
-          { text: 'Worker dead: 5,000 clicks wait, redirects have 0 errors', test: (x) => !x.D.up.worker && x.M.backlog > 5000 && x.M.readErr === 0 },
-          { text: 'Worker back: the queue is empty again', hold: 1, test: (x) => x.D.up.worker && x.M.counting && x.M.backlog < 3000 && x.D.tot.counted > 5000 },
-        ],
-        measured: 'Worker killed for 30 s: no redirect noticed. 53,065 clicks waited, 27 s behind. Started again, it caught up in 0.94 s. Batches only formed when the worker waited 0.5 s after a part-full one: 116 commits for 90,000 clicks, not 52,230.',
-        say: 'A redirect adds one event to a queue. A worker counts the events in batches, like a shop that counts its till once an hour.',
-        rerun: './scripts/experiment.sh kill-worker   # and: ./scripts/click-batching.sh',
-        section: 'Click tracking: a queue, a worker, and batches that don\'t form by themselves',
-        setup: () => cached(2000, Object.assign({}, FIXED, { limiter: true })),
-        warm: true,
-      },
-      {
-        id: 'edge', chapter: 1, title: 'Cache at the edge',
-        question: 'What does caching redirects at the edge save, and what does it cost?',
-        steps: ['Drop an Edge on the wire between the client and the load balancer.',
-          'Set Which codes to hot keys.',
-          'Select the edge and set Cache redirects to yes. Compare the app\'s CPU.',
-          'Now look for the clicks the edge answered.'],
-        checks: [
-          { text: 'The edge answers over 80% of the reads', hold: 3, test: (x) => x.M.reads > 0 && x.M.edgeAnswered / x.M.reads > 0.8 },
-          { text: 'Find the cost: 5,000 clicks that nobody counted', test: (x) => x.D.tot.hidden > 5000 },
-        ],
-        measured: 'Hot traffic: the edge answered 89.5% of the reads. The apps\' CPU fell 85%, and p99 went from 7.8 to 1.5 ms. And 80,528 clicks were never counted: exactly the hits. With even reads it answered 24.9%.',
-        say: 'A CDN answers most redirects near the user. But a cached redirect hides its click, so the counts must come from the CDN\'s logs.',
-        rerun: 'EDGE_CACHE_SECONDS=0 ./scripts/edge-cache.sh   # then: HOT_SHARE=90 ./scripts/edge-cache.sh',
-        section: 'The edge: a second nginx in place of a CDN',
-        setup: () => counted(2000),
-        warm: true,
-      },
-      {
-        id: 'codes', chapter: 2, title: 'Short codes',
-        question: 'Four ways to make a code. Which ones can a stranger walk?',
-        steps: ['Select the app. Codes come from a sequence: every new link asks one shared counter.',
-          'Press Scan for links. A scanner guesses the 1,000 codes next to a known one.',
-          'Set Codes come from to random, and scan again.'],
-        checks: [
-          { text: 'Scan counter codes: every guess is a link', test: (x) => x.D.flags.scanWalk },
-          { text: 'Scan random codes: none found', test: (x) => x.D.flags.scanRandom },
-        ],
-        measured: 'Each method wrote a link in about 1 ms. Calls to the shared counter for 15,000 links: 15,000 with a sequence, 15 with ranges, 3 with Snowflake ids, 0 with random codes. The scanner found a link with every guess for sequence and ranges, 13% for Snowflake, and none for random.',
-        say: '7 random base62 characters: 3.5 trillion codes, no counter, and nothing to count from. A code is still not a password.',
-        rerun: './scripts/code-generation.sh',
-        section: 'Code generation: four ways to make a code',
-        setup: () => counted(2000, { codes: 'sequence' }),
-        warm: true,
-      },
-      {
-        id: 'shards', chapter: 2, title: 'Three shards',
-        question: 'The links are split over 3 databases. One stops: what fails?',
-        steps: ['Select Postgres and set Links on to 3 shards. Shards take only random codes.',
-          'Stop shard-1. Watch the writes, then the reads, then the click queue.',
-          'Start it. Then add a fourth shard while the load runs.'],
-        checks: [
-          { text: '3 shards share the work', hold: 2, test: (x) => x.M.sharded && x.M.k >= 3 && x.M.on && x.M.writeErr === 0 && x.M.writeOk > 0 },
-          { text: 'One shard down: about 1 write in 3 fails', hold: 2, test: (x) => x.M.sharded && x.M.writes > 0 && x.M.writeErr / x.M.writes > 0.2 && x.M.writeErr / x.M.writes < 0.5 },
-          { text: 'Add a fourth shard while serving', test: (x) => x.D.flags.addedShard },
-        ],
-        measured: 'One shard of 3 down for 30 s: reads had 0 errors (the warm cache answered), and 199 writes got 503, about 1 in 3. Click counting stopped on every shard: one stream for all. From 3 shards to 4, the hash ring moved 25% of the links in 6 s with 0 errors. Modulo moved 75%.',
-        say: 'Shard by a hash of the code on a consistent-hash ring, so a new shard takes only its share. Shard because of the time to copy a database, not because of its writes.',
-        rerun: './scripts/experiment.sh stop-shard   # and: ./scripts/add-shard.sh',
-        section: 'Sharding: which shard holds a code',
-        setup: () => counted(2000, { codes: 'random' }),
-        warm: true,
-      },
-      {
-        id: 'failover', chapter: 2, title: 'Failover',
-        question: 'The primary dies. How long are writes down, and are confirmed links lost?',
-        steps: ['The bench has one database and its standby. Drag a Watcher on, and wire it to Postgres.',
-          'Kill the primary. The log times the gap in writes.',
-          'Start the old primary: it comes back as the standby.',
-          'Hold the standby 5 s behind, and kill the primary again.',
-          'Last, set the standby to sync and stop it.'],
-        checks: [
-          { text: 'The watcher promotes the standby: writes come back by themselves', test: (x) => x.D.flags.autoFailover },
-          { text: 'Fail over with the standby 5 s behind: confirmed links are lost', test: (x) => x.D.flags.lostWrites },
-          { text: 'Sync replication with no standby: every write waits', hold: 1, test: (x) => x.c.replica.mode === 'sync' && x.M.syncHang && x.M.writes > 0 },
-        ],
-        measured: 'The watcher noticed after 3 missed checks, 1 s apart: no primary for 3.25 s, writes down 3.1 s, 0 reads failed. While the standby kept up, 0 of 34,072 confirmed writes were lost. With it 5 s behind, about 1,070 went wrong, and 1,052 of their codes went to new links (the counter was behind too). Sync replication lost none, but with no standby left every write waited: down 21 to 26 s.',
-        say: 'Async replication can lose the last writes. Sync loses none, but with one standby the loss of either node stops every write. And fence the old primary before you promote, so two never take writes at once.',
-        rerun: './scripts/experiment.sh failover   # and: LAG=5 ./scripts/failover.sh kill, SYNC=on ./scripts/failover.sh kill',
-        section: 'Failover: either node can be the primary',
-        setup: () => withStandby(2000),
-        warm: true,
-      },
-      {
-        id: 'peak', chapter: 3, title: 'The peak',
-        question: 'Can your design take 12,000 reads a second, and lose any one part?',
-        steps: ['Set 12,000 reads/s: the estimate\'s peak, twice what the lab\'s laptop can serve.',
-          'Hold p99 under 100 ms with no errors.',
-          'Then kill an app instance. Then stop Redis. The reads must not notice.'],
-        checks: [
-          { text: '12,000 reads/s answered, p99 under 100 ms', hold: 5, test: (x) => x.M.readOk >= 11900 && x.M.p99 < 100 },
-          { text: 'The same with one app instance dead', hold: 5, test: (x) => dead(x) && x.M.readOk >= 11900 && x.M.p99 < 100 },
-          { text: 'The same with Redis stopped', hold: 5, test: (x) => x.M.cacheState === 'down' && x.M.readOk >= 11900 && x.M.p99 < 100 },
-        ],
-        measured: 'The lab never ran this one: its laptop tops out near 6,000 reads/s. Its estimate is 12,000 ÷ 2,000 per instance = 6 app instances, plus 1 spare. The bench only extends the laptop\'s numbers, so treat what you see here as a guess to check.',
-        say: 'Size for the peak with one part missing. Then say which part fails next, and how you would measure it.',
-        rerun: 'RATE=6000 ./scripts/experiment.sh kill-app   # the nearest the laptop gets',
-        section: 'Back-of-envelope numbers',
-        setup: () => full(),
-        warm: true,
+        gauges: ['speed', 'errors', 'busy'],
+        done: {
+          title: 'You built a link shortener!',
+          learned: [
+            `12,000 visitors a second, a crashed server and a dead database, and your visitors kept clicking.`,
+            `Look at the board. Every block is there because of a question you asked. What if there are more visitors? What if this part dies? What should nobody have to wait for? Asking those questions is what system design is. The blocks are just the answers.`,
+            `Where next? Switch to <b>Free build</b> at the top to try the ideas this course skipped, like an edge cache or a cache that is too small. And if you want real numbers, the lab runs this same design in Docker.`,
+          ],
+          words: [['Peak load', 'The busiest moment your system must survive.'], ['Capacity planning', 'Working out how much of everything you need for that moment, plus spares.']],
+          say: `At 3 times normal traffic the design holds with one app server down and during a database failover, because every tier has a spare.`,
+          lab: `The lab plans for 4,000 reads a second on a normal day and 12,000 at peak. On one laptop it measured up to about 6,000. Past that, this page extends those numbers.`,
+        },
+        start: () => mk(GUARDED, { client: visitors(4000), app: app(FAIR) }),
       },
     ],
 
-    // What the bench could cover next: the problems in CHECKLIST.md, "Beyond the URL shortener".
-    problems: [
-      { name: 'URL shortener', state: 'On the bench', note: 'Read-heavy lookups by key. 14 missions, every number measured in the lab.' },
-      { name: 'News feed', state: 'Not built yet', note: 'Fan-out on write or on read. Reuses the load balancer, apps, cache, queue and worker. New blocks: a fan-out worker, a timeline cache per user.' },
-      { name: 'Chat', state: 'Not built yet', note: 'Connections, delivery, ordering. New blocks: a connection gateway that holds WebSockets, a message log, presence.' },
-      { name: 'Typeahead', state: 'Not built yet', note: 'A prefix index and a cache. New blocks: a trie or prefix index, an aggregator that rebuilds it from the query log.' },
-      { name: 'Web crawler', state: 'Not built yet', note: 'A frontier, politeness, dedup. New blocks: a URL frontier, fetchers, a seen-set, a per-host scheduler.' },
-    ],
+    // Free build: everything unlocked, with the promises a finished design should keep.
+    free: {
+      intro: `Every block, every choice and every way to break things is unlocked. Build what you like and see how it holds up.`,
+      promises: [
+        { text: 'Replies are fast', test: (x) => (!x.M.on ? 'idle' : x.M.p99 == null ? 'bad' : x.M.p99 < 100 ? 'ok' : 'bad') },
+        { text: 'Nobody gets an error', test: (x) => (!x.M.on ? 'idle' : share(x.M.readErr + x.M.writeErr, x.M.reads + x.M.writes) < 0.01 ? 'ok' : 'bad') },
+        { text: 'Every click is counted', test: (x) => (!x.M.on ? 'idle' : x.M.counting && x.M.edgeAnswered < 1 && x.M.dropped < 1 ? 'ok' : 'bad') },
+        { text: 'Nobody can guess the next link', test: (x) => (x.c.app.codes === 'random' ? 'ok' : 'bad') },
+        { text: 'A dead database fixes itself', test: (x) => (!x.M.sharded && x.M.watching && x.M.repl && x.M.inSync ? 'ok' : 'bad') },
+      ],
+      ideas: [
+        ['A cache that is too small', 'Click the Cache and let it remember only 1 link in 12. Then click the Visitors and switch between "all links equally" and "mostly a few popular ones".'],
+        ['Answer links at the edge', 'Add the Edge and let it answer popular links. Replies get faster. Now look at how many clicks get counted.'],
+        ['A slow cache', 'Click the Cache and make it slow. Then change how long the app waits for it.'],
+        ['Links a stranger can guess', 'Click the App servers and press "Guess nearby links". Try it with codes that count up, then with random ones.'],
+        ['Never lose a link', 'Hold the copy 5 seconds behind and crash the database. Then make saves wait for the copy, and try again.'],
+        ['A fourth shard', 'With 3 shards, add a fourth and see how many links have to move.'],
+      ],
+      presets: [
+        ['The smallest design', () => mk(FIRST, { client: visitors(1000) }, { at: SPREAD })],
+        ['The finished course design', () => mk(GUARDED, { client: visitors(4000), app: app(FAIR) })],
+        ['The real lab today', () => mk(['client', 'edge', 'lb', 'app', 'db', 'cache', 'queue', 'worker'],
+          { client: visitors(2000), app: { n: 3, redisTimeout: 50, fallback: true, limiter: true, codes: 'random' }, db: { shards: 3 } })],
+      ],
+    },
   };
-  Lab.SCENARIO.path = path;
 })();

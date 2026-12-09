@@ -10,9 +10,10 @@ measured, not memorized.
 
 ## Testing design lab
 
-[`design-lab/`](design-lab/) is a drag-and-drop bench in the browser. You build a
-design from blocks, send load through it and break it, before you run anything. It is
-a model that uses the numbers measured here. Open `design-lab/index.html`.
+[`design-lab/`](design-lab/) is a guided course in the browser, for beginners. You
+build a link shortener from blocks in twelve short missions. Each mission asks one
+question and adds one idea. It is a model that uses the numbers measured here. Open
+`design-lab/index.html`.
 
 ## Prerequisites
 
