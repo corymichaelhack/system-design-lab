@@ -1,7 +1,8 @@
 // The page: the lesson, the board you build on, the numbers under it and the panel
-// for the block you picked. It runs the model five times a second and keeps your
-// place in the course in this browser. It knows nothing about link shorteners:
-// that is the course file.
+// for the block you picked. Your design runs for real: live.js sends it to the
+// conductor, which runs it in Docker, and reports back what happened. The page
+// draws that five times a second and keeps your place in the course in this
+// browser. It knows nothing about link shorteners: that is the course file.
 (function () {
   'use strict';
   const Lab = window.Lab, SC = Lab.SCENARIO, BL = Lab.BLOCKS, MS = SC.missions;
@@ -31,13 +32,17 @@
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const snap = (v) => Math.round(v / 4) * 4;
   const setText = (e, text) => { if (e.textContent !== text) e.textContent = text; };
+  // Course text can be a function of this computer's numbers (K) and what you measured (R).
+  const T = (v) => (typeof v === 'function' ? v(Lab.K, R) : v);
   const list = (names) => (names.length < 2 ? names.join('') : names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1]);
 
-  const KEY = 'design-lab.v2';
+  const KEY = 'design-lab.v3';
   const STAGE_W = 1100, STAGE_H = 470, NODE_W = 140, DT = 0.2, KEEP = 60;
   const reduced = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  let P = { v: 2, mode: 'guided', at: MS[0].id, done: {}, free: null }; // your place in the course
+  let P = { v: 3, mode: 'guided', at: MS[0].id, done: {}, free: null }; // your place in the course
+  let R = {};              // what you measured in this mission, for the "What you measured" line
+  let wasReady = false;    // whether the lab had finished getting ready at the last tick
   let S = null;            // the design on the board
   let D = Lab.fresh();     // what is running, and what is broken
   let M = null;            // what happened in the last slice of time
@@ -73,9 +78,9 @@
     return out;
   }
   function restore(data) {
-    if (!data || !data.P || data.P.v !== 2) return false;
+    if (!data || !data.P || data.P.v !== 3) return false;
     const p = data.P;
-    P = { v: 2, mode: p.mode === 'free' ? 'free' : 'guided', at: MS.some((m) => m.id === p.at) ? p.at : MS[0].id, done: Object.assign({}, p.done), free: tidy(p.free) };
+    P = { v: 3, mode: p.mode === 'free' ? 'free' : 'guided', at: MS.some((m) => m.id === p.at) ? p.at : MS[0].id, done: Object.assign({}, p.done), free: tidy(p.free) };
     return true;
   }
   function save() {
@@ -116,7 +121,7 @@
     hush();
     S = tidy(design);
     D = Lab.fresh();
-    Lab.settle(S, D);
+    Lab.settle(S, D, { reset: true });   // a fresh start: crashed servers come back too
     if (warm) Lab.warm(S, D);
     sel = null;
     H.length = 0;
@@ -132,8 +137,9 @@
     for (const x of MS.slice(0, mi() + 1)) for (const k of x.unlock || []) unlocked.add(k);
     ticks = m.tasks.map(() => false);
     held = [];
+    R = {};
     ui = { seen: {}, hint: false, more: false };
-    setBoard(m.start(), m.warm);
+    setBoard(m.start(Lab.K), m.warm);
     save();
     syncHeader();
     render();
@@ -191,6 +197,8 @@
   function act(type, a) {
     const w = wordsFor(type, a);
     if (!Lab.act(S, D, type, a.id)) return;
+    // "Before" is the usual slowest reply over the last few seconds, not one noisy moment.
+    if (a.tone === 'break') { R.before = middle(R.recent || []) ?? M.p99; R.worst = M.p99; R.broke = true; R.errors = 0; }
     dirty.panel = true;
     render();
     toast(null, w.watch, 6500);
@@ -248,21 +256,25 @@
     const isPrimary = D.primary === t, sharded = c.db.shards > 1;
     switch (t) {
       case 'client':
-        if (!M.on) return v('off', 'paused', 'Nobody is visiting right now');
+        if (!S.run) return v('off', 'paused', 'Nobody is visiting right now');
+        if (!M.on) return v('warn', 'on the way', `${fmt(c.client.reads)} visitors a second are on their way`);
         return v('up', 'visiting', `${fmt(M.reads)} visitors a second`, M.flood ? { scribble: ['bad', 'a spammer!'] } : null);
       case 'edge':
         if (!D.up.edge) return v('down', 'switched off', 'Nobody can get in', { scribble: ['bad', 'off!'] });
         return v('up', 'working', c.edge.cache ? `Answers ${fmt(100 * (M.reads ? M.edgeAnswered / M.reads : 0))}% of clicks itself` : c.edge.limit ? 'Turning spammers away' : 'Letting everyone through');
       case 'lb':
-        if (!D.up.lb) return v('down', 'switched off', 'Nobody can get in', { scribble: ['bad', 'off!'] });
+        if (D.lbState === 'down') return v('down', 'switched off', 'Nobody can get in', { scribble: ['bad', 'off!'] });
+        if (D.lbState !== 'up' || !M.viaLb) return v('warn', 'starting', 'Getting ready to share out visitors');
         return v('up', 'working', `Sharing visitors between ${M.usable} server${M.usable === 1 ? '' : 's'}`);
       case 'app': {
-        const n = c.app.n, alive = D.appUp.slice(0, n).filter(Boolean).length;
-        const meters = D.appUp.slice(0, n).map((up, i) => ({ dead: !up, v: up && M.share[i] ? M.cpu / 100 : 0 }));
-        const line = `${n} server${n === 1 ? '' : 's'}, each ${fmt(M.cpu)}% busy`;
-        if (!alive) return v('down', 'all down', 'No server is running', { meters, scribble: ['bad', 'all crashed!'] });
-        if (alive < n) return v('warn', `${alive} of ${n} running`, line, { meters, scribble: ['bad', n - alive === 1 ? 'one crashed!' : `${n - alive} crashed!`] });
-        return M.cpu >= 97 ? v('warn', 'overloaded', line, { meters, scribble: ['bad', 'too busy!'] }) : v('up', 'working', line, { meters });
+        const n = c.app.n, sts = D.appState.slice(0, n);
+        const count = (x) => sts.filter((st) => st === x).length, up = count('up'), starting = n - up - count('crashed');
+        const meters = sts.map((st, i) => ({ dead: st === 'crashed', v: st === 'up' && M.share[i] ? (D.appBusy[i] || 0) / 100 : 0 }));
+        const line = n === 1 ? `1 server, ${fmt(M.cpu)}% busy` : M.viaLb ? `${n} servers, each ${fmt(M.cpu)}% busy` : `${n} servers; only server 1 gets visitors`;
+        if (!up && !starting) return v('down', 'all down', 'No server is running', { meters, scribble: ['bad', 'all crashed!'] });
+        if (count('crashed')) return v('warn', `${up} of ${n} running`, line, { meters, scribble: ['bad', count('crashed') === 1 ? 'one crashed!' : `${count('crashed')} crashed!`] });
+        if (starting) return v('warn', 'starting', `${starting === 1 ? 'A server is' : `${starting} servers are`} starting up…`, { meters });
+        return M.cpu >= 95 ? v('warn', 'overloaded', line, { meters, scribble: ['bad', 'too busy!'] }) : v('up', 'working', line, { meters });
       }
       case 'cache': {
         const fill = Math.min(1, M.keys / Lab.CAL.codes);
@@ -272,6 +284,11 @@
         return v('up', 'working', M.hit == null ? 'Waiting for visitors' : `Answers ${fmt(M.hit * 100)}% from memory`, { fill, scribble: M.hit != null && M.hit < 0.9 && M.on ? ['', 'filling up…'] : null });
       }
       case 'db': case 'replica': {
+        if (t === 'db' && !sharded && !S.nodes.replica) {
+          if (D.dbState === 'down') return v('down', 'crashed', 'Nobody can save a new link', { scribble: ['bad', 'crashed!'] });
+          if (D.dbState !== 'up') return v('warn', 'starting', 'Waking up…');
+          return v('up', 'working', `${fmt(M.tx.db)} lookups and saves a second`);
+        }
         if (t === 'db' && sharded) {
           const k = c.db.shards, up = D.shardUp.slice(0, k).filter(Boolean).length;
           const meters = D.shardUp.slice(0, k).map((ok, i) => ({ dead: !ok, v: ok ? M.pgFull.shards[i] || 0 : 0 }));
@@ -540,7 +557,7 @@
     b.addEventListener('pointercancel', up);
   }
   function trayTypes() {
-    if (!guided()) return Lab.ORDER.filter((t) => !BL[t].fixed && !has(t));
+    if (!guided()) return Lab.ORDER.filter((t) => Lab.REAL.includes(t) && !BL[t].fixed && !has(t));
     const out = [];
     for (const m of MS.slice(0, mi() + 1)) for (const t of m.adds || []) if (!has(t) && !out.includes(t)) out.push(t);
     return out;
@@ -601,10 +618,12 @@
     const chip = el('span', 'chip');
     chip.innerHTML = Lab.icon(t);
     h.append(chip, el('span', null, nameOf(t)));
-    if (b.tech) h.append(el('span', 'tech', `In the real lab: ${b.tech}`));
     box.append(h, el('p', 'what', b.what));
+    const where = Lab.runningAs(t, S);
+    if (where) box.append(el('p', 'tech', `Running on your computer: ${where}`));
 
-    const open = (s) => !s.hidden && (guided() ? !s.adv && unlocked.has(`${t}.${s.key}`) : true);
+    const real = (s) => Lab.REAL_SETTINGS.includes(`${t}.${s.key}`);
+    const open = (s) => !s.hidden && real(s) && (guided() ? !s.adv && unlocked.has(`${t}.${s.key}`) : true);
     const main = b.settings.filter((s) => open(s) && !s.adv), extra = b.settings.filter((s) => open(s) && s.adv);
     if (main.length) box.append(el('h3', null, 'Your choices'));
     for (const s of main) box.append(control(t, s, want === 'set.' + s.key));
@@ -667,15 +686,21 @@
     const h = el('h2');
     h.append(el('span', 'tick', '✓'), el('span', null, d.title || 'Nice work!'));
     card.append(h);
-    for (const p of d.learned) card.append(rich('p', 'prose', p));
+    for (const p of T(d.learned)) card.append(rich('p', 'prose', p));
+    if (d.yours) {
+      const yours = el('div', 'yours');
+      yours.append(el('h3', null, 'What you measured'), rich('p', null, T(d.yours)));
+      card.append(yours);
+    }
     card.append(el('h3', null, 'Words you now know'));
     const dl = el('dl', 'words');
     for (const [term, means] of d.words) { const row = el('div'); row.append(el('dt', null, term), el('dd', null, means)); dl.append(row); }
     card.append(dl, el('h3', null, 'In an interview, you could say'), el('p', 'say', `“${d.say}”`));
-    const lab = el('details');
-    lab.append(el('summary', null, 'What the real lab measured'), el('p', null, d.lab));
-    card.append(lab);
-    card.append(i < MS.length - 1 ? button('btn primary', 'Next mission →', () => enter(MS[i + 1].id)) : button('btn primary', 'Open Free build', goFree));
+    if (i < MS.length - 1) card.append(button('btn primary', 'Next mission →', () => enter(MS[i + 1].id)));
+    else {
+      if (SC.soon && SC.soon.length) card.append(el('p', 'note', `That's every mission that runs for real so far. The next ${SC.soon.length}, starting with "${SC.soon[0].title}", are being rebuilt on the real system. Until then, try your own designs in Free build.`));
+      card.append(button('btn primary', 'Open Free build', goFree));
+    }
     return card;
   }
   function renderLesson() {
@@ -686,7 +711,7 @@
     const head = el('div', 'lesson-head');
     head.append(el('span', 'level', `Level ${m.level + 1}: ${SC.levels[m.level]}`), el('span', null, `Mission ${i + 1} of ${MS.length}`));
     box.append(head, el('h1', null, m.title));
-    for (const p of m.intro) box.append(rich('p', 'prose', p));
+    for (const p of T(m.intro)) box.append(rich('p', 'prose', p));
 
     const tasks = el('section', 'tasks' + (done ? ' is-done' : ''));
     tasks.append(el('h2', null, done ? 'All done!' : 'Your turn'));
@@ -695,8 +720,8 @@
       const li = el('li', 'task ' + (ticks[j] ? 'is-done' : j === now ? 'is-now' : 'is-later'));
       const hold = el('div', 'hold');
       hold.append(el('i'));
-      li.append(el('span', 'mark', ticks[j] ? '✓' : String(j + 1)), rich('span', 'what', t.text), hold);
-      if (j === now && ui.hint && t.hint) li.append(el('p', 'hint', t.hint));
+      li.append(el('span', 'mark', ticks[j] ? '✓' : String(j + 1)), rich('span', 'what', T(t.text)), hold);
+      if (j === now && ui.hint && t.hint) li.append(el('p', 'hint', T(t.hint)));
       ol.append(li);
     });
     tasks.append(ol);
@@ -730,7 +755,7 @@
     choose.addEventListener('change', () => {
       const p = f.presets[+choose.value];
       if (choose.value === '' || !p) return;
-      setBoard(p[1](), true);
+      setBoard(p[1](Lab.K), true);
       save(); render();
       toast(null, `The board now shows: ${p[0].toLowerCase()}.`);
     });
@@ -742,34 +767,8 @@
     const il = el('ul', 'ideas');
     for (const [title, how] of f.ideas) { const li = el('li'); li.append(el('b', null, title), el('span', null, how)); il.append(li); }
     ideas.append(il);
-    const real = el('details');
-    real.id = 'real';
-    real.append(el('summary', null, 'Try this design on the real lab'), el('p', 'prose', 'The lab runs this link shortener in Docker. This command runs your board there, from the url-shortener folder:'));
-    const cmd = el('div', 'cmd');
-    const code = el('code');
-    code.id = 'cmd';
-    cmd.append(code, button('btn small', 'Copy', () => {
-      const ok = () => toast(null, 'Copied.'), no = () => toast(null, 'Copying is blocked here. Select the command and copy it by hand.');
-      try { navigator.clipboard.writeText(code.textContent).then(ok, no); } catch (e) { no(); }
-    }));
-    const cannot = el('ul', 'cannot');
-    cannot.id = 'cannot';
-    real.append(cmd, cannot);
-    wrap.append(ideas, real);
+    wrap.append(ideas);
     box.append(wrap);
-    updateCommand();
-  }
-  function updateCommand() {
-    if (guided() || !$('cmd')) return;
-    const c = Lab.command(S);
-    setText($('cmd'), c.text);
-    const ul = $('cannot');
-    const text = c.cannot.join('\n');
-    if (ul.dataset.text === text) return;
-    ul.dataset.text = text;
-    ul.replaceChildren();
-    if (c.cannot.length) ul.append(el('li', null, 'The real lab cannot run these parts of your board as they are:'));
-    for (const line of c.cannot) ul.append(el('li', null, '· ' + line));
   }
   function updateLesson() {
     if (guided()) {
@@ -785,7 +784,6 @@
       const li = promiseEls[i], cls = 'is-' + st;
       if (li && li.className !== cls) { li.className = cls; li.firstChild.textContent = st === 'ok' ? '✓' : st === 'bad' ? '✕' : '–'; }
     });
-    updateCommand();
   }
 
   // --- The numbers under the board ----------------------------------------------------------
@@ -902,6 +900,7 @@
       const seg = el('i', (P.done[m.id] ? 'is-done' : '') + (guided() && j === i ? ' is-at' : '') + (j && m.level !== MS[j - 1].level ? ' gap' : ''));
       bar.append(seg);
     });
+    (SC.soon || []).forEach((m, j, all) => bar.append(el('i', 'is-soon' + ((j ? all[j - 1].level : MS[MS.length - 1].level) !== m.level ? ' gap' : ''))));
     const n = MS.filter((m) => P.done[m.id]).length;
     $('progress-text').textContent = guided() ? `Mission ${i + 1} of ${MS.length}` : `${n} of ${MS.length} done`;
     $('mode-guided').setAttribute('aria-pressed', String(guided()));
@@ -929,6 +928,13 @@
       b.append(el('span', 'mark', P.done[m.id] ? '✓' : String(j + 1)), el('b', null, m.short), el('small', null, m.title));
       box.append(b);
     });
+    (SC.soon || []).forEach((m, j) => {
+      if (m.level !== level) { level = m.level; box.append(el('h3', null, `Level ${level + 1}: ${SC.levels[level]}`)); }
+      const b = button('is-soon');
+      b.disabled = true;
+      b.append(el('span', 'mark', String(MS.length + j + 1)), el('b', null, m.short), el('small', null, `${m.title} Coming soon to the real lab.`));
+      box.append(b);
+    });
     const d = $('map');
     if (d.showModal) d.showModal(); else d.setAttribute('open', '');
   }
@@ -945,14 +951,70 @@
   function buildOnce() {
     const w = $('wires');
     svg('g', { id: 'wire-g' }, w);
-    const cal = $('cal');
-    const head = cal.createTHead().insertRow();
-    for (const h of ['What the model assumes', 'Value', 'Where it was measured']) head.appendChild(el('th', null, h));
-    const body = cal.createTBody();
-    for (const [what, value, from] of Lab.CAL_TABLE) {
-      const tr = body.insertRow();
-      tr.append(el('td', null, what), el('td', 'n', value), el('td', null, from));
+  }
+
+  // --- Getting ready, and what is running under the hood -----------------------------------
+  function updateSetup() {
+    const st = Lab.live.state, box = $('setup');
+    const lost = Lab.live.reachable === false, ready = !!(st && st.ready);
+    box.hidden = ready && !lost;
+    if (box.hidden) return;
+    const sig = lost ? 'lost' : JSON.stringify([st && st.setup, st && st.failed]);
+    if (box.dataset.sig === sig) return;
+    box.dataset.sig = sig;
+    box.replaceChildren();
+    const card = el('div', 'setup-card');
+    if (lost || !st) {
+      card.append(el('h2', null, lost ? "Can't reach the lab" : 'Connecting to the lab…'));
+      if (lost) card.append(el('p', null, 'The page is open, but the lab behind it is not answering. If you stopped it, start it again from the repo folder with ./start, then come back to this page.'));
+      box.append(card);
+      return;
     }
+    card.append(el('h2', null, st.failed ? 'The lab hit a problem' : 'Getting your lab ready'),
+      el('p', null, st.failed ? 'One step did not work. The message below says why.' : 'Everything on the board will be real, so the lab needs a moment to set it up. The first time takes a few minutes; after that, seconds.'));
+    const ol = el('ol', 'steps');
+    for (const step of st.setup) {
+      const li = el('li', 'is-' + step.state);
+      li.append(el('span', 'mark', step.state === 'done' ? '✓' : step.state === 'failed' ? '✕' : ''), el('span', null, step.label));
+      if (step.detail) li.append(el('small', null, step.detail));
+      ol.append(li);
+    }
+    card.append(ol);
+    if (st.failed) {
+      card.append(el('pre', 'why', st.failed));
+      card.append(button('btn primary', 'Try again', () => { Lab.retry(); box.dataset.sig = ''; }));
+    }
+    box.append(card);
+  }
+  let hoodAt = 0;
+  function updateHood() {
+    const st = Lab.live.state, box = $('hood-body');
+    if (!st || !$('hood').open || Date.now() - hoodAt < 1500) return;
+    hoodAt = Date.now();
+    const what = { 'lab-visitors': 'Visitors (k6)', 'lab-door': 'Front door: where the lab measures what visitors see', 'lab-lb': 'Load balancer (nginx)', 'lab-db': 'Database (Postgres)' };
+    const table = el('table', 'hood');
+    const head = table.createTHead().insertRow();
+    for (const h of ['Container', 'What it is', 'State', 'CPU']) head.appendChild(el('th', null, h));
+    const body = table.createTBody();
+    for (const c of st.hood) {
+      if (c.state !== 'running' && !/^lab-app-/.test(c.name)) continue;
+      const tr = body.insertRow();
+      const label = what[c.name] || (c.name.startsWith('lab-app-') ? `App server ${c.name.slice(8)} (Ruby)` : c.image);
+      tr.append(el('td', 'mono', c.name), el('td', null, label), el('td', null, c.state === 'running' ? 'running' : c.state === 'exited' ? 'stopped' : c.state),
+        el('td', 'n', c.cpu == null ? '–' : `${fmt(c.cpu)}%`));
+    }
+    const log = el('ul', 'hood-log');
+    for (const e of st.events.slice(0, 8)) {
+      const li = el('li');
+      li.append(el('span', 'when', new Date(e.t * 1000).toLocaleTimeString()), el('span', null, e.text));
+      if (e.command) li.append(el('code', null, e.command));
+      log.append(li);
+    }
+    const m = st.machine || {};
+    box.replaceChildren(
+      rich('p', null, `Your computer has ${m.cpus} cores. Each app server gets ${m.serverCpus === 1 ? 'one core' : m.serverCpus === 0.5 ? 'half a core' : m.serverCpus + ' of a core'}, so it behaves like one small cloud server, and adding servers really adds room. Measured when the lab first started: one server handles about <b>${fmt(m.one)}</b> visitors a second, and your computer can send up to <b>${fmt(m.max)}</b>.`),
+      el('div', 'tablewrap'), el('h3', null, 'What the lab did just now'), log);
+    box.children[1].append(table);
   }
 
   // --- The loop --------------------------------------------------------------------------
@@ -970,8 +1032,36 @@
     updateNudges();
     updateNotices();
   }
+  function middle(xs) {
+    if (!xs.length) return null;
+    const s = xs.slice().sort((a, b) => a - b);
+    return s[Math.floor(s.length / 2)];
+  }
+  function remember() {
+    if (!M.on) return;
+    R.rate = M.reads; R.busy = M.cpu; R.n = S.cfg.app.n;
+    if (M.p99 != null) { R.p99 = M.p99; R.recent = (R.recent || []).concat(M.p99).slice(-10); }
+    R.errors = (R.errors || 0) + (M.readErr + M.writeErr) * DT;
+    if (R.broke && M.p99 != null) R.worst = Math.max(R.worst || 0, M.p99);
+    // One server's limit as you found it: the most visitors it kept fast for 3 seconds.
+    R.fastFor = M.usable === 1 && M.p99 != null && M.p99 < 100 && M.waiting < 0.05 * M.reads ? (R.fastFor || 0) + DT : 0;
+    if (R.fastFor >= 3) R.bestOne = Math.max(R.bestOne || 0, M.reads);
+  }
+  let appSig = '';
   function tick() {
+    const st = Lab.live.state, ready = !!(st && st.ready);
+    if (ready && !wasReady) {   // the lab just finished getting ready: size the mission to this computer
+      wasReady = true;
+      setRange();
+      if (guided()) enter(P.at, true); else setBoard(S, true);
+    }
+    wasReady = ready;
+    updateSetup();
     M = Lab.step(S, D, DT);
+    const sig = D.appState.join();
+    if (sig !== appSig) { appSig = sig; dirty.panel = true; }
+    if (ready) { remember(); runTasks(); }
+    updateHood();
     while (D.out.length) {
       const o = D.out.shift();
       toast(o.label + '.', o.watch || '', 8000);
@@ -983,6 +1073,13 @@
     updateGauges(charts);
   }
 
+  function setRange() {
+    const top = Lab.K.max, r = $('rate');
+    if (!top) return;
+    r.min = 50; r.step = 50; r.max = top;   // every mission's rate is a multiple of 50, so it sits on a stop
+    $('rate-top').textContent = fmt(top);
+    syncTraffic();
+  }
   function start(snapshot) {
     let saved = null;
     try { saved = JSON.parse(localStorage.getItem(KEY)); } catch (e) { saved = null; }
@@ -990,11 +1087,12 @@
     buildOnce();
     readColors();
     if (guided()) enter(P.at, true);
-    else { const keep = P.free || MS[0].start(); P.mode = 'guided'; P.free = keep; goFree(); }
+    else { const keep = P.free || MS[0].start(Lab.K); P.mode = 'guided'; P.free = keep; goFree(); }
     fit();
     render();
 
-    $('run').addEventListener('click', () => { S.run = !S.run; syncTraffic(); save(); });
+    $('run').addEventListener('click', () => { S.run = !S.run; syncTraffic(); Lab.settle(S, D); save(); });
+    $('hood').addEventListener('toggle', () => { hoodAt = 0; updateHood(); });
     const rate = (e) => { $('rate-out').textContent = fmt(+e.target.value); setCfg('client', 'reads', +e.target.value, true); };
     $('rate').addEventListener('input', rate);
     $('rate').addEventListener('change', rate);

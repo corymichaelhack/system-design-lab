@@ -81,6 +81,7 @@ code { font: 13px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
 .bar i.is-done { background: var(--good); border-color: var(--good); }
 .bar i.is-at { background: var(--hi); border-color: var(--hi-edge); }
 .bar i.gap { margin-left: 5px; }
+.bar i.is-soon { background: transparent; border-style: dashed; }
 .modes { display: flex; padding: 3px; border-radius: 999px; background: var(--soft); border: 1px solid var(--line); }
 .modes button { border: 0; background: transparent; padding: 5px 14px; border-radius: 999px; font-size: 14px; font-weight: 600; color: var(--ink-2); cursor: pointer; }
 .modes button[aria-pressed="true"] { background: var(--surface); color: var(--ink); box-shadow: var(--shadow); }
@@ -146,7 +147,9 @@ code { font: 13px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
 .rate-text { font-size: 15px; font-weight: 500; }
 .rate-text output { font-weight: 700; font-variant-numeric: tabular-nums; }
 .rate input { width: 100%; accent-color: var(--ink); }
-.marks i { position: absolute; bottom: 0; transform: translateX(-50%); font: 600 15px/1 var(--hand); color: var(--ink-2); white-space: nowrap; }
+.marks i { position: absolute; bottom: 0; font: 600 15px/1 var(--hand); color: var(--ink-2); white-space: nowrap; }
+.marks i:first-child { left: 10px !important; }
+.marks i:last-child { right: 10px !important; left: auto; }
 .tray { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 16px; border-top: 1px solid var(--line); background: var(--soft); }
 .tray-label { font-size: 14px; font-weight: 600; color: var(--ink-2); margin-right: 4px; }
 .tile { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px 6px 6px; border: 1.5px solid var(--edge, var(--line)); border-radius: 12px; background: var(--surface);
@@ -274,6 +277,36 @@ code { font: 13px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
 .panel details > * + * { margin-top: 10px; }
 
 .about { padding: 14px 16px; }
+.about h3 { font: 600 13px/1.3 var(--body); letter-spacing: .05em; text-transform: uppercase; color: var(--ink-2); margin-top: 16px; }
+.hood { border-collapse: collapse; font-size: 14px; min-width: 560px; }
+.hood th { text-align: left; font-size: 12.5px; letter-spacing: .05em; text-transform: uppercase; color: var(--ink-2); padding: 4px 16px 4px 0; }
+.hood td { padding: 5px 16px 5px 0; border-top: 1px solid var(--line); vertical-align: top; }
+.hood td.n { font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
+.mono, .hood-log code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+.hood-log { display: grid; gap: 6px; margin-top: 8px; font-size: 14px; }
+.hood-log li { display: grid; grid-template-columns: 84px 1fr; gap: 0 10px; }
+.hood-log .when { color: var(--ink-2); font-variant-numeric: tabular-nums; grid-row: span 2; }
+.hood-log code { color: var(--ink-2); }
+.panel .tech { font-size: 14px; color: var(--ink-2); }
+.yours { background: var(--soft); border-radius: 10px; padding: 10px 12px; display: grid; gap: 4px; }
+.yours h3 { margin-top: 0; }
+.done .note { font-size: 15px; color: var(--ink-2); }
+
+/* Getting ready: a card over the board until every part is running. */
+.setup { position: absolute; inset: 0; z-index: 8; display: grid; place-items: center; padding: 16px; background: color-mix(in srgb, var(--board) 86%, transparent); backdrop-filter: blur(2px); }
+.setup-card { width: min(520px, 100%); background: var(--surface); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); padding: 20px 22px; display: grid; gap: 10px; }
+.setup-card h2 { font: 700 22px/1.2 var(--display); }
+.setup-card p { color: var(--ink-2); }
+.steps { display: grid; gap: 8px; margin-top: 4px; }
+.steps li { display: grid; grid-template-columns: 26px 1fr; gap: 0 10px; align-items: center; }
+.steps .mark { width: 22px; height: 22px; border-radius: 50%; border: 1.5px solid var(--line); display: grid; place-items: center; font-size: 12px; font-weight: 700; grid-row: span 2; }
+.steps .is-done .mark { background: var(--good); border-color: var(--good); color: #fff; }
+.steps .is-doing .mark { border-color: var(--hi-edge); background: var(--hi); animation: breathe 1.4s ease-in-out infinite; }
+.steps .is-failed .mark { background: var(--critical); border-color: var(--critical); color: #fff; }
+.steps .is-waiting { color: var(--ink-2); }
+.steps small { color: var(--ink-2); font-size: 13.5px; }
+.why { white-space: pre-wrap; max-height: 160px; overflow: auto; font-size: 12.5px; background: var(--soft); border-radius: 8px; padding: 8px 10px; }
+@keyframes breathe { 50% { transform: scale(.82); } }
 .about p { max-width: 70ch; margin-top: 10px; color: var(--ink-2); }
 .tablewrap { overflow-x: auto; margin-top: 12px; }
 .cal { border-collapse: collapse; font-size: 14px; min-width: 560px; }
@@ -292,6 +325,9 @@ dialog::backdrop { background: rgba(19, 21, 28, .5); }
 #map-list .is-done .mark { background: var(--good); border-color: var(--good); color: #fff; }
 #map-list b { font-weight: 600; }
 #map-list small { color: var(--ink-2); font-size: 14px; }
+#map-list button.is-soon { cursor: default; opacity: .6; }
+#map-list button.is-soon:hover { background: transparent; }
+#map-list .is-soon .mark { border-style: dashed; }
 
 /* On a wide screen the lesson stays beside the board and scrolls on its own; the tasks stay in sight. */
 @media (min-width: 1121px) {
@@ -318,6 +354,6 @@ dialog::backdrop { background: rgba(19, 21, 28, .5); }
   .bar i { width: 9px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .nudge, .node { animation: none; }
+  .nudge, .node, .steps .is-doing .mark { animation: none; }
   .task .hold i { transition: none; }
 }

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Stops everything the design lab started. Your links stay in the database for
+# next time; ./stop --forget deletes them too, so the next start begins fresh.
+set -euo pipefail
+cd "$(dirname "$0")"
+export LAB_ROOT="$PWD"
+
+forget=()
+[[ "${1:-}" == "--forget" ]] && forget=(--volumes)
+docker compose -f problems/url-shortener/lab.compose.yaml down --remove-orphans ${forget[@]+"${forget[@]}"}   # (empty arrays trip set -u on macOS bash 3.2)
+docker compose down
+echo "The design lab has stopped."

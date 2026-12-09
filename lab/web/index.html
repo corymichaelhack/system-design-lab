@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Testing Design Lab</title>
-<meta name="claude:search" content="A friendly, hands-on way to learn system design by building a link shortener one small step at a time. Twelve guided missions each ask one question and add one idea: a load balancer, more servers, a cache, a click queue, a rate limit, a database copy, automatic failover and shards. Drag blocks onto a whiteboard, send visitors through the design, break it on purpose and watch what happens, in plain language for beginners. Includes interview phrases and a free build mode.">
+<meta name="claude:search" content="A friendly, hands-on way to learn system design by building a link shortener one small step at a time, on a real system running on your own computer. Guided missions each ask one question and add one idea: one server and its limit, a load balancer, more servers, a server that crashes. Every block is a real container, the visitors are real requests sent by k6, and every number is measured. Plain language for beginners, with interview phrases and a free build mode.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=Caveat:wght@600&family=Figtree:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -19,7 +19,7 @@
   </div>
   <button class="progress" id="progress" type="button" aria-haspopup="dialog" title="See all missions">
     <span class="bar" id="bar" aria-hidden="true"></span>
-    <span id="progress-text">Mission 1 of 12</span>
+    <span id="progress-text">Mission 1</span>
   </button>
   <div class="modes" role="group" aria-label="How you want to work">
     <button type="button" id="mode-guided" aria-pressed="true">Guided</button>
@@ -36,8 +36,8 @@
         <button class="btn primary" id="run" type="button">Pause</button>
         <label class="rate" for="rate" id="rate-box">
           <span class="rate-text">Visitors: <output id="rate-out" for="rate">1,000</output> a second</span>
-          <input id="rate" type="range" min="500" max="14000" step="500" value="1000">
-          <span class="marks" aria-hidden="true"><i style="left:25.9%">a normal day</i><i style="left:85.2%">the big day</i></span>
+          <input id="rate" type="range" min="50" max="1000" step="50" value="200">
+          <span class="marks" aria-hidden="true"><i style="left:0">a few</i><i style="right:0">up to <span id="rate-top">–</span>, all your computer can send</i></span>
         </label>
         <button class="btn quiet" id="reset" type="button">Start this mission over</button>
       </div>
@@ -56,6 +56,7 @@
           </div>
         </div>
         <div class="toast" id="toast" role="status" hidden></div>
+        <div class="setup" id="setup" role="status" aria-live="polite" hidden></div>
       </div>
       <ul class="key" aria-label="What the moving dots mean">
         <li><i class="k-read"></i>a click on a link</li>
@@ -77,11 +78,10 @@
       <section class="panel card" id="panel" aria-live="polite" aria-label="The block you picked"></section>
     </div>
 
-    <details class="about card">
-      <summary>Is any of this real?</summary>
-      <p>The board is a model. Nothing here sends a real request. It follows your visitors through whatever you built with arithmetic: how full each part is, what waits, and what fails.</p>
-      <p>The numbers behind it are real, though. They were measured in a lab that runs this same link shortener in Docker on one laptop. So the board shows what to expect and what to look for. To know for sure, you measure.</p>
-      <div class="tablewrap"><table class="cal" id="cal"></table></div>
+    <details class="about card" id="hood">
+      <summary>Under the hood: what is running on your computer</summary>
+      <p>Every block on the board is a real program in a Docker container. The visitors are real requests, sent by k6. Every number under the board is measured: what visitors saw comes from the front door every request passes through, how busy each part is comes from Docker, and the database's work comes from Postgres itself.</p>
+      <div id="hood-body"></div>
     </details>
   </div>
 </main>
@@ -92,8 +92,8 @@
 </dialog>
 
 <script src="js/blocks.js"></script>
-<script src="js/model.js"></script>
-<script src="js/url-shortener.js"></script>
+<script src="js/live.js"></script>
+<script src="/course.js"></script>
 <script src="js/app.js"></script>
 </body>
 </html>

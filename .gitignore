@@ -24,16 +24,19 @@ codes.json
 
 # Experiment runs (scripts/experiment.sh) and the control panel's k6 output; the
 # README keeps the results worth keeping
-url-shortener/load/results/experiments/
-url-shortener/load/results/panel-k6.txt
-url-shortener/load/results/cpu/
-url-shortener/load/results/code-generation/
-url-shortener/load/results/sharding/
-url-shortener/load/results/add-shard/
-url-shortener/load/results/failover/
+problems/url-shortener/load/results/experiments/
+problems/url-shortener/load/results/panel-k6.txt
+problems/url-shortener/load/results/cpu/
+problems/url-shortener/load/results/code-generation/
+problems/url-shortener/load/results/sharding/
+problems/url-shortener/load/results/add-shard/
+problems/url-shortener/load/results/failover/
 __pycache__/
 # The live shard layout (SHARD_LAYOUT_FILE), written by scripts/add-shard.sh
-url-shortener/runtime/*
-!url-shortener/runtime/.gitkeep
+problems/url-shortener/runtime/*
+!problems/url-shortener/runtime/.gitkeep
 # pg_dump backups taken before experiments that rewrite the db data folders
-url-shortener/backups/
+problems/url-shortener/backups/
+# What the lab writes while it runs: the codes the visitors click, the front door's target
+lab/runtime/*
+!lab/runtime/.gitkeep

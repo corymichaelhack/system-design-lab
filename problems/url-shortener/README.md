@@ -612,7 +612,7 @@ steps in [EXPERIMENTS.md](EXPERIMENTS.md#before-the-first-run)).
 
 ```sh
 python3 panel/server.py      # from url-shortener/; then open http://localhost:8090; Ctrl-C to stop
-# From the repo root: python3 url-shortener/panel/server.py
+# From the repo root: python3 problems/url-shortener/panel/server.py
 ```
 
 The panel draws the architecture, with what users see updating every second.
