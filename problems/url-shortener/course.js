@@ -29,7 +29,9 @@
     limit: (K) => nice(0.4 * one(K)),
     push: (K) => nice(0.8 * one(K)),
     scale: (K) => nice(1.3 * one(K)),
-    crash: (K) => Math.min(nice(2.1 * one(K)), nice(0.8 * (K.max || 3 * one(K)))),
+    // Two servers at about 70% each: one alone is well past its limit, and two still fit
+    // in a computer's fast cores (with three, a Mac with efficiency cores ran out of fast ones).
+    crash: (K) => Math.min(nice(1.4 * one(K)), nice(0.8 * (K.max || 3 * one(K)))),
   };
 
   Lab.SCENARIO = {
@@ -156,25 +158,25 @@
         title: 'What happens when a server crashes?',
         intro: (K) => [
           `Computers fail. Disks die, programs crash, someone trips over a cable. With servers running day and night, one of them will go down sooner or later. What matters is what your visitors see when it does.`,
-          `You have three servers and ${num(rate.crash(K))} visitors a second. Let's pull the plug on one. This is a real crash: the lab kills the server's process with no warning.`,
+          `You have two servers and ${num(rate.crash(K))} visitors a second. Let's pull the plug on one. This is a real crash: the lab kills the server's process with no warning.`,
         ],
         tasks: [
           { text: `Click the <b>App servers</b> and press <b>Crash one server</b>`, target: 'app', ctl: 'act.kill', hold: 3, test: (x) => dead(x) && x.M.viaLb && x.M.readOk > 0 },
-          { text: `Two servers are left, and they are struggling. Add a spare, so replies are fast even with one down`, target: 'app', ctl: 'set.n', hint: `Press + to add a fourth server. Leave the crashed one off.`, hold: 4,
-            test: (x) => dead(x) && x.M.usable >= 3 && x.M.reads >= 0.9 * rate.crash(Lab.K) && x.M.p99 < 100 },
+          { text: `One server is left, and it can't keep up. Add a spare, so replies are fast even with one down`, target: 'app', ctl: 'set.n', hint: `Press + to add a third server. Leave the crashed one off.`, hold: 4,
+            test: (x) => dead(x) && x.M.usable >= 2 && x.M.reads >= 0.9 * rate.crash(Lab.K) && x.M.p99 < 100 },
         ],
         unlock: ['app:kill'],
         gauges: ['errors', 'speed', 'busy'],
         done: {
           learned: [
             `Look at the errors. The load balancer noticed the dead server straight away and sent everyone to the others. At most a handful of requests that were inside the crashed server at that moment were lost.`,
-            `But two servers could not carry the work of three, so replies got slow. That is why teams run <b>one more server than they need</b>. When one fails, nobody notices.`,
+            `But one server could not carry the work of two, so replies got slow. That is why teams run <b>one more server than they need</b>. When one fails, nobody notices.`,
           ],
           words: [['Redundancy', 'Having a spare, so that one failure does not hurt.'], ['N+1', 'Running one more of something than you need.'], ['Failover', 'Moving work away from a part that failed, to one that works.']],
           say: `I'd run N+1 app servers, so we can lose one at peak and still meet the latency goal.`,
           yours: (K, R) => `When the server crashed, ${R.errors < 1 ? 'no visitor got an error' : `${num(R.errors)} request${Math.round(R.errors) === 1 ? '' : 's'} failed`}. The slowest replies went from ${ms(R.before)} to ${ms(R.worst)}, and back to ${ms(R.p99)} with a spare.`,
         },
-        start: (K) => mk(SCALED, { client: visitors(rate.crash(K)), app: { n: 3 } }),
+        start: (K) => mk(SCALED, { client: visitors(rate.crash(K)), app: { n: 2 } }),
       },
     ],
 
