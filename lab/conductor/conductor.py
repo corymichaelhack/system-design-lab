@@ -47,6 +47,7 @@ WEB = ROOT / "lab" / "web"
 DOOR_LOG = RUNTIME / "door.log"
 DOOR_TARGET = RUNTIME / "door-target.conf"
 MACHINE_FILE = RUNTIME / "machine.json"
+BOARD_FILE = RUNTIME / "board.json"     # the board as it stands, for a conductor that restarts
 SOCKET = "/var/run/docker.sock"
 
 SERVERS = 6          # app-1 to app-6 in lab.compose.yaml
@@ -328,7 +329,6 @@ class Lab:
         self.actions = deque()
         self.crashed = set()        # servers you crashed, kept down until you start them again
         # Blocks you switched off: still on the board, kept down until you switch them on.
-        # Kept in memory only: if the conductor restarts, they are switched back on.
         self.off = set()
         self.resets = 0             # goes up at every fresh start, so a step that was under way can tell
         self.acting = False         # an action of yours is being carried out right now
@@ -356,6 +356,56 @@ class Lab:
         else:
             self.events.appendleft({"t": time.time(), "text": text, "command": command})
         log(text + (f"  ({command})" if command else ""))
+
+    def keep(self):
+        """Writes the board down, so a conductor that restarts can carry on where it was.
+        Call it with the lock held."""
+        board = {"want": {k: self.want.get(k) for k in ("blocks", "servers", "rate", "on", "cfg")},
+                 "crashed": sorted(self.crashed), "off": sorted(self.off)}
+        try:
+            tmp = BOARD_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(board))
+            tmp.replace(BOARD_FILE)
+        except OSError as e:
+            log(f"could not write the board down: {e}")
+
+    def recall(self):
+        """When only the conductor restarted (after an update, say) and the lab's containers
+        kept running, carry on with the board as it was: the design, the servers you crashed
+        and the blocks you switched off. After ./stop, or after your computer restarts,
+        nothing is running, and the lab starts small with no visitors, as on a first start."""
+        try:
+            status, db = DOCKER.get("/containers/lab-db/json", timeout=5)
+            if status != 200 or not db["State"]["Running"]:
+                return
+            saved = json.loads(BOARD_FILE.read_text())
+            want = saved["want"]
+            blocks, servers, rate, on = (want[k] for k in ("blocks", "servers", "rate", "on"))
+            if not (isinstance(blocks, list) and NEEDED <= set(blocks) <= BLOCKS
+                    and type(servers) is int and 1 <= servers <= SERVERS
+                    and type(rate) is int and rate >= 1 and type(on) is bool):
+                raise ValueError("not a board this lab can run")
+            cfg = EXTRA.read_cfg(want.get("cfg"))
+            crashed = {i for i in saved["crashed"] if type(i) is int and 1 <= i <= servers}
+            off = {b for b in saved["off"] if b in EXTRA.BLOCKS and b in blocks}
+            running = None
+            status, v = DOCKER.get("/containers/lab-visitors/json", timeout=5)
+            if status == 200 and v["State"]["Running"]:
+                # The visitors kept arriving. Knowing their rate, the lab leaves them alone.
+                env = dict(e.split("=", 1) for e in v["Config"]["Env"] if "=" in e)
+                running = int(env["RATE"]) if env.get("RATE", "").isdigit() else None
+        except FileNotFoundError:
+            return   # no board was written down yet
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            log(f"could not read the board back, so starting small: {e}")
+            return
+        with self.lock:
+            self.want = {"blocks": sorted(blocks), "servers": servers, "rate": rate, "on": on, "cfg": cfg}
+            self.crashed, self.off, self.rate_running = crashed, off, running
+            # The app servers already run with the board's switches. Starting from the usual
+            # ones instead would restart every server twice: once to those, and once back.
+            self.env = EXTRA.app_env(set(blocks), cfg)
+        self.event("The lab restarted and carries on with the board as it was")
 
     def compose(self, *args, timeout=600, rate=None):
         env = {**self.env, "SERVER_CPU_QUOTA": str(self.machine.get("quota", 10000)),
@@ -413,6 +463,8 @@ class Lab:
             self.measure()
             self.step("measure", "done", f"One server handles about {self.machine['one']:,} visitors a second")
             with self.lock:
+                # A board from before this measurement may ask for more than the computer can send.
+                self.want["rate"] = min(self.want["rate"], self.machine["max"])
                 self.ready = True
                 self.changed.notify_all()
             self.event("The lab is ready")
@@ -485,7 +537,11 @@ class Lab:
             raise RuntimeError("The measurement got no answers from the app server.")
         rate = max(50, int(0.5 * self.machine["serverCpus"] / (cores_low["lab-app-1"] / low["readOk"])))
         best = None
-        for _ in range(16):
+        # Each step is 12% more visitors. The search ends by itself: past some rate the
+        # server falls behind, or the visitors' own container does. Sixty steps is 900 times
+        # the first rate, far past any computer, so running out of steps means something
+        # is wrong, and the lab says so instead of settling for a number that is too low.
+        for _ in range(60):
             seen, cores = visitors(rate, 8)   # k6 takes a few seconds to reach a new rate
             # One slow sample can be a hiccup: a pause of a second somewhere on your computer,
             # not the server running out of room. A server that is really full stays slow, so
@@ -503,6 +559,10 @@ class Lab:
                 break
             best = (rate, seen, cores)
             rate = int(rate * 1.12)
+        else:
+            self.compose("rm", "-sf", "visitors", timeout=60)
+            raise RuntimeError(f"The measurement never found one server's limit: it still answered "
+                               f"fast at {best[0]:,} visitors a second. Press Try again.")
         self.compose("rm", "-sf", "visitors", timeout=60)
         if not best:
             raise RuntimeError("One app server could not keep up with even a few visitors.")
@@ -574,8 +634,11 @@ class Lab:
         blocks, n = set(want["blocks"]), want["servers"]
         done = True
         with self.lock:   # a fresh start may arrive at any moment and clears both
+            before = (set(self.crashed), set(self.off))
             self.crashed = {i for i in self.crashed if i <= n}
             self.off &= blocks
+            if (self.crashed, self.off) != before:
+                self.keep()
         # The blocks with containers of their own. They start before the app servers
         # learn about them, and stop only after the app servers have let go of them.
         extra = {svc: b["name"] for name, b in EXTRA.BLOCKS.items() for svc in b["services"]}
@@ -700,6 +763,7 @@ class Lab:
             with self.lock:
                 if self.resets == resets:
                     change()
+                    self.keep()
 
         if block == "app" and action == "kill":
             up = [i for i in range(1, n + 1) if i not in self.crashed and self.containers.running(f"lab-app-{i}")]
@@ -713,6 +777,7 @@ class Lab:
             with self.lock:
                 again = sorted(i for i in self.crashed if i <= n)
                 self.crashed.clear()
+                self.keep()
             if again:
                 names = [f"app-{i}" for i in again]
                 self.busy = "Starting " + words(names)
@@ -734,6 +799,7 @@ class Lab:
             else:
                 with self.lock:
                     self.off.discard(block)
+                    self.keep()
                 self.busy = f"Starting {b['name']}"
                 ok, out = self.compose("up", "-d", "--no-deps", "--wait", *services, timeout=120)
                 self.event(f"Switched {b['name']} back on" if ok else f"Could not start {b['name']}: {out[-200:]}",
@@ -767,6 +833,7 @@ class Lab:
                 self.actions.clear()
                 self.resets += 1
             self.want = {"blocks": sorted(blocks), "servers": servers, "rate": rate, "on": on, "cfg": cfg}
+            self.keep()
             self.changed.notify_all()
 
     def add_action(self, block, action):
@@ -861,6 +928,9 @@ class Lab:
         if not DOOR_TARGET.exists():
             DOOR_TARGET.write_text("server app-1:8000 resolve;\n")
         self.target = DOOR_TARGET.read_text().strip()
+        self.recall()
+        with self.lock:
+            self.keep()   # a board left from before ./stop must not come back at a later restart
         for target in (self.containers.poll_forever, self.traffic.follow_forever, self.work_forever, self.prepare):
             threading.Thread(target=target, daemon=True).start()
         threading.Thread(target=self.database.poll_forever, args=(self.containers,), daemon=True).start()

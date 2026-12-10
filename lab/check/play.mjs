@@ -69,6 +69,7 @@ function tidy(s) {        // mirrors app.js tidy
   const out = { v: 1, nodes: {}, cfg: {}, run: s.run !== false };
   for (const t of Lab.ORDER) {
     out.cfg[t] = Object.assign({}, BL[t].defaults, s.cfg[t]);
+    for (const k of BL[t].settings) if (k.type === 'stepper') out.cfg[t][k.key] = Math.max(k.min, Math.min(k.max, +out.cfg[t][k.key] || k.min));
     const n = s.nodes[t];
     if (n && isFinite(n.x) && isFinite(n.y)) out.nodes[t] = { x: +n.x, y: +n.y };
     else if (BL[t].fixed) out.nodes[t] = { x: BL[t].slot[0], y: BL[t].slot[1] };
@@ -177,8 +178,8 @@ function remember() {     // mirrors app.js remember
 function tick() {         // mirrors app.js tick (minus drawing, and minus re-entering when the lab becomes ready)
   const st = Lab.live.state, ready = !!(st && st.ready);
   M = Lab.step(S, D, DT);
-  if (ready) { remember(); runTasks(); }
-  runTasks();             // app.js runs the tasks a second time here, so a hold fills twice as fast as DT says
+  if (ready) remember();
+  runTasks();
 }
 
 // --- The moves a learner makes ----------------------------------------------------------------

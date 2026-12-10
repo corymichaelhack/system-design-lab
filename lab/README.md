@@ -36,8 +36,13 @@ it also means a rolling restart.
 
 You can also switch a block off without taking it off the board. The conductor
 stops its container, and the app servers still expect it to be there. That is how
-mission 6 shows what a cache outage does. The conductor keeps "switched off" in
-memory only: if the conductor itself restarts, the block is switched back on.
+mission 6 shows what a cache outage does.
+
+The conductor writes the board down in `runtime/board.json`: the design, the servers
+you crashed and the blocks you switched off. If only the conductor restarts (after an
+update, for example) while the lab's containers keep running, it reads the board back
+and carries on. After `./stop`, or after your computer restarts, nothing is running,
+so the lab starts small with no visitors.
 
 The page never pretends. If a container is still starting, the board says so. If one
 crashed, it shows as crashed until you start it again.

@@ -70,6 +70,8 @@
     const out = { v: 1, nodes: {}, cfg: {}, run: s.run !== false };
     for (const t of Lab.ORDER) {
       out.cfg[t] = Object.assign({}, BL[t].defaults, s.cfg[t]);
+      // A design saved when a stepper went further (ten servers, once) comes back inside today's limits.
+      for (const k of BL[t].settings) if (k.type === 'stepper') out.cfg[t][k.key] = clamp(+out.cfg[t][k.key] || k.min, k.min, k.max);
       const n = s.nodes[t];
       if (n && isFinite(n.x) && isFinite(n.y)) out.nodes[t] = { x: +n.x, y: +n.y };
       else if (BL[t].fixed) out.nodes[t] = { x: BL[t].slot[0], y: BL[t].slot[1] };
@@ -1080,7 +1082,7 @@
     M = Lab.step(S, D, DT);
     const sig = D.appState.join() + '|' + M.cacheState;   // what a panel's buttons depend on
     if (sig !== appSig) { appSig = sig; dirty.panel = true; }
-    if (ready) { remember(); runTasks(); }
+    if (ready) remember();
     updateHood();
     while (D.out.length) {
       const o = D.out.shift();

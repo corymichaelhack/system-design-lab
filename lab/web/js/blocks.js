@@ -67,7 +67,7 @@
       what: 'The program that does the work. It takes a short link, looks up where it leads, and sends the visitor there. One server can only do so much at once.',
       defaults: { n: 1, hardware: 'shared', fallback: false, redisTimeout: 500, limiter: false, pool: 5, codes: 'sequence' },
       settings: [
-        { key: 'n', label: 'How many servers', type: 'stepper', min: 1, max: 10, env: 'RUBY_REPLICAS' },
+        { key: 'n', label: 'How many servers', type: 'stepper', min: 1, max: 6, env: 'RUBY_REPLICAS' },   // the lab has six: app-1 to app-6 in lab.compose.yaml
         { key: 'fallback', label: 'If the cache stops answering', type: 'choice',
           options: [[false, 'Show an error'], [true, 'Ask the database instead']] },
         { key: 'limiter', label: 'Limit how fast one person can create links', type: 'choice', env: 'RATE_LIMIT_ENABLED',
