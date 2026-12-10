@@ -92,6 +92,9 @@ class Shortener < Sinatra::Base
         redis: redis,
         ttl: Integer(ENV.fetch("CACHE_TTL", "3600")),
         negative_ttl: Integer(ENV.fetch("CACHE_NEGATIVE_TTL", "30")),
+        # CACHE_FALLBACK=false answers 503 when Redis is unavailable, instead of
+        # reading Postgres alone: the unsafe behaviour, kept for a course mission.
+        fallback: ENV.fetch("CACHE_FALLBACK", "true") == "true",
         on_lookup: ->(result) { Metrics::CACHE_LOOKUPS.increment(labels: { result: result.to_s }) },
         on_write: ->(result) { Metrics::CACHE_WRITES.increment(labels: { result: result.to_s }) }
       )
@@ -209,6 +212,15 @@ class Shortener < Sinatra::Base
     headers "Retry-After" => "1"
     status 503
     { error: "database unavailable, try again" }.to_json
+  end
+
+  # Only with CACHE_FALLBACK=false. No log line per request: CachedUrlStore already
+  # logs when the circuit opens, and a line for each failed request would flood it.
+  error CachedUrlStore::Unavailable do
+    content_type :json
+    headers "Retry-After" => "1"
+    status 503
+    { error: "cache unavailable" }.to_json
   end
 
   private

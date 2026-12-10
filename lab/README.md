@@ -24,6 +24,12 @@ lab/
 4. Once a second the page asks for the state (`GET /api/state`) and draws it: which
    containers run, what visitors saw, how busy each part is.
 
+Some blocks change how the app servers work. The cache is one: the app has to be
+told to use it. When you add such a block, the conductor starts the block's
+container, then restarts the app servers one at a time with the new setting. This
+is called a **rolling restart**. Behind a load balancer, the other servers carry the
+visitors while one restarts, so nobody sees an error.
+
 The page never pretends. If a container is still starting, the board says so. If one
 crashed, it shows as crashed until you start it again.
 
@@ -34,9 +40,12 @@ crashed, it shows as crashed until you start it again.
 | Visitors answered, errors, slowest replies (p99) | The front door's log. Every visitor passes through `lab-door` (nginx), which writes the status and time of each request to `runtime/door.log`. |
 | How busy each server is | Docker's CPU stats for each container, as a share of what the server is allowed. |
 | Database lookups and saves | Postgres's own transaction counter. |
+| Answered from memory | Redis's own counters: lookups it answered (hits) and lookups it could not (misses). |
 
 The visitors are [k6](https://k6.io), sending clicks on 100,000 real links, and one
-new link for every hundred clicks.
+new link for every hundred clicks. A few links are far more popular than the rest,
+as on the real internet: about half of all clicks go to the 1,000 most popular
+links. That is what makes a cache useful.
 
 ## Fair servers, and missions sized to your computer
 
@@ -54,12 +63,15 @@ delete `runtime/machine.json` and run `./start` again.
 
 ## How a problem plugs in
 
-A problem lives in `problems/<name>/` and gives the lab two files:
+A problem lives in `problems/<name>/` and gives the lab three files:
 
 - **`lab.compose.yaml`**: every container the problem could ever need, with fixed
   names (`lab-app-1` ... `lab-app-6`, `lab-db`, `lab-lb`, `lab-door`,
-  `lab-visitors`). The conductor only starts and stops them. It never writes a
-  compose file.
+  `lab-visitors`, `lab-cache`). The conductor only starts and stops them. It never
+  writes a compose file.
+- **`lab.blocks.py`**: the problem's own blocks. For each one: its container, the
+  app setting it switches on, and how it is measured. The conductor loads this file
+  when it starts.
 - **`course.js`**: the missions. Each one has a question, an intro, tasks that check
   the live numbers, what you learned, and a "What you measured" line. Numbers come
   from `K` (what the lab measured on your computer), so write `rate.scale(K)`, not
@@ -77,7 +89,7 @@ other `Host` header are refused.
 
 | Request | What it does |
 | --- | --- |
-| `GET /api/state` | Setup steps, containers, numbers, and the log of what the lab did |
+| `GET /api/state` | Setup steps, containers, each block's numbers, and the log of what the lab did |
 | `POST /api/design` | The design you want: blocks, servers, visitors a second, on or paused |
 | `POST /api/action` | Something you do to a block: `app` `kill` (crash a server) or `app` `start` |
 | `POST /api/retry` | Try the setup again after it failed |
@@ -97,6 +109,10 @@ repo you trust.
   again.
 - **Under the hood**, at the bottom of the page, lists every container and every
   command the lab ran.
+- If a block will not start, the lab says why under the hood and tries again every
+  few seconds. The app servers are not told about a block until it runs.
+- After you update the lab, `./start` replaces any container that kept running from
+  the old version.
 - `docker logs lab-conductor` shows the conductor's own log.
 - `./stop` and then `./start` puts everything back the way it was. `./stop --forget`
   also deletes the database.

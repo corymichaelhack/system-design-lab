@@ -20,6 +20,7 @@ computer. That's why it is careful:
 Python standard library only.
 """
 import http.client
+import importlib.util
 import json
 import math
 import os
@@ -27,6 +28,7 @@ import re
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -49,10 +51,24 @@ SOCKET = "/var/run/docker.sock"
 
 SERVERS = 6          # app-1 to app-6 in lab.compose.yaml
 LINKS = 100_000      # links in the database for the visitors to click
-BLOCKS = {"client", "lb", "app", "db"}   # the blocks that run for real so far
-NEEDED = {"client", "app", "db"}         # a design without these can't run
+
+
+def load_blocks():
+    """The problem's own blocks (lab.blocks.py in its folder): their containers, the
+    app switches they set, and how they are measured."""
+    sys.dont_write_bytecode = True   # no __pycache__ in the repo
+    spec = importlib.util.spec_from_file_location("lab_blocks", PROBLEM_DIR / "lab.blocks.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+EXTRA = load_blocks()
+BLOCKS = {"client", "lb", "app", "db"} | set(EXTRA.BLOCKS)   # the blocks that run for real so far
+NEEDED = {"client", "app", "db"}                             # a design without these can't run
 IMAGES = {"db": "postgres:17", "lb": "nginx:1.30-alpine", "door": "nginx:1.30-alpine",
-          "visitors": "grafana/k6:1.4.2", "app-1": "lab-url-shortener/app"}
+          "visitors": "grafana/k6:1.4.2", "app-1": "lab-url-shortener/app",
+          **{b["services"][0]: b["image"] for b in EXTRA.BLOCKS.values()}}
 
 
 def log(message):
@@ -128,22 +144,27 @@ class Containers:
         self.lock = threading.Lock()
         self.by_name = {}
 
-    def poll_forever(self):
+    def refresh(self):
+        """Asks Docker now. The lab does this before it changes anything: a list that is
+        a second old still shows a server that was stopped a moment ago as running."""
         filters = urllib.parse.quote(json.dumps({"label": [f"com.docker.compose.project={PROJECT}"]}))
+        try:
+            status, items = DOCKER.get(f"/containers/json?all=1&filters={filters}", timeout=5)
+            found = {}
+            for c in items or []:
+                name = c["Names"][0].lstrip("/")
+                text = c.get("Status", "")
+                health = "starting" if "health: starting" in text else "unhealthy" if "unhealthy" in text \
+                    else "healthy" if "healthy" in text else None
+                found[name] = {"state": c["State"], "health": health, "image": c["Image"], "status": text}
+            with self.lock:
+                self.by_name = found
+        except Exception as e:  # Docker restarting, for example
+            log(f"could not read the containers: {e}")
+
+    def poll_forever(self):
         while True:
-            try:
-                status, items = DOCKER.get(f"/containers/json?all=1&filters={filters}", timeout=5)
-                found = {}
-                for c in items or []:
-                    name = c["Names"][0].lstrip("/")
-                    text = c.get("Status", "")
-                    health = "starting" if "health: starting" in text else "unhealthy" if "unhealthy" in text \
-                        else "healthy" if "healthy" in text else None
-                    found[name] = {"state": c["State"], "health": health, "image": c["Image"], "status": text}
-                with self.lock:
-                    self.by_name = found
-            except Exception as e:  # Docker restarting, for example
-                log(f"could not read the containers: {e}")
+            self.refresh()
             time.sleep(1)
 
     def get(self, name):
@@ -297,13 +318,18 @@ class Lab:
         self.containers = Containers()
         self.traffic = Traffic()
         self.database = Database()
-        self.cpu = Cpu([f"lab-app-{i}" for i in range(1, SERVERS + 1)] + ["lab-lb", "lab-db", "lab-door", "lab-visitors"])
+        self.probes = EXTRA.probes()   # block -> its own measurement
+        self.cpu = Cpu([f"lab-app-{i}" for i in range(1, SERVERS + 1)] + ["lab-lb", "lab-db", "lab-door", "lab-visitors"]
+                       + [f"lab-{svc}" for b in EXTRA.BLOCKS.values() for svc in b["services"]])
         self.machine = {"cpus": os.cpu_count() or 2}
         self.lock = threading.Lock()
         self.changed = threading.Condition(self.lock)
         self.want = {"blocks": ["client", "app", "db"], "servers": 1, "on": False, "rate": 100}
         self.actions = deque()
         self.crashed = set()        # servers you crashed, kept down until you start them again
+        self.env = dict(EXTRA.APP_ENV)   # the switches app servers are started with, from the board
+        self.env_live = None        # the switches every running app server has; None while unknown
+        self.rolling = None         # the app server restarting right now to pick up new switches
         self.rate_running = None    # the rate the visitors container was started with
         self.target = None          # where the front door sends visitors
         self.busy = None            # what the lab is doing right now, in words
@@ -320,11 +346,14 @@ class Lab:
     # -- words for the page --------------------------------------------------------------
 
     def event(self, text, command=""):
-        self.events.appendleft({"t": time.time(), "text": text, "command": command})
+        if self.events and self.events[0]["text"] == text:
+            self.events[0]["t"] = time.time()   # the same thing again (a retry): one line, with the latest time
+        else:
+            self.events.appendleft({"t": time.time(), "text": text, "command": command})
         log(text + (f"  ({command})" if command else ""))
 
     def compose(self, *args, timeout=600, rate=None):
-        env = {"SERVER_CPU_QUOTA": str(self.machine.get("quota", 10000)),
+        env = {**self.env, "SERVER_CPU_QUOTA": str(self.machine.get("quota", 10000)),
                "RATE": str(rate if rate is not None else (self.rate_running or 100))}
         return run("docker", "compose", "-f", str(COMPOSE_FILE), *args, env=env, timeout=timeout)
 
@@ -343,7 +372,7 @@ class Lab:
             missing = [svc for svc, image in IMAGES.items() if DOCKER.get(f"/images/{image}/json")[0] != 200]
             pulls = [svc for svc in missing if svc != "app-1"]
             if pulls:
-                self.step("parts", "doing", "Downloading the database, nginx and k6 (first time only)")
+                self.step("parts", "doing", "Downloading the database, the cache, nginx and k6 (first time only)")
                 ok, out = self.compose("pull", "--quiet", *pulls, timeout=1800)
                 if not ok:
                     raise RuntimeError("Docker could not download a part. Check your internet connection, "
@@ -359,6 +388,7 @@ class Lab:
             ok, out = self.compose("up", "-d", "--wait", "db", timeout=180)
             if not ok:
                 raise RuntimeError("The database would not start.\n\n" + out[-600:])
+            self.refresh_parts()
             self.step("database", "done")
 
             self.step("links", "doing")
@@ -387,6 +417,21 @@ class Lab:
                     s["state"] = "failed"
             self.failed = str(e)
             log(f"setup failed: {e}")
+
+    def refresh_parts(self):
+        """After the lab is updated, containers that kept running were made from the old
+        lab.compose.yaml: an old front door, for example, has its config in another
+        place, and can no longer be told where to send visitors. `up` leaves a container
+        alone when nothing about it changed, and replaces it when something did."""
+        self.containers.refresh()
+        names = ["door", "lb"] + [f"app-{i}" for i in range(1, SERVERS + 1)] \
+            + [svc for b in EXTRA.BLOCKS.values() for svc in b["services"]]
+        running = [svc for svc in names if self.containers.running(f"lab-{svc}")]
+        if running:
+            ok, out = self.compose("up", "-d", "--no-deps", "--wait", *running, timeout=300)
+            if not ok:
+                raise RuntimeError("Could not bring the lab's parts up to date. ./stop and then ./start "
+                                   "starts them fresh.\n\n" + out[-600:])
 
     def size_servers(self):
         """How big one app server is: a share of a core, so the missions fit your computer.
@@ -473,14 +518,19 @@ class Lab:
     # -- building the design -------------------------------------------------------------
 
     def point_door(self, target):
+        """Sends visitors to another block. True when the front door took the change."""
         if target == self.target and DOOR_TARGET.exists():
-            return
+            return True
         DOOR_TARGET.write_text(target + "\n")
         if self.containers.running("lab-door") or self.compose("ps", "-q", "door")[1]:
-            ok, out = run("docker", "exec", "lab-door", "nginx", "-s", "reload", timeout=20)
+            ok, out = run("docker", "exec", "lab-door", "nginx", "-c", "/etc/nginx/lab/nginx.conf", "-s", "reload",
+                          timeout=20)
             if not ok:
-                log(f"door reload: {out}")
+                # Say so, and try again at the next change: visitors still go the old way.
+                self.event(f"The front door could not switch to {target.split()[1]}: {out[-200:]}")
+                return False
         self.target = target
+        return True
 
     def work_forever(self):
         """Applies the latest design and your actions, one at a time, in order."""
@@ -492,21 +542,52 @@ class Lab:
                 want = dict(self.want)
                 if action is None:
                     self.want["_applied"] = True
+            done = True
             try:
+                self.containers.refresh()
                 if action:
                     self.do(*action)
                 else:
-                    self.apply(want)
+                    done = self.apply(want)
             except Exception as e:
+                done = action is not None
                 self.event(f"Something went wrong: {e}")
             finally:
                 self.busy = None
+            if not done:
+                # A step failed, so the containers don't match the board yet. Try again in a
+                # few seconds, or at once if the board changes first.
+                with self.lock:
+                    self.changed.wait(timeout=5)
+                    self.want.pop("_applied", None)
 
     def apply(self, want):
+        """Makes the running containers match the board. True when they do. False when a
+        step failed: the lab's log says which, and the lab tries again."""
         blocks, n = set(want["blocks"]), want["servers"]
+        done = True
         if want.get("reset"):
             self.crashed.clear()
         self.crashed = {i for i in self.crashed if i <= n}
+        # The blocks with containers of their own. They start before the app servers
+        # learn about them, and stop only after the app servers have let go of them.
+        extra = {svc: b["name"] for name, b in EXTRA.BLOCKS.items() for svc in b["services"]}
+        wanted = {svc for name in blocks & set(EXTRA.BLOCKS) for svc in EXTRA.BLOCKS[name]["services"]}
+        missing = set()   # blocks whose container would not start: the app servers aren't told about them
+        for name in sorted(blocks & set(EXTRA.BLOCKS)):
+            for svc in EXTRA.BLOCKS[name]["services"]:
+                if self.containers.running(f"lab-{svc}"):
+                    continue
+                self.busy = f"Starting {extra[svc]}"
+                ok, out = self.compose("up", "-d", "--no-deps", "--wait", svc, timeout=120)
+                self.event(f"Started {extra[svc]}" if ok else f"Could not start {extra[svc]}: {out[-200:]}",
+                           f"docker compose up -d {svc}")
+                if not ok:
+                    missing.add(name)
+                    done = False
+        self.env = EXTRA.app_env(blocks - missing)
+        if self.env_live != self.env:
+            self.env_live = None   # a change is on its way to the app servers: nothing is in use until it lands
         start = [f"app-{i}" for i in range(1, n + 1)
                  if i not in self.crashed and not self.containers.running(f"lab-app-{i}")]
         stop = [f"app-{i}" for i in range(n + 1, SERVERS + 1) if self.containers.running(f"lab-app-{i}")]
@@ -515,19 +596,32 @@ class Lab:
             ok, out = self.compose("up", "-d", "--no-deps", *start, timeout=180)
             self.event(f"Started {words(start)}" if ok else f"Could not start {words(start)}: {out[-200:]}",
                        "docker compose up -d " + " ".join(start))
+        if self.roll(n):
+            for svc in sorted(set(extra) - wanted):
+                if self.containers.running(f"lab-{svc}"):
+                    self.compose("stop", "-t", "2", svc, timeout=60)
+                    self.event(f"Stopped {extra[svc]}", f"docker compose stop {svc}")
+        else:
+            done = False   # a server still uses a block that is leaving the board: keep the block for now
         if "lb" in blocks and not self.containers.running("lab-lb"):
             self.busy = "Starting the load balancer"
             ok, out = self.compose("up", "-d", "--no-deps", "--wait", "lb", timeout=120)
             self.event("Started the load balancer" if ok else f"Could not start the load balancer: {out[-200:]}",
                        "docker compose up -d lb")
+            done = done and ok
         if not self.containers.running("lab-door"):
-            self.compose("up", "-d", "--no-deps", "--wait", "door", timeout=120)
+            ok, out = self.compose("up", "-d", "--no-deps", "--wait", "door", timeout=120)
+            if not ok:
+                self.event(f"Could not start the front door: {out[-200:]}", "docker compose up -d door")
+                done = False
         target = "server lb:80 resolve;" if "lb" in blocks else "server app-1:8000 resolve;"
         if target != self.target:
-            self.point_door(target)
-            self.event("Visitors now arrive at the load balancer" if "lb" in blocks
-                       else "Visitors now go straight to app server 1",
-                       f"front door → {target.split()[1]}")
+            if self.point_door(target):
+                self.event("Visitors now arrive at the load balancer" if "lb" in blocks
+                           else "Visitors now go straight to app server 1",
+                           f"front door → {target.split()[1]}")
+            else:
+                done = False
         if "lb" not in blocks and self.containers.running("lab-lb"):
             self.compose("stop", "-t", "1", "lb", timeout=60)
             self.event("Stopped the load balancer", "docker compose stop lb")
@@ -544,10 +638,47 @@ class Lab:
                     self.rate_running = rate
                 self.event(f"Visitors: {rate:,} a second" if ok else f"Could not start the visitors: {out[-200:]}",
                            f"RATE={rate} docker compose up -d visitors")
+                done = done and ok
         elif self.containers.running("lab-visitors") or self.rate_running:
             self.compose("rm", "-sf", "visitors", timeout=60)
             self.rate_running = None
             self.event("Visitors paused", "docker compose rm -sf visitors")
+        return done
+
+    def roll(self, n):
+        """A rolling restart: the app servers that run with old switches start again with
+        the new ones, one at a time. Behind a load balancer the others carry the visitors
+        meanwhile, which is how a real team changes a setting without anyone noticing.
+        True when every server that should run does, with the new switches."""
+        done, restarted = True, False
+        for i in range(1, n + 1):
+            if i in self.crashed:
+                continue
+            status, info = DOCKER.get(f"/containers/lab-app-{i}/json", timeout=5)
+            if status != 200 or not info["State"]["Running"]:
+                done = False   # it should be running and isn't: it has picked nothing up
+                continue
+            have = dict(e.split("=", 1) for e in info["Config"]["Env"] if "=" in e)
+            new = {k: v for k, v in self.env.items() if have.get(k) != v}
+            if not new:
+                continue
+            self.busy = f"Restarting app server {i} with its new settings"
+            if restarted:
+                # The load balancer stops trusting a server that went away, for 2 seconds
+                # (fail_timeout in blocks/load-balancer/nginx.conf). Wait until the last
+                # one has visitors again before taking the next one away.
+                time.sleep(3)
+            self.rolling = i
+            ok, out = self.compose("up", "-d", "--no-deps", "--wait", f"app-{i}", timeout=180)
+            restarted = True
+            self.rolling = None
+            done = done and ok
+            switches = " ".join(f"{k}={v}" for k, v in sorted(new.items()))
+            self.event(f"Restarted app server {i} with its new settings" if ok
+                       else f"Could not restart app server {i}: {out[-200:]}",
+                       f"{switches} docker compose up -d app-{i}")
+        self.env_live = dict(self.env) if done else None
+        return done
 
     def do(self, block, action):
         n = self.want["servers"]
@@ -618,6 +749,14 @@ class Lab:
                 return "starting" if info["health"] == "starting" else "up"
             return "off" if info["state"] in ("missing", "created") else "down"
 
+        def extra(name, svc):
+            """A block from lab.blocks.py: up, starting (on the board, not ready yet), or off.
+            Only a container that passes its health check is up."""
+            info = c.get(f"lab-{svc}")
+            if info["state"] == "running" and info["health"] in ("healthy", None):
+                return "up"
+            return "starting" if name in want["blocks"] else "off"
+
         hood = []
         for name, info in sorted(c.all().items()):
             cores = self.cpu.now(name)
@@ -632,7 +771,14 @@ class Lab:
             "visitors": {"on": c.running("lab-visitors"), "rate": self.rate_running},
             "door": self.target.split()[1] if self.target else None,
             "servers": servers,
+            "rolling": self.rolling,
             "lb": {"state": block("lab-lb"), "cpu": self.cpu.now("lab-lb")},
+            # A block's own numbers. inUse: every running app server has its switches.
+            "blocks": {name: {"state": extra(name, b["services"][0]),
+                              "inUse": self.env_live is not None
+                              and all(self.env_live.get(k) == v for k, v in b["env"].items()),
+                              **(self.probes[name].now() if name in self.probes else {})}
+                       for name, b in EXTRA.BLOCKS.items()},
             "db": {"state": block("lab-db"), "perSecond": self.database.per_second()},
             "traffic": self.traffic.now(),
             "events": list(self.events)[:20],
@@ -655,6 +801,8 @@ class Lab:
         for target in (self.containers.poll_forever, self.traffic.follow_forever, self.work_forever, self.prepare):
             threading.Thread(target=target, daemon=True).start()
         threading.Thread(target=self.database.poll_forever, args=(self.containers,), daemon=True).start()
+        for probe in self.probes.values():
+            threading.Thread(target=probe.poll_forever, args=(run, self.containers), daemon=True).start()
 
 
 def words(services):

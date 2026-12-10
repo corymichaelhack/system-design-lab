@@ -279,6 +279,7 @@
       case 'cache': {
         const fill = Math.min(1, M.keys / Lab.CAL.codes);
         if (!D.up.cache) return v('down', 'switched off', 'Remembers nothing right now', { fill: 0, scribble: ['bad', 'off!'] });
+        if (M.cacheState === 'starting') return v('warn', 'starting', 'The app servers are restarting to use it', { fill });
         if (!c.cache.on) return v('off', 'not used', 'The app is skipping it', { fill });
         if (D.cacheSlow) return v('warn', 'slow', D.breaker ? 'The app has stopped waiting for it' : 'Every answer takes too long', { fill, scribble: ['bad', 'slow…'] });
         return v('up', 'working', M.hit == null ? 'Waiting for visitors' : `Answers ${fmt(M.hit * 100)}% from memory`, { fill, scribble: M.hit != null && M.hit < 0.9 && M.on ? ['', 'filling up…'] : null });
@@ -374,7 +375,9 @@
       n.setAttribute('aria-label', `${nameOf(t)}: ${st}. ${v.line}.`);
       const sc = n.querySelector('.scribble');
       setText(sc, v.scribble ? v.scribble[1] : '');
-      sc.className = 'scribble' + (v.scribble && v.scribble[0] ? ' is-' + v.scribble[0] : '');
+      // A note sits above its block. A block at the top of the board has no room there, so its note goes beside it.
+      const beside = S.nodes[t] && S.nodes[t].y < 26;
+      sc.className = 'scribble' + (v.scribble && v.scribble[0] ? ' is-' + v.scribble[0] : '') + (beside ? ' is-beside' : '');
       const viz = n.querySelector('.viz');
       const kind = v.meters ? 'm' + v.meters.length : v.fill != null ? 'fill' : '';
       if (viz.dataset.kind !== kind) {
@@ -991,7 +994,7 @@
     const st = Lab.live.state, box = $('hood-body');
     if (!st || !$('hood').open || Date.now() - hoodAt < 1500) return;
     hoodAt = Date.now();
-    const what = { 'lab-visitors': 'Visitors (k6)', 'lab-door': 'Front door: where the lab measures what visitors see', 'lab-lb': 'Load balancer (nginx)', 'lab-db': 'Database (Postgres)' };
+    const what = { 'lab-visitors': 'Visitors (k6)', 'lab-door': 'Front door: where the lab measures what visitors see', 'lab-lb': 'Load balancer (nginx)', 'lab-db': 'Database (Postgres)', 'lab-cache': 'Cache (Redis)' };
     const table = el('table', 'hood');
     const head = table.createTHead().insertRow();
     for (const h of ['Container', 'What it is', 'State', 'CPU']) head.appendChild(el('th', null, h));
@@ -1046,6 +1049,7 @@
     // One server's limit as you found it: the most visitors it kept fast for 3 seconds.
     R.fastFor = M.usable === 1 && M.p99 != null && M.p99 < 100 && M.waiting < 0.05 * M.reads ? (R.fastFor || 0) + DT : 0;
     if (R.fastFor >= 3) R.bestOne = Math.max(R.bestOne || 0, M.reads);
+    if (guided() && mission().remember) mission().remember(R, ctx());   // a mission's own measurements
   }
   let appSig = '';
   function tick() {

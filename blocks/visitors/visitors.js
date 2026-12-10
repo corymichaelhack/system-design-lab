@@ -30,8 +30,15 @@ export const options = {
   },
 };
 
+// Which link a visitor clicks. A few links are far more popular than the rest, as
+// on the real internet: about half of all clicks go to the 1,000 most popular links
+// (1 in 100), and nearly three quarters to the top 10,000. Raising a random number
+// between 0 and 1 to the 7th power does that: most results land close to 0, the
+// start of the list. Popular links are what makes a cache work: it only has to
+// remember the links people keep asking for.
+const SKEW = 7;
 export function click() {
-  const code = codes[Math.floor(Math.random() * codes.length)];
+  const code = codes[Math.floor(Math.pow(Math.random(), SKEW) * codes.length)];
   http.get(`${TARGET}/${code}`, { redirects: 0, tags: { name: 'click' }, timeout: '15s' });
 }
 

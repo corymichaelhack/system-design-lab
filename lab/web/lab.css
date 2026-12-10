@@ -196,6 +196,7 @@ code { font: 13px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
 .node.is-down { border-color: var(--critical); border-style: dashed; }
 .node.is-down .node-head { background: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--critical) 28%, var(--surface)) 0 6px, var(--surface) 6px 12px); }
 .scribble { position: absolute; right: -6px; top: -24px; font: 600 20px/1 var(--hand); white-space: nowrap; transform: rotate(-4deg); color: var(--ink); pointer-events: none; }
+.scribble.is-beside { right: auto; left: calc(100% + 8px); top: 4px; }
 .scribble.is-bad { color: var(--critical); }
 .scribble:empty { display: none; }
 .viz:empty { display: none; }

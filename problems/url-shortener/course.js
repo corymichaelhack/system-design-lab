@@ -13,6 +13,7 @@
   const SPREAD = { client: [170, 190], app: [470, 178], db: [770, 190] }; // three blocks in a row
   const FIRST = ['client', 'app', 'db'];
   const SCALED = ['client', 'lb', 'app', 'db'];
+  const CACHED = SCALED.concat('cache');
   const visitors = (reads) => ({ reads });
 
   const dead = (x) => x.D.appState.slice(0, x.c.app.n).some((s) => s === 'crashed');
@@ -33,6 +34,9 @@
     // in a computer's fast cores (with three, a Mac with efficiency cores ran out of fast ones).
     crash: (K) => Math.min(nice(1.4 * one(K)), nice(0.8 * (K.max || 3 * one(K)))),
   };
+  // An ordinary day from mission 5 on: what mission 4 ended with. Three servers carry it
+  // at about half busy each, so one can restart or crash without anyone waiting.
+  rate.normal = rate.crash;
 
   Lab.SCENARIO = {
     id: 'url-shortener',
@@ -67,8 +71,13 @@
         help: 'How many questions the database answered every second, counted by Postgres itself.',
         verdict: () => ['', ''],
       },
+      memory: {
+        label: 'Answered from memory', value: (x) => (x.M.hit == null ? null : x.M.hit * 100), show: pct, max: 100,
+        help: 'The share of lookups the cache answered by itself over the last few seconds, without asking the database. The cache counts them itself. Engineers call it the cache hit rate.',
+        verdict: (v, x) => (x.M.cacheState === 'none' ? ['', 'no cache yet'] : v == null ? ['', x.M.cacheState === 'up' ? 'waiting for visitors' : 'the cache is starting'] : v > 90 ? ['good', 'nearly everything'] : ['', 'the cache is filling up']),
+      },
     },
-    freeGauges: ['speed', 'errors', 'busy', 'answered', 'dbwork'],
+    freeGauges: ['speed', 'errors', 'busy', 'memory', 'dbwork'],
 
     // What the buttons for breaking and fixing things say, and what to watch after.
     actions: {
@@ -178,11 +187,44 @@
         },
         start: (K) => mk(SCALED, { client: visitors(rate.crash(K)), app: { n: 2 } }),
       },
+      {
+        id: 'cache', level: 1, short: 'Remember the answers',
+        title: 'Why ask the database the same question twice?',
+        intro: (K) => [
+          `Look at the database. Every click asks it the same kind of question: "where does this link lead?" Popular links get asked about again and again, and the answer almost never changes.`,
+          `A <b>cache</b> is a small, very fast memory that sits beside the app. The app checks the cache first. Only when the answer isn't there does it ask the database, and then it leaves the answer in the cache for next time.`,
+          `It is like keeping the phone numbers you call most on a sticky note, so you don't open the phone book each time.`,
+        ],
+        tasks: [
+          { text: `Add the <b>Cache</b> to the board`, target: 'tray:cache', hint: `Drag it from "Add to your design" onto the board, or just click it. The lab starts a real cache, then restarts your app servers one at a time so they begin using it. That takes a few seconds for each server.`, test: (x) => x.M.cacheState === 'up' },
+          { text: `Watch <b>Answered from memory</b> climb past 60%. The cache starts empty and learns as visitors arrive`, hint: `This one only takes patience: up to a minute on a slow computer. Watch the database lookups fall at the same time.`, hold: 2, test: (x) => x.M.cacheState === 'up' && x.M.hit > 0.6 },
+        ],
+        adds: ['cache'],
+        gauges: ['memory', 'dbwork', 'busy'],
+        // The database's work before the cache, and what the cache had taken over when you finished.
+        remember: (R, x) => {
+          if (!x.M.on) return;
+          if (x.M.cacheState === 'none') R.dbBefore = x.M.tx.db;
+          else if (x.M.cacheState === 'up' && x.M.hit != null) { R.hit = x.M.hit; R.dbNow = x.M.tx.db; R.keys = x.M.keys; }
+        },
+        done: {
+          learned: [
+            `The cache keeps filling. Soon almost every click is answered from memory, and the database has very little left to do. That matters, because the database is the hardest part of a system to make bigger.`,
+            `Look at how little the cache has to remember. A few popular links get most of the clicks, so a cache that holds only those already answers most visitors.`,
+            `One thing to keep in mind: the cache made the database's job easier, not the app servers'. They still handle every visitor, so <b>How busy each server is</b> did not drop. A cache protects the database. More visitors still need more servers.`,
+          ],
+          words: [['Cache', 'A fast memory for answers you have already looked up.'], ['Cache hit', 'The answer was in the cache.'], ['Cache miss', 'It wasn\'t, so the app asked the database and saved the answer.'], ['Cache-aside', 'This whole pattern: check the cache, fall back to the database, then fill the cache.']],
+          say: `Reads go through a cache-aside layer. A link almost never changes, so the hit rate will be very high and the database stays quiet.`,
+          yours: (K, R) => (R.dbBefore != null && R.dbNow != null
+            ? `Before the cache, your database answered ${num(R.dbBefore)} lookups a second. Once the cache was answering ${pct(100 * R.hit)} of clicks from memory, the database was down to ${num(R.dbNow)}. The cache was holding ${num(R.keys)} of your 100,000 links.`
+            : `The cache answered ${pct(100 * (R.hit || 0))} of clicks from memory while holding ${num(R.keys || 0)} of your 100,000 links.`),
+        },
+        start: (K) => mk(SCALED, { client: visitors(rate.normal(K)), app: { n: 3 } }),
+      },
     ],
 
     // Missions still being rebuilt on the real system. They show in the list, not yet playable.
     soon: [
-      { level: 1, short: 'Remember the answers', title: 'Why ask the database the same question twice?' },
       { level: 1, short: 'Lose the cache', title: 'What if the cache disappears?' },
       { level: 1, short: 'Count every click', title: 'How do you count every click without slowing anyone down?' },
       { level: 1, short: 'Stop the spam', title: 'What if someone floods you with fake links?' },
@@ -204,10 +246,12 @@
         ['Two servers, pushed', 'Give the load balancer two servers and raise the visitors until the slowest replies pass 100 ms. Is it twice what one server could do?'],
         ['A crash with no load balancer', 'Take the load balancer off the board, then crash a server. Who notices?'],
         ['Too many servers', 'Add six servers. Do replies keep getting faster? Watch how busy each server is.'],
+        ['A cache and one server', 'Take the load balancer off the board and add the cache. Does one server handle more visitors with a cache than without?'],
       ],
       presets: [
         ['The smallest design', () => mk(FIRST, { client: visitors(rate.limit(Lab.K)) }, { at: SPREAD })],
         ['A load balancer and three servers', () => mk(SCALED, { client: visitors(rate.scale(Lab.K)), app: { n: 3 } })],
+        ['Three servers and a cache', () => mk(CACHED, { client: visitors(rate.normal(Lab.K)), app: { n: 3 } })],
       ],
     },
   };
