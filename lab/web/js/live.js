@@ -9,12 +9,12 @@
 
   // What runs for real so far. Other blocks and choices appear as missions reach them.
   Lab.REAL = ['client', 'lb', 'app', 'cache', 'db'];
-  Lab.REAL_SETTINGS = ['client.reads', 'app.n'];
+  Lab.REAL_SETTINGS = ['client.reads', 'app.n', 'app.fallback'];
   Lab.CAL = { codes: 100000 };
   // This computer's numbers, measured by the conductor the first time the lab starts.
   Lab.K = { one: null, max: null, cpus: null, serverCpus: null };
 
-  const live = (Lab.live = { state: null, reachable: null, lastSeen: 0 });
+  const live = (Lab.live = { state: null, reachable: null, lastSeen: 0, asked: {} });
 
   async function poll() {
     try {
@@ -54,6 +54,8 @@
       servers: S.cfg.app.n,
       rate: Math.max(1, Math.min(top, Math.round(S.cfg.client.reads))),
       on: !!S.run,
+      // The choices that are switches on the real app servers (SETTINGS in lab.blocks.py).
+      cfg: { fallback: !!S.cfg.app.fallback },
       reset,
     };
     const text = JSON.stringify(Object.assign({}, body, { reset: false }));
@@ -126,18 +128,39 @@
     // The cache: Redis's own count of lookups it answered (hits) and could not (misses).
     // It is in use once every app server has restarted with the cache switched on;
     // the first servers to restart start filling it before that.
-    const cache = (st.blocks || {}).cache || {};
-    M.cacheState = !has('cache') ? 'none' : cache.state === 'up' && cache.inUse ? 'up' : 'starting';
+    const cache = Object.assign({}, (st.blocks || {}).cache);
+    // A press of "Switch it off" shows at once, and stays until the lab confirms it. The
+    // lab may be busy first (a rolling restart, say). If it has nothing left to do and
+    // the cache still is not as asked, the step failed, and the board shows the truth again.
+    const really = cache.state, asked = live.asked.cache;
+    if (asked) {
+      const waited = Date.now() - asked.at;
+      const confirmed = asked.state === 'down' ? really === 'down' : really !== 'down';
+      if (confirmed || (!st.actions && waited > 2500) || waited > 60000) live.asked.cache = null;
+      else cache.state = asked.state;
+    }
+    D.up.cache = cache.state !== 'down';
+    // How long the lab itself has reported the cache off, and whether every app server
+    // has the "ask the database instead" choice yet. Claims about an outage wait for both.
+    if (really !== 'down') Lab.downAt = null; else if (!Lab.downAt) Lab.downAt = st.t;
+    M.cacheDownFor = Lab.downAt ? st.t - Lab.downAt : 0;
+    M.fallbackLive = (st.settings || {}).fallback === true;
+    M.cacheState = !has('cache') ? 'none' : cache.state === 'down' ? 'down' : cache.state === 'up' && cache.inUse ? 'up' : 'starting';
+    M.cacheBooting = has('cache') && cache.state === 'starting';   // the cache itself is starting, not the servers
     M.hit = has('cache') && cache.state === 'up' && M.on && cache.hit != null ? cache.hit : null;
-    M.keys = has('cache') ? cache.keys || 0 : 0;
+    M.keys = has('cache') && cache.state === 'up' ? cache.keys || 0 : 0;
 
     // The dots on the lines: how many requests really went each way.
     const errs = M.readErr + M.writeErr, front = has('lb') ? 'lb' : 'app';
     if (M.on) {
       M.flows['client>' + front] = { r: tr.reads || 0, w: tr.writes || 0, x: 0, bad: errs > 0.5 && (front === 'app' ? !up(0) : st.lb.state !== 'up') };
-      if (has('lb')) M.flows['lb>app'] = { r: M.readOk, w: M.writeOk, x: 0, bad: errs > 0.5 && !reached.length };
+      // With the cache off, the errors are the app servers' own answers: those visitors did reach a server.
+      const atApp = M.cacheState === 'down' && reached.length > 0;
+      if (has('lb')) M.flows['lb>app'] = { r: atApp ? tr.reads || 0 : M.readOk, w: atApp ? tr.writes || 0 : M.writeOk, x: 0, bad: errs > 0.5 && !reached.length };
       M.flows['app>db'] = { r: Math.max(0, M.tx.db - M.writeOk), w: M.writeOk, x: 0, bad: st.db.state !== 'up' };
       if (has('cache') && cache.state === 'up') M.flows['app>cache'] = { r: cache.lookups || 0, w: 0, x: 0, bad: false };
+      // Switched off with no other plan: the lookups that fail are the ones that went looking for it.
+      else if (M.cacheState === 'down' && M.readErr > 0.5) M.flows['app>cache'] = { r: M.readErr, w: 0, x: 0, bad: true };
     }
 
     // Plain words about what is going on, when something is worth a note.
@@ -145,6 +168,14 @@
     if (M.on && n > 1 && !has('lb')) M.notes.push(`Only app server 1 is getting visitors. Visitors know a single address, so they all arrive at the same server. A load balancer shares them out.`);
     if (M.on && !has('lb') && D.appState[0] === 'crashed') M.notes.push('Visitors only know the address of the first server, and it has crashed. A load balancer would send them to another one.');
     if (M.on && has('lb') && n && !reached.length && D.appState.slice(0, n).every((s) => s === 'crashed')) M.notes.push('Every app server has crashed, so nobody gets an answer.');
+    // Only what the lab has confirmed: the cache really is off, and for long enough that the
+    // numbers are about the outage and not about the moment before it.
+    if (M.on && M.cacheDownFor > 0) {
+      const live = (st.settings || {}).fallback;   // true, false, or null while servers are restarting
+      if (S.cfg.app.fallback && live !== true) M.notes.push('The cache is off. Each app server starts asking the database instead as it restarts with your choice, so the errors stop one server at a time.');
+      else if (live === true && M.cacheDownFor > 5 && errs <= 0.05 * M.reads) M.notes.push('The cache is off. The app servers ask the database for every link instead.');
+      else if (live === false && !S.cfg.app.fallback) M.notes.push('The cache is off, and the app servers have no other plan. Visitors get an error, though every link is still safe in the database.');
+    }
     // Right after a restart a short queue is normal, so the note must not blame the design for it.
     if (st.rolling) Lab.rolledAt = st.t;
     const settling = st.rolling || (Lab.rolledAt && st.t - Lab.rolledAt < 10);
@@ -158,6 +189,9 @@
 
   // --- Things you can do to a block -----------------------------------------------------
   Lab.actions = function (S, D, type) {
+    if (type === 'cache') {
+      return D.up.cache ? [{ id: 'stop', label: 'Switch it off', tone: 'break' }] : [{ id: 'start', label: 'Switch it back on', tone: 'fix' }];
+    }
     if (type !== 'app') return [];
     const n = S.cfg.app.n, states = D.appState.slice(0, n);
     const out = [{ id: 'kill', label: 'Crash one server', tone: 'break', off: !states.some((s) => s === 'up') }];
@@ -165,6 +199,12 @@
     return out;
   };
   Lab.act = function (S, D, type, id) {
+    if (type === 'cache' && ['stop', 'start'].includes(id)) {
+      post('/api/action', { block: type, action: id });
+      live.asked.cache = { state: id === 'stop' ? 'down' : 'starting', at: Date.now() };
+      D.up.cache = id !== 'stop';
+      return true;
+    }
     if (type !== 'app' || !['kill', 'start'].includes(id)) return false;
     post('/api/action', { block: type, action: id });
     // Show it at once; the next report from the conductor confirms it.

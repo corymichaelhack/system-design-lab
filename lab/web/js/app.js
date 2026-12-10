@@ -133,9 +133,8 @@
     P.mode = 'guided';
     P.at = id;
     const m = mission();
-    unlocked = new Set();
-    for (const x of MS.slice(0, mi() + 1)) for (const k of x.unlock || []) unlocked.add(k);
     ticks = m.tasks.map(() => false);
+    unlock();
     held = [];
     R = {};
     ui = { seen: {}, hint: false, more: false };
@@ -157,6 +156,21 @@
     syncHeader();
     render();
   }
+  // What the course has opened so far: everything from earlier missions, this mission's
+  // own list, and what its tasks open, up to the task you are on. A choice that would
+  // spoil a step stays closed until that step.
+  function unlock() {
+    const at = mi(), now = ticks.indexOf(false);
+    unlocked = new Set();
+    MS.slice(0, at + 1).forEach((x, j) => {
+      for (const k of x.unlock || []) unlocked.add(k);
+      x.tasks.forEach((t, i) => { if (j < at || now < 0 || i <= now) for (const k of t.unlock || []) unlocked.add(k); });
+    });
+  }
+  // The buttons and choices the course opens at some point. A button that fixes something
+  // is always there, unless the course opens it at a step of its own.
+  const gated = new Set();
+  for (const x of MS) { for (const k of x.unlock || []) gated.add(k); for (const t of x.tasks) for (const k of t.unlock || []) gated.add(k); }
   function addBlock(type) {
     if (has(type)) return;
     const [x, y] = BL[type].slot;
@@ -279,7 +293,7 @@
       case 'cache': {
         const fill = Math.min(1, M.keys / Lab.CAL.codes);
         if (!D.up.cache) return v('down', 'switched off', 'Remembers nothing right now', { fill: 0, scribble: ['bad', 'off!'] });
-        if (M.cacheState === 'starting') return v('warn', 'starting', 'The app servers are restarting to use it', { fill });
+        if (M.cacheState === 'starting') return v('warn', 'starting', M.cacheBooting ? 'Starting up, with nothing in it' : 'The app servers are restarting to use it', { fill });
         if (!c.cache.on) return v('off', 'not used', 'The app is skipping it', { fill });
         if (D.cacheSlow) return v('warn', 'slow', D.breaker ? 'The app has stopped waiting for it' : 'Every answer takes too long', { fill, scribble: ['bad', 'slow…'] });
         return v('up', 'working', M.hit == null ? 'Waiting for visitors' : `Answers ${fmt(M.hit * 100)}% from memory`, { fill, scribble: M.hit != null && M.hit < 0.9 && M.on ? ['', 'filling up…'] : null });
@@ -631,8 +645,8 @@
     if (main.length) box.append(el('h3', null, 'Your choices'));
     for (const s of main) box.append(control(t, s, want === 'set.' + s.key));
 
-    const actions = Lab.actions(S, D, t).map((a) => Object.assign({ w: wordsFor(t, a) }, a))
-      .filter((a) => !guided() || a.tone === 'fix' || unlocked.has(a.w.key));
+    const every = Lab.actions(S, D, t).map((a) => Object.assign({ w: wordsFor(t, a) }, a));
+    const actions = every.filter((a) => !guided() || unlocked.has(a.w.key) || (a.tone === 'fix' && !gated.has(a.w.key)));
     if (actions.length) box.append(el('h3', null, guided() ? 'Try it' : 'Break it on purpose'));
     let row = null, rowWatch = null;
     for (const a of actions) {
@@ -653,7 +667,8 @@
       for (const s of extra) more.append(control(t, s, false));
       box.append(more);
     }
-    if (!main.length && !actions.length && !extra.length) box.append(el('p', 'note', guided() ? 'Nothing to change here yet. Later missions add choices.' : 'Nothing to change on this one. It is in the design, or it is not.'));
+    if (!main.length && !actions.length && !extra.length) box.append(el('p', 'note', !guided() ? 'Nothing to change on this one. It is in the design, or it is not.'
+      : every.length ? 'Nothing to do here at this step. "Your turn" says what comes next.' : 'Nothing to change here yet. Later missions add choices.'));
     if (!guided() && !b.fixed) box.append(button('link', `Take the ${b.name.toLowerCase()} off the board`, () => removeBlock(t)));
     if (keep) { const f = box.querySelector(`[data-fk="${keep}"]`); if (f && !f.disabled) f.focus(); }
   }
@@ -674,6 +689,7 @@
     held[i] = ok ? (held[i] || 0) + DT : 0;
     if (!ok || held[i] < (t.hold || 0.4)) return;
     ticks[i] = true;
+    unlock();
     ui.hint = false;
     dirty.lesson = dirty.panel = dirty.tray = true;
     if (!ticks.every(Boolean)) return;
@@ -1062,7 +1078,7 @@
     wasReady = ready;
     updateSetup();
     M = Lab.step(S, D, DT);
-    const sig = D.appState.join();
+    const sig = D.appState.join() + '|' + M.cacheState;   // what a panel's buttons depend on
     if (sig !== appSig) { appSig = sig; dirty.panel = true; }
     if (ready) { remember(); runTasks(); }
     updateHood();

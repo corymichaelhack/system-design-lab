@@ -74,7 +74,7 @@
       memory: {
         label: 'Answered from memory', value: (x) => (x.M.hit == null ? null : x.M.hit * 100), show: pct, max: 100,
         help: 'The share of lookups the cache answered by itself over the last few seconds, without asking the database. The cache counts them itself. Engineers call it the cache hit rate.',
-        verdict: (v, x) => (x.M.cacheState === 'none' ? ['', 'no cache yet'] : v == null ? ['', x.M.cacheState === 'up' ? 'waiting for visitors' : 'the cache is starting'] : v > 90 ? ['good', 'nearly everything'] : ['', 'the cache is filling up']),
+        verdict: (v, x) => (x.M.cacheState === 'none' ? ['', 'no cache yet'] : v == null ? ['', x.M.cacheState === 'up' ? 'waiting for visitors' : x.M.cacheState === 'down' ? 'the cache is off' : 'the cache is starting'] : v > 90 ? ['good', 'nearly everything'] : ['', 'the cache is filling up']),
       },
     },
     freeGauges: ['speed', 'errors', 'busy', 'memory', 'dbwork'],
@@ -83,6 +83,8 @@
     actions: {
       'app:kill': ['Crash one server', 'Watch the errors and the slowest replies. Behind a load balancer, visitors go to the servers that are left.'],
       'app:start': ['Start them again', 'The crashed servers start up again. It takes a few seconds.'],
+      'cache:stop': ['Switch it off', 'Watch the errors. The links are all still in the database. Do visitors still get them?'],
+      'cache:start': ['Switch it back on', 'The cache starts again with nothing in it. Watch it fill up.'],
     },
 
     missions: [
@@ -221,11 +223,52 @@
         },
         start: (K) => mk(SCALED, { client: visitors(rate.normal(K)), app: { n: 3 } }),
       },
+      {
+        id: 'cache-down', level: 1, short: 'Lose the cache',
+        title: 'What if the cache disappears?',
+        intro: [
+          `The cache does most of the lookups now. That feels great, and it is also a trap: you have started to depend on it.`,
+          `A cache keeps everything in memory. When it restarts, it comes back empty. And like any computer, it can stop. Let's see what your visitors get when it does.`,
+        ],
+        tasks: [
+          { text: `Click the <b>Cache</b> and press <b>Switch it off</b>`, target: 'cache', ctl: 'act.stop', hold: 1,
+            hint: `Click the Cache block on the board. The button is in the panel under the board. The lab stops the real cache, the same as a crash.`,
+            test: (x) => x.M.cacheDownFor > 0 && x.M.readErr > 0.9 * x.M.reads },
+          { text: `Every visitor is getting an error. Click the <b>App servers</b> and choose <b>Ask the database instead</b>`, target: 'app', ctl: 'set.fallback', hold: 3, unlock: ['app.fallback'],
+            hint: `The choice is called "If the cache stops answering". The lab restarts your app servers one at a time with the new choice, so the errors stop one server at a time.`,
+            test: (x) => x.c.app.fallback && x.M.fallbackLive && x.M.cacheDownFor > 5 && x.M.readErr + x.M.writeErr < 1 && x.M.readOk > 0.9 * x.M.reads },
+          { text: `Switch the <b>Cache</b> back on, and watch it fill up again`, target: 'cache', ctl: 'act.start', hold: 1, unlock: ['cache:start'],
+            hint: `Click the Cache and press "Switch it back on". The app servers try the cache again every few seconds, so they find it by themselves.`,
+            test: (x) => x.M.cacheState === 'up' && x.M.hit > 0.3 },
+        ],
+        // The fix and the way back open at their own steps (unlock on a task), so the outage is seen first.
+        unlock: ['cache:stop'],
+        gauges: ['errors', 'memory', 'dbwork'],
+        // The worst of the outage, and the database's work once it carried every lookup alone.
+        remember: (R, x) => {
+          if (!x.M.on || !(x.M.cacheDownFor > 0)) return;   // only while the lab reports the cache off
+          const errors = x.M.readErr + x.M.writeErr;
+          if (!x.c.app.fallback) R.errPeak = Math.max(R.errPeak || 0, errors);
+          else if (x.M.fallbackLive && x.M.cacheDownFor > 5 && errors < 1 && x.M.readOk > 0.9 * x.M.reads) R.dbAlone = x.M.tx.db;
+        },
+        done: {
+          learned: [
+            `With no other plan, losing the cache took the whole site down, even though every link was safe in the database the whole time.`,
+            `With a plan B, the app servers ask the database. That is more work for the database, but nobody sees an error. A cache should make things faster. It should never be something you can't live without.`,
+            `When the cache came back, it was empty, and the database kept doing most of the work until the cache had learned the popular links again. Plan B also has a limit: it only works while the database can carry every lookup alone. Here it could.`,
+          ],
+          words: [['Fallback', 'What a program does when the thing it wanted is not available.'], ['Circuit breaker', 'After a few failures, stop asking the broken part for a while, instead of waiting on it every time.'], ['Cold cache', 'A cache that has just started and is still empty.']],
+          say: `The cache is an optimization, not a dependency. On a cache error we fall back to the database, with a circuit breaker so we don't keep waiting on a dead cache.`,
+          yours: (K, R) => (R.errPeak != null && R.dbAlone != null
+            ? `With the cache off and no other plan, ${num(R.errPeak)} visitors a second got an error. After you chose to ask the database instead, nobody did, and your database answered ${num(R.dbAlone)} lookups a second on its own.`
+            : `With the cache off, your app servers asked the database instead, and nobody got an error.`),
+        },
+        start: (K) => mk(CACHED, { client: visitors(rate.normal(K)), app: { n: 3 } }),
+      },
     ],
 
     // Missions still being rebuilt on the real system. They show in the list, not yet playable.
     soon: [
-      { level: 1, short: 'Lose the cache', title: 'What if the cache disappears?' },
       { level: 1, short: 'Count every click', title: 'How do you count every click without slowing anyone down?' },
       { level: 1, short: 'Stop the spam', title: 'What if someone floods you with fake links?' },
       { level: 2, short: 'Keep a copy', title: 'What if the database dies?' },
@@ -247,6 +290,7 @@
         ['A crash with no load balancer', 'Take the load balancer off the board, then crash a server. Who notices?'],
         ['Too many servers', 'Add six servers. Do replies keep getting faster? Watch how busy each server is.'],
         ['A cache and one server', 'Take the load balancer off the board and add the cache. Does one server handle more visitors with a cache than without?'],
+        ['Lose the cache at a busy time', 'Add the cache, choose "Ask the database instead" on the app servers, and raise the visitors. Then switch the cache off. Can the database carry it alone?'],
       ],
       presets: [
         ['The smallest design', () => mk(FIRST, { client: visitors(rate.limit(Lab.K)) }, { at: SPREAD })],

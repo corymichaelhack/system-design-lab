@@ -21,6 +21,10 @@ x-app: &app
     # sets its switch and restarts the app servers one at a time (lab.blocks.py).
     CACHE_ENABLED: ${CACHE_ENABLED:-false}
     REDIS_URL: redis://cache:6379
+    # What a server does when the cache stops answering: false shows the visitor an
+    # error, true asks the database instead. It is a choice on the App servers block.
+    CACHE_FALLBACK: ${CACHE_FALLBACK:-false}
+    REDIS_TIMEOUT: "0.5"   # how long a server waits for the cache, in seconds
     CLICKS_ENABLED: "false"
     RATE_LIMIT_ENABLED: "false"
     BASE_URL: http://localhost

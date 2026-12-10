@@ -32,7 +32,9 @@ const FILES = ['lab/web/js/blocks.js', 'lab/web/js/live.js', 'problems/url-short
 //   cache:    { 1: { move: 'choose', block: 'app', key: 'fallback', value: true } },
 //   failover: { 0: { move: 'act', block: 'db', id: 'stop', timeout: 180 } },
 //   flood:    { 2: { move: async (p) => { await p.choose('client', 'flood', 3000); await p.sleep(5); await p.choose('app', 'limiter', true); } } },
-const PLAYS = {};
+const PLAYS = {
+  'cache-down': { 1: { value: true } },   // "If the cache stops answering": Ask the database instead
+};
 
 // --- Load the page's own files ------------------------------------------------------------
 const pending = new Set();  // requests in flight, so the script can wait for the last one before it ends
@@ -83,14 +85,23 @@ function setBoard(design) { // mirrors app.js setBoard (no warm: no mission has 
 }
 function enter(m) {       // mirrors app.js enter
   mission = m;
-  unlocked = new Set();
-  for (const x of MS.slice(0, MS.indexOf(m) + 1)) for (const k of x.unlock || []) unlocked.add(k);
   ticks = m.tasks.map(() => false);
+  unlock();
   held = [];
   R = {};
   ui = { seen: {}, hint: false, more: false };
   setBoard(m.start(Lab.K));
 }
+function unlock() {       // mirrors app.js unlock: earlier missions, this one's list, and its tasks up to the one you are on
+  const at = MS.indexOf(mission), now = ticks.indexOf(false);
+  unlocked = new Set();
+  MS.slice(0, at + 1).forEach((x, j) => {
+    for (const k of x.unlock || []) unlocked.add(k);
+    x.tasks.forEach((t, i) => { if (j < at || now < 0 || i <= now) for (const k of t.unlock || []) unlocked.add(k); });
+  });
+}
+const gated = new Set();  // mirrors app.js gated: what the course opens at some point
+for (const x of MS) { for (const k of x.unlock || []) gated.add(k); for (const t of x.tasks) for (const k of t.unlock || []) gated.add(k); }
 function changed() {      // mirrors app.js changed
   S.edges = Lab.wires(S.nodes);
   Lab.settle(S, D);
@@ -134,7 +145,7 @@ function openSetting(t, key) { // mirrors the open() filter in app.js renderPane
   return ok ? s : null;
 }
 function panelActions(t) {  // mirrors the actions filter in app.js renderPanel (guided mode)
-  return Lab.actions(S, D, t).filter((a) => a.tone === 'fix' || unlocked.has(wordsKey(t, a)));
+  return Lab.actions(S, D, t).filter((a) => unlocked.has(wordsKey(t, a)) || (a.tone === 'fix' && !gated.has(wordsKey(t, a))));
 }
 function runTasks() {     // mirrors app.js runTasks
   const i = ticks.indexOf(false);
@@ -145,6 +156,7 @@ function runTasks() {     // mirrors app.js runTasks
   held[i] = ok ? (held[i] || 0) + DT : 0;
   if (!ok || held[i] < (t.hold || 0.4)) return;
   ticks[i] = true;
+  unlock();
   got[i] = { t: Date.now(), nums: numbers() };   // not in app.js: noted for the report
 }
 function middle(xs) {     // mirrors app.js middle

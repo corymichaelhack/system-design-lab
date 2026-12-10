@@ -327,6 +327,11 @@ class Lab:
         self.want = {"blocks": ["client", "app", "db"], "servers": 1, "on": False, "rate": 100}
         self.actions = deque()
         self.crashed = set()        # servers you crashed, kept down until you start them again
+        # Blocks you switched off: still on the board, kept down until you switch them on.
+        # Kept in memory only: if the conductor restarts, they are switched back on.
+        self.off = set()
+        self.resets = 0             # goes up at every fresh start, so a step that was under way can tell
+        self.acting = False         # an action of yours is being carried out right now
         self.env = dict(EXTRA.APP_ENV)   # the switches app servers are started with, from the board
         self.env_live = None        # the switches every running app server has; None while unknown
         self.rolling = None         # the app server restarting right now to pick up new switches
@@ -542,6 +547,7 @@ class Lab:
                 want = dict(self.want)
                 if action is None:
                     self.want["_applied"] = True
+                self.acting = action is not None
             done = True
             try:
                 self.containers.refresh()
@@ -554,6 +560,7 @@ class Lab:
                 self.event(f"Something went wrong: {e}")
             finally:
                 self.busy = None
+                self.acting = False
             if not done:
                 # A step failed, so the containers don't match the board yet. Try again in a
                 # few seconds, or at once if the board changes first.
@@ -566,15 +573,15 @@ class Lab:
         step failed: the lab's log says which, and the lab tries again."""
         blocks, n = set(want["blocks"]), want["servers"]
         done = True
-        if want.get("reset"):
-            self.crashed.clear()
-        self.crashed = {i for i in self.crashed if i <= n}
+        with self.lock:   # a fresh start may arrive at any moment and clears both
+            self.crashed = {i for i in self.crashed if i <= n}
+            self.off &= blocks
         # The blocks with containers of their own. They start before the app servers
         # learn about them, and stop only after the app servers have let go of them.
         extra = {svc: b["name"] for name, b in EXTRA.BLOCKS.items() for svc in b["services"]}
         wanted = {svc for name in blocks & set(EXTRA.BLOCKS) for svc in EXTRA.BLOCKS[name]["services"]}
         missing = set()   # blocks whose container would not start: the app servers aren't told about them
-        for name in sorted(blocks & set(EXTRA.BLOCKS)):
+        for name in sorted(blocks & set(EXTRA.BLOCKS) - self.off):
             for svc in EXTRA.BLOCKS[name]["services"]:
                 if self.containers.running(f"lab-{svc}"):
                     continue
@@ -585,7 +592,9 @@ class Lab:
                 if not ok:
                     missing.add(name)
                     done = False
-        self.env = EXTRA.app_env(blocks - missing)
+        # A block you switched off is not missing: the app servers still expect it,
+        # which is the point of switching it off.
+        self.env = EXTRA.app_env(blocks - missing, want.get("cfg"))
         if self.env_live != self.env:
             self.env_live = None   # a change is on its way to the app servers: nothing is in use until it lands
         start = [f"app-{i}" for i in range(1, n + 1)
@@ -681,23 +690,58 @@ class Lab:
         return done
 
     def do(self, block, action):
-        n = self.want["servers"]
+        """Carries out one thing you did to a block. A fresh start that arrives while it is
+        under way wins: what the step would have recorded (a crash, a switch-off) is dropped,
+        and the fresh design puts the container back."""
+        with self.lock:
+            n, blocks, resets = self.want["servers"], set(self.want["blocks"]), self.resets
+
+        def record(change):
+            with self.lock:
+                if self.resets == resets:
+                    change()
+
         if block == "app" and action == "kill":
             up = [i for i in range(1, n + 1) if i not in self.crashed and self.containers.running(f"lab-app-{i}")]
             if not up:
                 return
             i = up[-1]
             ok, out = run("docker", "kill", f"lab-app-{i}", timeout=30)
-            self.crashed.add(i)
+            record(lambda: self.crashed.add(i))
             self.event(f"Crashed app server {i}", f"docker kill lab-app-{i}")
         elif block == "app" and action == "start":
-            again = sorted(i for i in self.crashed if i <= n)
-            self.crashed.clear()
+            with self.lock:
+                again = sorted(i for i in self.crashed if i <= n)
+                self.crashed.clear()
             if again:
                 names = [f"app-{i}" for i in again]
                 self.busy = "Starting " + words(names)
                 self.compose("up", "-d", "--no-deps", *names, timeout=180)
                 self.event(f"Started {words(names)} again", "docker compose up -d " + " ".join(names))
+        elif (block, action) in EXTRA.ACTIONS and block in blocks:
+            b = EXTRA.BLOCKS[block]
+            services = b["services"]
+            if action == "stop":
+                self.busy = f"Switching off {b['name']}"
+                ok, out = self.compose("stop", "-t", "2", *services, timeout=60)
+                self.containers.refresh()
+                if ok and not any(self.containers.running(f"lab-{svc}") for svc in services):
+                    # Only now is it off: the board never says so while the container still runs.
+                    record(lambda: self.off.add(block))
+                    self.event(f"Switched off {b['name']}", "docker compose stop " + " ".join(services))
+                else:
+                    self.event(f"Could not switch off {b['name']}: {out[-200:]}", "docker compose stop " + " ".join(services))
+            else:
+                with self.lock:
+                    self.off.discard(block)
+                self.busy = f"Starting {b['name']}"
+                ok, out = self.compose("up", "-d", "--no-deps", "--wait", *services, timeout=120)
+                self.event(f"Switched {b['name']} back on" if ok else f"Could not start {b['name']}: {out[-200:]}",
+                           "docker compose up -d " + " ".join(services))
+            # Go over the whole design again: it starts what should run, and tells the app
+            # servers about a block that could not start earlier.
+            with self.lock:
+                self.want.pop("_applied", None)
 
     # -- requests from the page ----------------------------------------------------------
 
@@ -713,13 +757,20 @@ class Lab:
             raise ValueError(f"rate must be 1 to {top}")
         if not isinstance(on, bool):
             raise ValueError("on must be true or false")
+        cfg = EXTRA.read_cfg(d.get("cfg"))
         with self.lock:
-            self.want = {"blocks": sorted(blocks), "servers": servers, "rate": rate, "on": on,
-                         "reset": d.get("reset") is True}
+            if d.get("reset") is True:
+                # A fresh start, taken once and in the order you asked: what you crashed or
+                # switched off before it comes back, and what you do after it stays done.
+                self.crashed.clear()
+                self.off.clear()
+                self.actions.clear()
+                self.resets += 1
+            self.want = {"blocks": sorted(blocks), "servers": servers, "rate": rate, "on": on, "cfg": cfg}
             self.changed.notify_all()
 
     def add_action(self, block, action):
-        if (block, action) not in {("app", "kill"), ("app", "start")}:
+        if (block, action) not in {("app", "kill"), ("app", "start")} | EXTRA.ACTIONS:
             raise ValueError("unknown action")
         with self.lock:
             self.actions.append((block, action))
@@ -750,12 +801,22 @@ class Lab:
             return "off" if info["state"] in ("missing", "created") else "down"
 
         def extra(name, svc):
-            """A block from lab.blocks.py: up, starting (on the board, not ready yet), or off.
-            Only a container that passes its health check is up."""
+            """A block from lab.blocks.py: up, starting (on the board, not ready yet), down
+            (you switched it off), or off. Only a container that passes its health check is up."""
+            if name in self.off:
+                return "down"
             info = c.get(f"lab-{svc}")
             if info["state"] == "running" and info["health"] in ("healthy", None):
                 return "up"
             return "starting" if name in want["blocks"] else "off"
+
+        def choices():
+            """The board's choices as every running app server has them; None while a change is on its way."""
+            out = {}
+            for key, setting in EXTRA.SETTINGS.items():
+                have = (self.env_live or {}).get(setting["env"])
+                out[key] = next((v for v, text in setting["values"].items() if text == have), None)
+            return out
 
         hood = []
         for name, info in sorted(c.all().items()):
@@ -766,12 +827,14 @@ class Lab:
             "t": time.time(),
             "ready": self.ready, "failed": self.failed, "setup": self.setup,
             "machine": {k: self.machine.get(k) for k in ("cpus", "serverCpus", "one", "max")},
-            "design": {k: want.get(k) for k in ("blocks", "servers", "rate", "on")},
+            "design": {k: want.get(k) for k in ("blocks", "servers", "rate", "on", "cfg")},
             "busy": self.busy,
             "visitors": {"on": c.running("lab-visitors"), "rate": self.rate_running},
             "door": self.target.split()[1] if self.target else None,
             "servers": servers,
             "rolling": self.rolling,
+            "actions": len(self.actions) + (1 if self.acting else 0),   # things you did that are not finished yet
+            "settings": choices(),
             "lb": {"state": block("lab-lb"), "cpu": self.cpu.now("lab-lb")},
             # A block's own numbers. inUse: every running app server has its switches.
             "blocks": {name: {"state": extra(name, b["services"][0]),

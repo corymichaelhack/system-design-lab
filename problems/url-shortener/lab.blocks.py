@@ -22,14 +22,43 @@ BLOCKS = {
 }
 
 # Every switch the app servers have, and its value when nothing on the board changes it.
-APP_ENV = {"CACHE_ENABLED": "false"}
+APP_ENV = {"CACHE_ENABLED": "false", "CACHE_FALLBACK": "false"}
+
+# A choice on the board that is one of the app's switches.
+#   env:    the switch, and its value for each choice.
+#   needs:  the block the choice is about. Without it the switch keeps its usual
+#           value, so changing the choice restarts nothing.
+SETTINGS = {
+    "fallback": {"env": "CACHE_FALLBACK", "values": {False: "false", True: "true"}, "needs": "cache"},
+}
+
+# What you can do to a block besides adding and removing it. A block that is
+# switched off stays on the board, and the app servers still expect it.
+ACTIONS = {("cache", "stop"), ("cache", "start")}
 
 
-def app_env(blocks):
-    """The app servers' switches for a set of blocks."""
+def read_cfg(cfg):
+    """The board's choices, checked. Choices this file doesn't know are an error."""
+    if cfg is None:
+        return {}
+    if not isinstance(cfg, dict) or not set(cfg) <= set(SETTINGS):
+        raise ValueError("unknown choices")
+    for key, value in cfg.items():
+        # True == 1 in Python, so check the type too.
+        if not any(value is v for v in SETTINGS[key]["values"]):
+            raise ValueError(f"{key} has no such choice")
+    return dict(cfg)
+
+
+def app_env(blocks, cfg=None):
+    """The app servers' switches for a set of blocks and the board's choices."""
     env = dict(APP_ENV)
     for block in sorted(blocks):
         env.update(BLOCKS.get(block, {}).get("env", {}))
+    for key, value in (cfg or {}).items():
+        setting = SETTINGS[key]
+        if setting["needs"] in blocks:
+            env[setting["env"]] = setting["values"][value]
     return env
 
 

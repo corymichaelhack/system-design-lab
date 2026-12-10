@@ -30,6 +30,15 @@ container, then restarts the app servers one at a time with the new setting. Thi
 is called a **rolling restart**. Behind a load balancer, the other servers carry the
 visitors while one restarts, so nobody sees an error.
 
+Some choices on a block work the same way. "If the cache stops answering" on the
+App servers is one: it is a setting of the real app (`CACHE_FALLBACK`), so changing
+it also means a rolling restart.
+
+You can also switch a block off without taking it off the board. The conductor
+stops its container, and the app servers still expect it to be there. That is how
+mission 6 shows what a cache outage does. The conductor keeps "switched off" in
+memory only: if the conductor itself restarts, the block is switched back on.
+
 The page never pretends. If a container is still starting, the board says so. If one
 crashed, it shows as crashed until you start it again.
 
@@ -70,8 +79,9 @@ A problem lives in `problems/<name>/` and gives the lab three files:
   `lab-visitors`, `lab-cache`). The conductor only starts and stops them. It never
   writes a compose file.
 - **`lab.blocks.py`**: the problem's own blocks. For each one: its container, the
-  app setting it switches on, and how it is measured. The conductor loads this file
-  when it starts.
+  app setting it switches on, and how it is measured. It also lists the board's
+  choices that are app settings, and which blocks you can switch off and on. The
+  conductor loads this file when it starts.
 - **`course.js`**: the missions. Each one has a question, an intro, tasks that check
   the live numbers, what you learned, and a "What you measured" line. Numbers come
   from `K` (what the lab measured on your computer), so write `rate.scale(K)`, not
@@ -90,8 +100,8 @@ other `Host` header are refused.
 | Request | What it does |
 | --- | --- |
 | `GET /api/state` | Setup steps, containers, each block's numbers, and the log of what the lab did |
-| `POST /api/design` | The design you want: blocks, servers, visitors a second, on or paused |
-| `POST /api/action` | Something you do to a block: `app` `kill` (crash a server) or `app` `start` |
+| `POST /api/design` | The design you want: blocks, servers, visitors a second, on or paused, and `cfg` (the choices that are app settings, such as `fallback`) |
+| `POST /api/action` | Something you do to a block: `app` `kill` (crash a server) or `app` `start`; `cache` `stop` (switch it off) or `cache` `start` |
 | `POST /api/retry` | Try the setup again after it failed |
 
 POST requests need the header `X-Lab: 1` and a JSON body, so another web page can't
