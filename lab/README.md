@@ -36,7 +36,11 @@ it also means a rolling restart.
 
 You can also switch a block off without taking it off the board. The conductor
 stops its container, and the app servers still expect it to be there. That is how
-mission 6 shows what a cache outage does.
+mission 6 shows what a cache outage does, and how mission 7 shows clicks waiting in
+the queue while the click counter is off.
+
+A block can need another one. The click counter reads from the click queue, so its
+container only runs while the queue is on the board too.
 
 The conductor writes the board down in `runtime/board.json`: the design, the servers
 you crashed and the blocks you switched off. If only the conductor restarts (after an
@@ -55,6 +59,8 @@ crashed, it shows as crashed until you start it again.
 | How busy each server is | Docker's CPU stats for each container, as a share of what the server is allowed. |
 | Database lookups and saves | Postgres's own transaction counter. |
 | Answered from memory | Redis's own counters: lookups it answered (hits) and lookups it could not (misses). |
+| Clicks waiting to be counted | The click queue's own length. The queue is a Redis stream, and the counter removes a note once it is counted. |
+| Clicks counted | The sum of every link's clicks in Postgres, asked once a second while the queue runs. |
 
 The visitors are [k6](https://k6.io), sending clicks on 100,000 real links, and one
 new link for every hundred clicks. A few links are far more popular than the rest,
@@ -81,7 +87,7 @@ A problem lives in `problems/<name>/` and gives the lab three files:
 
 - **`lab.compose.yaml`**: every container the problem could ever need, with fixed
   names (`lab-app-1` ... `lab-app-6`, `lab-db`, `lab-lb`, `lab-door`,
-  `lab-visitors`, `lab-cache`). The conductor only starts and stops them. It never
+  `lab-visitors`, `lab-cache`, `lab-queue`, `lab-worker`). The conductor only starts and stops them. It never
   writes a compose file.
 - **`lab.blocks.py`**: the problem's own blocks. For each one: its container, the
   app setting it switches on, and how it is measured. It also lists the board's
@@ -106,7 +112,7 @@ other `Host` header are refused.
 | --- | --- |
 | `GET /api/state` | Setup steps, containers, each block's numbers, and the log of what the lab did |
 | `POST /api/design` | The design you want: blocks, servers, visitors a second, on or paused, and `cfg` (the choices that are app settings, such as `fallback`) |
-| `POST /api/action` | Something you do to a block: `app` `kill` (crash a server) or `app` `start`; `cache` `stop` (switch it off) or `cache` `start` |
+| `POST /api/action` | Something you do to a block: `app` `kill` (crash a server) or `app` `start`; `stop` (switch it off) or `start` for `cache` and `worker` |
 | `POST /api/retry` | Try the setup again after it failed |
 
 POST requests need the header `X-Lab: 1` and a JSON body, so another web page can't

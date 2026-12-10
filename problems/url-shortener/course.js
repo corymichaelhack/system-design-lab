@@ -14,10 +14,14 @@
   const FIRST = ['client', 'app', 'db'];
   const SCALED = ['client', 'lb', 'app', 'db'];
   const CACHED = SCALED.concat('cache');
+  const COUNTED = CACHED.concat('queue', 'worker');
   const visitors = (reads) => ({ reads });
 
   const dead = (x) => x.D.appState.slice(0, x.c.app.n).some((s) => s === 'crashed');
   const share = (part, all) => (all > 0 ? part / all : 0);
+  const middle = (xs) => (xs && xs.length ? xs.slice().sort((a, b) => a - b)[Math.floor(xs.length / 2)] : null);
+  // A queue this long is not behind: the counter takes notes out about twice a second.
+  const caughtUp = (x) => x.M.backlog < Math.max(3000, 2 * x.M.reads);
 
   const num = (v) => Math.round(v).toLocaleString('en-US');
   const ms = (v) => (v == null ? '–' : v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
@@ -76,8 +80,21 @@
         help: 'The share of lookups the cache answered by itself over the last few seconds, without asking the database. The cache counts them itself. Engineers call it the cache hit rate.',
         verdict: (v, x) => (x.M.cacheState === 'none' ? ['', 'no cache yet'] : v == null ? ['', x.M.cacheState === 'up' ? 'waiting for visitors' : x.M.cacheState === 'down' ? 'the cache is off' : 'the cache is starting'] : v > 90 ? ['good', 'nearly everything'] : ['', 'the cache is filling up']),
       },
+      waiting: {
+        label: 'Clicks waiting to be counted', value: (x) => (x.M.queueState === 'none' ? null : x.M.backlog), show: num,
+        help: 'Notes sitting in the click queue, counted by the queue itself. They are safe there until the click counter gets to them.',
+        verdict: (v, x) => (x.M.queueState === 'none' ? ['', 'no queue yet'] : x.M.queueState !== 'up' ? ['', x.M.queueBooting ? 'the queue is starting' : 'the servers are restarting']
+          : !caughtUp(x) ? ['warn', 'piling up'] : x.M.workerState === 'none' ? ['', 'nobody is counting yet'] : x.M.workerState !== 'up' ? ['', 'the counter is not running']
+          : x.M.counted > 0 || v < 1 ? ['good', 'all caught up'] : ['', 'not being counted right now']),
+      },
+      counted: {
+        label: 'Clicks counted so far', value: (x) => (x.M.workerState === 'none' ? null : x.D.tot.counted), show: num,
+        help: 'Clicks the click counter has added up in the database since this mission started. The database gives the total itself.',
+        verdict: (v, x) => (x.M.workerState === 'none' ? ['', 'no counter yet'] : x.M.workerState === 'down' ? ['', 'the counter is off']
+          : x.M.counted > 0 ? ['good', `${num(x.M.counted)} a second`] : ['', x.M.workerState === 'starting' ? 'the counter is starting' : 'nothing to count']),
+      },
     },
-    freeGauges: ['speed', 'errors', 'busy', 'memory', 'dbwork'],
+    freeGauges: ['speed', 'errors', 'busy', 'memory', 'dbwork', 'waiting'],
 
     // What the buttons for breaking and fixing things say, and what to watch after.
     actions: {
@@ -85,6 +102,8 @@
       'app:start': ['Start them again', 'The crashed servers start up again. It takes a few seconds.'],
       'cache:stop': ['Switch it off', 'Watch the errors. The links are all still in the database. Do visitors still get them?'],
       'cache:start': ['Switch it back on', 'The cache starts again with nothing in it. Watch it fill up.'],
+      'worker:stop': ['Switch it off', 'Watch the clicks waiting. Visitors should notice nothing.'],
+      'worker:start': ['Switch it back on', 'It works through everything that waited, many clicks at a time.'],
     },
 
     missions: [
@@ -265,11 +284,83 @@
         },
         start: (K) => mk(CACHED, { client: visitors(rate.normal(K)), app: { n: 3 } }),
       },
+      {
+        id: 'clicks', level: 1, short: 'Count every click',
+        title: 'How do you count every click without slowing anyone down?',
+        intro: [
+          `Your users want to know how often their link gets clicked. The simple way is to add 1 in the database on every click. But then every visitor waits while the database saves something, and saving is the slow part.`,
+          `A better way: write a quick note that says "count this click", drop it in a <b>queue</b>, and send the visitor on their way. A separate <b>click counter</b> works through the notes in the background, many at a time.`,
+        ],
+        tasks: [
+          { text: `Add the <b>Click queue</b> to the board`, target: 'tray:queue', hold: 1,
+            hint: `Drag it from "Add to your design" onto the board, or just click it. The lab starts a real queue, then restarts your app servers one at a time so every click leaves a note in it.`,
+            test: (x) => x.M.queueState === 'up' && x.M.queued > 0.8 * x.M.reads },
+          { text: `The notes pile up, because nobody reads them yet. Add the <b>Click counter</b>`, target: 'tray:worker', hold: 2,
+            hint: `It is in "Add to your design" too. It starts with a pile of notes to get through, so give it a few seconds.`,
+            test: (x) => x.M.workerState === 'up' && x.M.counted > 0.8 * x.M.reads && caughtUp(x) },
+          { text: `Click the <b>Click counter</b> and press <b>Switch it off</b>. Watch the clicks wait in the queue`, target: 'worker', ctl: 'act.stop', hold: 1, unlock: ['worker:stop'],
+            hint: `Click the Click counter block on the board. The button is in the panel under the board. Then give the queue a few seconds to grow. It only grows while visitors are arriving, so press Send visitors if they are paused.`,
+            test: (x) => x.M.on && x.M.workerDownFor > 0 && x.M.backlog > 5 * x.M.reads && x.M.readErr + x.M.writeErr < 1 },
+          { text: `Switch it back on, and watch it catch up`, target: 'worker', ctl: 'act.start', hold: 1, unlock: ['worker:start'],
+            hint: `Click the Click counter and press "Switch it back on". Watch "Clicks waiting to be counted".`,
+            // The pile from the last step is gone: that is the counter's doing, visitors or not.
+            test: (x) => x.M.workerState === 'up' && caughtUp(x) },
+        ],
+        // The switch opens at its own step. Open earlier, it could be pressed before the counter
+        // has shown what it does, with no way back until the last step.
+        adds: ['queue', 'worker'],
+        gauges: ['waiting', 'counted', 'speed'],
+        // How fast replies were before and with click counting, how many clicks waited while
+        // the counter was off, and how long it took to get through them.
+        remember: (R, x) => {
+          // The outage, kept whether or not visitors are arriving: how long the lab reported
+          // the counter off, the most clicks that waited, and the worst second of errors.
+          if (x.M.workerDownFor > 0) {
+            R.waited = Math.max(R.waited || 0, x.M.backlog);
+            R.offFor = x.M.workerDownFor;
+            R.offErrors = Math.max(R.offErrors || 0, x.M.readErr + x.M.writeErr);
+            R.backAt = null;
+          } else if (R.waited && R.caughtIn == null) {
+            if (R.backAt == null) R.backAt = x.D.t;   // the lab says the counter is no longer off
+            if (x.M.workerState === 'up' && caughtUp(x)) R.caughtIn = x.D.t - R.backAt;   // the queue is back to its usual length
+          }
+          if (!x.M.on) return;
+          if (x.M.counting && x.M.counted > 0 && caughtUp(x)) R.countRate = x.M.counted;
+          // The usual slowest reply, without and with a note for every click: the middle of up
+          // to two minutes of readings, so one slow moment does not decide it. The restart
+          // that switches the notes on is left out.
+          const keep = (name, v) => { if (v != null) R[name] = (R[name] || []).concat(v).slice(-600); return middle(R[name]); };
+          if (x.M.queueState === 'none') { R.speedBefore = keep('p0', x.M.p99); R.busyBefore = keep('b0', x.M.cpu); }
+          else if (x.M.queueState === 'up' && !(Lab.live.state || {}).rolling) {
+            if (x.M.queued > 0.8 * x.M.reads) R.noted = (R.noted || 0) + 1;
+            if (R.noted > 25) { R.speedWith = keep('p1', x.M.p99); R.busyWith = keep('b1', x.M.cpu); }   // five seconds after the last restart
+          } else R.noted = 0;
+        },
+        done: {
+          learned: [
+            `While the counter was off, visitors noticed nothing. Their clicks waited in the queue. When the counter came back, it worked through the pile and caught up.`,
+            `It gets through a pile quickly because it does not save clicks one at a time. It takes up to 1,000 notes, adds them up, and saves the totals in one go.`,
+            `The price is that the count runs a little behind the clicks: about half a second, or much longer while the counter is off. For a click count, that is fine. The same idea shows up everywhere: do the urgent part now, and put the rest in a queue for later. Sending emails, resizing photos, counting clicks.`,
+          ],
+          words: [['Queue', 'A waiting line for jobs that can be done a little later.'], ['Asynchronous', 'Done in the background, so the visitor does not wait for it.'], ['Batching', 'Doing many small jobs in one go, which is much cheaper than one at a time.']],
+          say: `Click counting is asynchronous. The redirect only puts an event on a queue, and a worker batches the counts into the database.`,
+          yours: (K, R) => {
+            const same = Math.abs(R.speedWith - R.speedBefore) < 20 ? ', which no visitor can tell apart' : '';
+            const speed = R.speedWith != null && R.speedBefore != null
+              ? `The slowest replies took ${ms(R.speedBefore)} before you counted clicks and ${ms(R.speedWith)} with every click counted${same}. Leaving the notes kept each app server ${pct(R.busyWith)} busy, against ${pct(R.busyBefore)} before. `
+              : '';
+            const back = R.caughtIn == null ? '' : ` About ${R.caughtIn < 1.5 ? 'a second' : `${num(R.caughtIn)} seconds`} after it was back on, the queue was down to its usual length.`;
+            return R.waited
+              ? `${speed}With the counter off for ${num(R.offFor)} seconds, ${num(R.waited)} clicks waited in the queue${R.offErrors === 0 ? ', and no visitor got an error' : ''}.${back}`
+              : `${speed}${R.countRate ? `The click counter added up ${num(R.countRate)} clicks a second in the background.` : ''}`;
+          },
+        },
+        start: (K) => mk(CACHED, { client: visitors(rate.normal(K)), app: { n: 3, fallback: true } }),
+      },
     ],
 
     // Missions still being rebuilt on the real system. They show in the list, not yet playable.
     soon: [
-      { level: 1, short: 'Count every click', title: 'How do you count every click without slowing anyone down?' },
       { level: 1, short: 'Stop the spam', title: 'What if someone floods you with fake links?' },
       { level: 2, short: 'Keep a copy', title: 'What if the database dies?' },
       { level: 2, short: 'Switch by itself', title: 'It is 3 a.m. Who switches to the copy?' },
@@ -290,12 +381,14 @@
         ['A crash with no load balancer', 'Take the load balancer off the board, then crash a server. Who notices?'],
         ['Too many servers', 'Add six servers. Do replies keep getting faster? Watch how busy each server is.'],
         ['A cache and one server', 'Take the load balancer off the board and add the cache. Does one server handle more visitors with a cache than without?'],
+        ['Clicks at full speed', 'Add the click queue and the click counter, then raise the visitors as far as they go. Does the counter keep up? Watch the clicks waiting.'],
         ['Lose the cache at a busy time', 'Add the cache, choose "Ask the database instead" on the app servers, and raise the visitors. Then switch the cache off. Can the database carry it alone?'],
       ],
       presets: [
         ['The smallest design', () => mk(FIRST, { client: visitors(rate.limit(Lab.K)) }, { at: SPREAD })],
         ['A load balancer and three servers', () => mk(SCALED, { client: visitors(rate.scale(Lab.K)), app: { n: 3 } })],
         ['Three servers and a cache', () => mk(CACHED, { client: visitors(rate.normal(Lab.K)), app: { n: 3 } })],
+        ['A cache and click counting', () => mk(COUNTED, { client: visitors(rate.normal(Lab.K)), app: { n: 3, fallback: true } })],
       ],
     },
   };

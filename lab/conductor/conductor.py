@@ -69,7 +69,7 @@ BLOCKS = {"client", "lb", "app", "db"} | set(EXTRA.BLOCKS)   # the blocks that r
 NEEDED = {"client", "app", "db"}                             # a design without these can't run
 IMAGES = {"db": "postgres:17", "lb": "nginx:1.30-alpine", "door": "nginx:1.30-alpine",
           "visitors": "grafana/k6:1.4.2", "app-1": "lab-url-shortener/app",
-          **{b["services"][0]: b["image"] for b in EXTRA.BLOCKS.values()}}
+          **{b["services"][0]: b["image"] for b in EXTRA.BLOCKS.values() if b["image"]}}
 
 
 def log(message):
@@ -130,8 +130,8 @@ def run(*command, env=None, timeout=600, stdin=None):
     return done.returncode == 0, (done.stdout + done.stderr).strip()
 
 
-def psql(query, timeout=60):
-    ok, out = run("docker", "exec", "-i", "lab-db", "psql", "-U", "app", "-d", "shortener", "-At", "-q",
+def psql(query, timeout=60, db="shortener"):
+    ok, out = run("docker", "exec", "-i", "lab-db", "psql", "-U", "app", "-d", db, "-At", "-q",
                   "-c", query, timeout=timeout)
     return out if ok else None
 
@@ -292,8 +292,10 @@ class Database:
     def poll_forever(self, containers):
         while True:
             if containers.running("lab-db"):
+                # Asked through the "postgres" database, so that asking does not add to the
+                # count for "shortener", the one the app uses.
                 out = psql("SELECT xact_commit + xact_rollback FROM pg_stat_database WHERE datname = 'shortener'",
-                           timeout=5)
+                           timeout=5, db="postgres")
                 if out and out.strip().isdigit():
                     with self.lock:
                         self.samples.append((time.time(), int(out.strip())))
@@ -302,14 +304,16 @@ class Database:
                     self.samples.clear()
             time.sleep(1)
 
-    def per_second(self):
+    def per_second(self, ours=0.0):
+        """ours: how many transactions a second a block's own measurement adds. They are
+        left out, and so is the database's health check, which Postgres counts as one a
+        second (pg_isready in lab.compose.yaml). The number is about the app's work."""
         with self.lock:
             s = list(self.samples)
         if len(s) < 2:
             return None
         (t0, a), (t1, b) = s[max(0, len(s) - 4)], s[-1]
-        # Our own query counts as one a second; leave it out.
-        return max(0.0, (b - a) / (t1 - t0) - 1) if t1 > t0 else None
+        return max(0.0, (b - a) / (t1 - t0) - 1 - ours) if t1 > t0 else None
 
 
 # --- The lab ----------------------------------------------------------------------------
@@ -631,12 +635,15 @@ class Lab:
     def apply(self, want):
         """Makes the running containers match the board. True when they do. False when a
         step failed: the lab's log says which, and the lab tries again."""
-        blocks, n = set(want["blocks"]), want["servers"]
+        board, n = set(want["blocks"]), want["servers"]
+        # A block that needs another one (the click counter needs the queue) rests without
+        # it: it stays on the board, and "switched off" stays as you left it, but nothing runs.
+        blocks = board - {name for name, b in EXTRA.BLOCKS.items() if b.get("needs") and b["needs"] not in board}
         done = True
         with self.lock:   # a fresh start may arrive at any moment and clears both
             before = (set(self.crashed), set(self.off))
             self.crashed = {i for i in self.crashed if i <= n}
-            self.off &= blocks
+            self.off &= board
             if (self.crashed, self.off) != before:
                 self.keep()
         # The blocks with containers of their own. They start before the app servers
@@ -786,6 +793,7 @@ class Lab:
         elif (block, action) in EXTRA.ACTIONS and block in blocks:
             b = EXTRA.BLOCKS[block]
             services = b["services"]
+            resting = bool(b.get("needs")) and b["needs"] not in blocks   # nothing of it runs without that block
             if action == "stop":
                 self.busy = f"Switching off {b['name']}"
                 ok, out = self.compose("stop", "-t", "2", *services, timeout=60)
@@ -800,10 +808,11 @@ class Lab:
                 with self.lock:
                     self.off.discard(block)
                     self.keep()
-                self.busy = f"Starting {b['name']}"
-                ok, out = self.compose("up", "-d", "--no-deps", "--wait", *services, timeout=120)
-                self.event(f"Switched {b['name']} back on" if ok else f"Could not start {b['name']}: {out[-200:]}",
-                           "docker compose up -d " + " ".join(services))
+                if not resting:   # a resting block starts when the block it needs is on the board
+                    self.busy = f"Starting {b['name']}"
+                    ok, out = self.compose("up", "-d", "--no-deps", "--wait", *services, timeout=120)
+                    self.event(f"Switched {b['name']} back on" if ok else f"Could not start {b['name']}: {out[-200:]}",
+                               "docker compose up -d " + " ".join(services))
             # Go over the whole design again: it starts what should run, and tells the app
             # servers about a block that could not start earlier.
             with self.lock:
@@ -909,7 +918,7 @@ class Lab:
                               and all(self.env_live.get(k) == v for k, v in b["env"].items()),
                               **(self.probes[name].now() if name in self.probes else {})}
                        for name, b in EXTRA.BLOCKS.items()},
-            "db": {"state": block("lab-db"), "perSecond": self.database.per_second()},
+            "db": {"state": block("lab-db"), "perSecond": self.database.per_second(sum(p.db_queries() for p in self.probes.values()))},
             "traffic": self.traffic.now(),
             "events": list(self.events)[:20],
             "hood": hood,

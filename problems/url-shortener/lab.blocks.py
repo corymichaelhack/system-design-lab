@@ -16,13 +16,18 @@ from collections import deque
 #   services: its names in lab.compose.yaml. The container is always "lab-" + name.
 #   env:      what the app servers are started with while the block is on the board.
 #   name:     what the lab's log calls it.
-#   image:    what Docker downloads the first time (the lab never builds these).
+#   image:    what Docker downloads the first time. None: it runs the app server's own
+#             image, which the lab builds.
+#   needs:    a block it can't work without. It only runs while that one is on the board.
 BLOCKS = {
     "cache": {"services": ["cache"], "env": {"CACHE_ENABLED": "true"}, "name": "the cache", "image": "redis:8"},
+    # Each click leaves a note in the queue, and the counter adds the notes up in the database.
+    "queue": {"services": ["queue"], "env": {"CLICKS_ENABLED": "true"}, "name": "the click queue", "image": "redis:8"},
+    "worker": {"services": ["worker"], "env": {}, "name": "the click counter", "image": None, "needs": "queue"},
 }
 
 # Every switch the app servers have, and its value when nothing on the board changes it.
-APP_ENV = {"CACHE_ENABLED": "false", "CACHE_FALLBACK": "false"}
+APP_ENV = {"CACHE_ENABLED": "false", "CACHE_FALLBACK": "false", "CLICKS_ENABLED": "false"}
 
 # A choice on the board that is one of the app's switches.
 #   env:    the switch, and its value for each choice.
@@ -34,7 +39,7 @@ SETTINGS = {
 
 # What you can do to a block besides adding and removing it. A block that is
 # switched off stays on the board, and the app servers still expect it.
-ACTIONS = {("cache", "stop"), ("cache", "start")}
+ACTIONS = {("cache", "stop"), ("cache", "start"), ("worker", "stop"), ("worker", "start")}
 
 
 def read_cfg(cfg):
@@ -73,6 +78,9 @@ class RedisCounters:
         self.container = container
         self.lock = threading.Lock()
         self.samples = deque(maxlen=6)   # (when, hits, misses, keys)
+
+    def db_queries(self):
+        return 0   # asks Redis, not the database
 
     def poll_forever(self, run, containers):
         while True:
@@ -113,6 +121,102 @@ class RedisCounters:
                 "lookups": round(asked / (t1 - t0), 1) if t1 > t0 else 0}
 
 
+class Sampled:
+    """A number asked for once a second, kept for a few seconds so it can say how fast it changes."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.samples = deque(maxlen=6)   # (when, ...)
+
+    def read(self, run, containers):
+        """One sample, or None when there is nothing to ask right now."""
+        raise NotImplementedError
+
+    def poll_forever(self, run, containers):
+        while True:
+            row = self.read(run, containers)
+            with self.lock:
+                if row is None:
+                    self.samples.clear()
+                else:
+                    self.samples.append((time.time(), *row))
+            time.sleep(1)
+
+    def db_queries(self):
+        """How many transactions a second this measurement costs the app's database. The
+        lab leaves them out of "Database lookups a second"."""
+        return 0
+
+    def window(self):
+        """The newest sample and one from about three seconds before it, or None."""
+        with self.lock:
+            s = list(self.samples)
+        return (s[max(0, len(s) - 4)], s[-1]) if s else None
+
+
+class ClickQueue(Sampled):
+    """The click queue's own numbers: how many clicks wait in it, and how many arrive
+    a second. The queue is a Redis stream called "clicks". Redis knows how long it is
+    and how many notes were ever added. The counter removes a note once it is counted,
+    so the length is the number of clicks still waiting."""
+
+    def __init__(self, container):
+        super().__init__()
+        self.container = container
+
+    def read(self, run, containers):
+        if not containers.running(self.container):
+            return None
+        ok, out = run("docker", "exec", self.container, "redis-cli", "XINFO", "STREAM", "clicks", timeout=5)
+        if not ok:
+            return None
+        if "no such key" in out:
+            return 0, 0   # nobody has clicked yet, so there is no stream
+        lines = out.splitlines()   # a name on one line, its value on the next
+        try:
+            return tuple(int(lines[lines.index(name) + 1]) for name in ("length", "entries-added"))
+        except (ValueError, IndexError):
+            return None
+
+    def now(self):
+        w = self.window()
+        if not w:
+            return {"waiting": None, "added": None}
+        (t0, _, a0), (t1, waiting, a1) = w
+        return {"waiting": waiting, "added": round(max(0, a1 - a0) / (t1 - t0), 1) if t1 > t0 else None}
+
+
+class ClicksCounted(Sampled):
+    """What the click counter has saved: the sum of every link's clicks, asked of
+    Postgres itself. Only asked while the click queue runs. The table has one row for
+    each link that was ever clicked, 100,000 at most here, which Postgres adds up in a
+    few milliseconds."""
+
+    def db_queries(self):
+        # Each time it asks, Postgres counts two transactions: one for connecting and one
+        # for the question (measured: 20 questions added 40). How often it really asks
+        # comes from the samples' own times.
+        with self.lock:
+            s = list(self.samples)
+        if len(s) < 2 or time.time() - s[-1][0] > 3:
+            return 0
+        return 2 * (len(s) - 1) / (s[-1][0] - s[0][0])
+
+    def read(self, run, containers):
+        if not (containers.running("lab-queue") and containers.running("lab-db")):
+            return None
+        ok, out = run("docker", "exec", "-i", "lab-db", "psql", "-U", "app", "-d", "shortener", "-At", "-q",
+                      "-c", "SELECT coalesce(sum(clicks), 0) FROM click_counts", timeout=5)
+        return (int(out.strip()),) if ok and out.strip().isdigit() else None
+
+    def now(self):
+        w = self.window()
+        if not w:
+            return {"total": None, "counted": None}
+        (t0, n0), (t1, n1) = w
+        return {"total": n1, "counted": round(max(0, n1 - n0) / (t1 - t0), 1) if t1 > t0 else None}
+
+
 def probes():
     """One measurement per block that has its own numbers."""
-    return {"cache": RedisCounters("lab-cache")}
+    return {"cache": RedisCounters("lab-cache"), "queue": ClickQueue("lab-queue"), "worker": ClicksCounted()}

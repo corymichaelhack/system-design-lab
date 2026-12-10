@@ -8,13 +8,14 @@
   const Lab = (window.Lab = window.Lab || {});
 
   // What runs for real so far. Other blocks and choices appear as missions reach them.
-  Lab.REAL = ['client', 'lb', 'app', 'cache', 'db'];
+  Lab.REAL = ['client', 'lb', 'app', 'cache', 'db', 'queue', 'worker'];
   Lab.REAL_SETTINGS = ['client.reads', 'app.n', 'app.fallback'];
   Lab.CAL = { codes: 100000 };
   // This computer's numbers, measured by the conductor the first time the lab starts.
   Lab.K = { one: null, max: null, cpus: null, serverCpus: null };
 
   const live = (Lab.live = { state: null, reachable: null, lastSeen: 0, asked: {} });
+  const downAt = {};   // when the lab first reported a block switched off
 
   async function poll() {
     try {
@@ -86,7 +87,8 @@
       p99: null, p50: null, tx: { db: 0, replica: 0, shards: [] }, pgFull: { db: 0, replica: 0, shards: [] },
       counter: 'db', primary: 'db', standby: null, primaryOk: true, repl: false, inSync: false, syncHang: false,
       sharded: false, k: 1, moving: false, watching: false, redirects: 0, queued: 0, counted: 0, commits: 0,
-      dropped: 0, backlog: 0, counting: false, notes: [], flows: {}, live: true,
+      dropped: 0, backlog: 0, counting: false, queueState: 'none', workerState: 'none', workerDownFor: 0,
+      notes: [], flows: {}, live: true,
     };
   }
 
@@ -128,27 +130,52 @@
     // The cache: Redis's own count of lookups it answered (hits) and could not (misses).
     // It is in use once every app server has restarted with the cache switched on;
     // the first servers to restart start filling it before that.
-    const cache = Object.assign({}, (st.blocks || {}).cache);
-    // A press of "Switch it off" shows at once, and stays until the lab confirms it. The
-    // lab may be busy first (a rolling restart, say). If it has nothing left to do and
-    // the cache still is not as asked, the step failed, and the board shows the truth again.
-    const really = cache.state, asked = live.asked.cache;
-    if (asked) {
-      const waited = Date.now() - asked.at;
-      const confirmed = asked.state === 'down' ? really === 'down' : really !== 'down';
-      if (confirmed || (!st.actions && waited > 2500) || waited > 60000) live.asked.cache = null;
-      else cache.state = asked.state;
-    }
+    // A block you can switch off. A press of "Switch it off" shows at once, and stays until
+    // the lab confirms it. The lab may be busy first (a rolling restart, say). If it has
+    // nothing left to do and the block still is not as asked, the step failed, and the
+    // board shows the truth again.
+    const block = (name) => {
+      const b = Object.assign({}, (st.blocks || {})[name]);
+      const really = b.state, asked = live.asked[name];
+      if (asked) {
+        const waited = Date.now() - asked.at;
+        const confirmed = asked.state === 'down' ? really === 'down' : really !== 'down';
+        if (confirmed || (!st.actions && waited > 2500) || waited > 60000) live.asked[name] = null;
+        else b.state = asked.state;
+      }
+      // How long the lab itself has reported it off. Claims about an outage wait for that.
+      if (really !== 'down') downAt[name] = null; else if (!downAt[name]) downAt[name] = st.t;
+      b.downFor = downAt[name] ? st.t - downAt[name] : 0;
+      return b;
+    };
+    const cache = block('cache');
     D.up.cache = cache.state !== 'down';
-    // How long the lab itself has reported the cache off, and whether every app server
-    // has the "ask the database instead" choice yet. Claims about an outage wait for both.
-    if (really !== 'down') Lab.downAt = null; else if (!Lab.downAt) Lab.downAt = st.t;
-    M.cacheDownFor = Lab.downAt ? st.t - Lab.downAt : 0;
+    // Whether every app server has the "ask the database instead" choice yet.
+    M.cacheDownFor = cache.downFor;
     M.fallbackLive = (st.settings || {}).fallback === true;
     M.cacheState = !has('cache') ? 'none' : cache.state === 'down' ? 'down' : cache.state === 'up' && cache.inUse ? 'up' : 'starting';
     M.cacheBooting = has('cache') && cache.state === 'starting';   // the cache itself is starting, not the servers
     M.hit = has('cache') && cache.state === 'up' && M.on && cache.hit != null ? cache.hit : null;
     M.keys = has('cache') && cache.state === 'up' ? cache.keys || 0 : 0;
+
+    // The click queue and the click counter. The queue is in use once every app server has
+    // restarted with click notes switched on. Redis says how many notes wait and how many
+    // arrive; Postgres says how many clicks the counter has saved.
+    const queue = block('queue'), worker = block('worker');
+    D.up.worker = worker.state !== 'down';
+    M.queueState = !has('queue') ? 'none' : queue.state === 'up' && queue.inUse ? 'up' : 'starting';
+    M.queueBooting = has('queue') && queue.state !== 'up';   // the queue itself is starting, not the servers
+    M.workerState = !has('worker') ? 'none' : worker.state === 'down' ? 'down' : !has('queue') ? 'idle' : worker.state === 'up' ? 'up' : 'starting';
+    M.workerDownFor = has('worker') ? worker.downFor : 0;
+    M.backlog = has('queue') && queue.state === 'up' ? queue.waiting || 0 : 0;
+    M.queued = has('queue') && queue.state === 'up' ? queue.added || 0 : 0;
+    M.counting = M.workerState === 'up' && queue.state === 'up';
+    M.counted = M.counting ? worker.counted || 0 : 0;
+    // Clicks counted since this board was set up: the database's total now, less its total then.
+    if (worker.total != null) {
+      if (D.countedFrom == null) D.countedFrom = worker.total;
+      D.tot.counted = Math.max(0, worker.total - D.countedFrom);
+    }
 
     // The dots on the lines: how many requests really went each way.
     const errs = M.readErr + M.writeErr, front = has('lb') ? 'lb' : 'app';
@@ -161,6 +188,13 @@
       if (has('cache') && cache.state === 'up') M.flows['app>cache'] = { r: cache.lookups || 0, w: 0, x: 0, bad: false };
       // Switched off with no other plan: the lookups that fail are the ones that went looking for it.
       else if (M.cacheState === 'down' && M.readErr > 0.5) M.flows['app>cache'] = { r: M.readErr, w: 0, x: 0, bad: true };
+    }
+    // Background work, in clicks a second: notes into the queue, then out of it and into the
+    // database. The counter can still be catching up after the visitors have paused.
+    if (M.queued > 0) M.flows['app>queue'] = { r: 0, w: 0, x: M.queued, bad: false };
+    if (M.counted > 0) {
+      M.flows['queue>worker'] = { r: 0, w: 0, x: M.counted, bad: false };
+      M.flows['worker>db'] = { r: 0, w: 0, x: M.counted, bad: false };
     }
 
     // Plain words about what is going on, when something is worth a note.
@@ -176,6 +210,8 @@
       else if (live === true && M.cacheDownFor > 5 && errs <= 0.05 * M.reads) M.notes.push('The cache is off. The app servers ask the database for every link instead.');
       else if (live === false && !S.cfg.app.fallback) M.notes.push('The cache is off, and the app servers have no other plan. Visitors get an error, though every link is still safe in the database.');
     }
+    if (M.on && M.queueState === 'up' && M.workerState === 'none') M.notes.push('Every click now leaves a note in the queue. Nothing takes the notes out yet, so they pile up.');
+    if (M.on && has('queue') && M.workerDownFor > 0) M.notes.push('The click counter is off. Visitors notice nothing: their clicks wait in the queue until it is back.');
     // Right after a restart a short queue is normal, so the note must not blame the design for it.
     if (st.rolling) Lab.rolledAt = st.t;
     const settling = st.rolling || (Lab.rolledAt && st.t - Lab.rolledAt < 10);
@@ -188,9 +224,11 @@
   };
 
   // --- Things you can do to a block -----------------------------------------------------
+  const SWITCHES = ['cache', 'worker'];   // blocks you can switch off and back on
   Lab.actions = function (S, D, type) {
-    if (type === 'cache') {
-      return D.up.cache ? [{ id: 'stop', label: 'Switch it off', tone: 'break' }] : [{ id: 'start', label: 'Switch it back on', tone: 'fix' }];
+    if (type === 'worker' && !S.nodes.queue) return [];   // with no queue it rests: there is nothing to switch
+    if (SWITCHES.includes(type)) {
+      return D.up[type] ? [{ id: 'stop', label: 'Switch it off', tone: 'break' }] : [{ id: 'start', label: 'Switch it back on', tone: 'fix' }];
     }
     if (type !== 'app') return [];
     const n = S.cfg.app.n, states = D.appState.slice(0, n);
@@ -199,10 +237,10 @@
     return out;
   };
   Lab.act = function (S, D, type, id) {
-    if (type === 'cache' && ['stop', 'start'].includes(id)) {
+    if (SWITCHES.includes(type) && ['stop', 'start'].includes(id)) {
       post('/api/action', { block: type, action: id });
-      live.asked.cache = { state: id === 'stop' ? 'down' : 'starting', at: Date.now() };
-      D.up.cache = id !== 'stop';
+      live.asked[type] = { state: id === 'stop' ? 'down' : 'starting', at: Date.now() };
+      D.up[type] = id !== 'stop';
       return true;
     }
     if (type !== 'app' || !['kill', 'start'].includes(id)) return false;
@@ -227,6 +265,8 @@
       case 'lb': return 'nginx, in the container lab-lb';
       case 'db': return 'Postgres 17, in the container lab-db';
       case 'cache': return 'Redis 8, in the container lab-cache';
+      case 'queue': return 'Redis 8, in the container lab-queue';
+      case 'worker': return 'Ruby, in the container lab-worker';
       case 'app': {
         const n = S.cfg.app.n;
         return `Ruby (Sinatra on Puma), in ${n === 1 ? 'the container lab-app-1' : `lab-app-1 to lab-app-${n}`}, ${cores(st.machine.serverCpus)} each`;

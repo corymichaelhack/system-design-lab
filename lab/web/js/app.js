@@ -325,11 +325,15 @@
       }
       case 'queue':
         if (!D.up.queue) return v('down', 'crashed', 'Clicks made now are not counted', { scribble: ['bad', 'crashed!'] });
-        return v('up', 'working', `${fmt(M.backlog)} clicks waiting`, M.backlog > 3000 ? { scribble: ['', 'piling up…'] } : null);
+        if (M.queueState === 'starting') return v('warn', 'starting', M.queueBooting ? 'Starting up' : 'The app servers are restarting to use it');
+        return v('up', 'working', `${fmt(M.backlog)} clicks waiting`, M.backlog > Math.max(3000, 3 * M.reads) ? { scribble: ['', 'piling up…'] } : null);
       case 'worker':
         if (!D.up.worker) return v('down', 'switched off', 'Nobody is counting', { scribble: ['bad', 'off!'] });
         if (!wired('queue', 'worker')) return v('off', 'not connected', 'Needs a click queue to read from');
-        return M.counting || M.backlog < 1 ? v('up', 'working', `Counting ${fmt(M.counted)} clicks a second`) : v('warn', 'waiting', 'Waiting for the database');
+        if (M.workerState === 'starting') return v('warn', 'starting', 'Starting up');
+        // Running, with a pile of notes, and the database's total does not move: it is stuck.
+        if (!(M.counted > 0) && M.backlog > Math.max(3000, 3 * M.reads)) return v('warn', 'not counting', 'Running, but no clicks reach the database');
+        return v('up', 'working', `Counting ${fmt(M.counted)} clicks a second`);
       case 'watcher':
         if (sharded) return v('off', 'resting', 'Not used while the links are on shards');
         if (!D.up.watcher) return v('off', 'switched off', 'Nobody is watching the database');
@@ -1080,7 +1084,7 @@
     wasReady = ready;
     updateSetup();
     M = Lab.step(S, D, DT);
-    const sig = D.appState.join() + '|' + M.cacheState;   // what a panel's buttons depend on
+    const sig = D.appState.join() + '|' + M.cacheState + '|' + M.workerState;   // what a panel's buttons depend on
     if (sig !== appSig) { appSig = sig; dirty.panel = true; }
     if (ready) remember();
     updateHood();
