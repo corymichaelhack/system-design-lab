@@ -32,7 +32,12 @@ visitors while one restarts, so nobody sees an error.
 
 Some choices on a block work the same way. "If the cache stops answering" on the
 App servers is one: it is a setting of the real app (`CACHE_FALLBACK`), so changing
-it also means a rolling restart.
+it also means a rolling restart. "Limit how fast one person can create links" is
+another (`RATE_LIMIT_ENABLED`). The limit keeps one small count for each person in
+the cache's Redis, so it only works while the cache is on the board and running.
+
+One choice is a program of its own: the spammer on the Visitors block. It is a second
+k6, in the container `lab-spammer`, and it pauses when the visitors pause.
 
 You can also switch a block off without taking it off the board. The conductor
 stops its container, and the app servers still expect it to be there. That is how
@@ -51,6 +56,29 @@ so the lab starts small with no visitors.
 The page never pretends. If a container is still starting, the board says so. If one
 crashed, it shows as crashed until you start it again.
 
+## Who is asking
+
+A limit for each person only works if your system can tell people apart. On the real
+internet it uses the address a request comes from (the IP address). In the lab, every
+visitor comes from one container with one address, so a real limit would turn the
+honest visitors away too.
+
+The front door stands in for the internet here. It gives each visitor request an
+address of its own, as if it came from a different person, and tells your system in
+the `X-Forwarded-For` header. The spammer comes in at a second entrance, port 81,
+and keeps its one real address. The door's log says which entrance each request
+used, so the spammer's requests are never counted as visitors.
+
+## Keeping your disk safe
+
+Visitors create new links all the time, and a spammer creates them by the thousand.
+Two rules stop them from filling your disk:
+
+- A fresh start (a mission's start, "Start over", or a design from the Free build
+  list) deletes every link made since the lab's own 100,000.
+- When a spammer has saved a million fake links (about 170 MB), the lab stops it and
+  deletes them. The page says so, and you can start a spammer again.
+
 ## Where the numbers come from
 
 | Number on the page | Where it's measured |
@@ -61,6 +89,12 @@ crashed, it shows as crashed until you start it again.
 | Answered from memory | Redis's own counters: lookups it answered (hits) and lookups it could not (misses). |
 | Clicks waiting to be counted | The click queue's own length. The queue is a Redis stream, and the counter removes a note once it is counted. |
 | Clicks counted | The sum of every link's clicks in Postgres, asked once a second while the queue runs. |
+| Fake links saved, fake links turned away | The front door's log, for requests that came in at the spammer's entrance. Saved is the answer 201, turned away is 429. |
+
+One number is less exact than its name. With the limit switched on, the app servers
+ask the cache's Redis about the limit too, and Redis counts those questions with the
+link lookups. At 1,500 fake links a second that added about three points to
+"Answered from memory": it read 92% where the links alone were near 89%.
 
 The visitors are [k6](https://k6.io), sending clicks on 100,000 real links, and one
 new link for every hundred clicks. A few links are far more popular than the rest,
@@ -87,18 +121,20 @@ A problem lives in `problems/<name>/` and gives the lab three files:
 
 - **`lab.compose.yaml`**: every container the problem could ever need, with fixed
   names (`lab-app-1` ... `lab-app-6`, `lab-db`, `lab-lb`, `lab-door`,
-  `lab-visitors`, `lab-cache`, `lab-queue`, `lab-worker`). The conductor only starts and stops them. It never
-  writes a compose file.
+  `lab-visitors`, `lab-spammer`, `lab-cache`, `lab-queue`, `lab-worker`). The
+  conductor only starts and stops them. It never writes a compose file.
 - **`lab.blocks.py`**: the problem's own blocks. For each one: its container, the
   app setting it switches on, and how it is measured. It also lists the board's
-  choices that are app settings, and which blocks you can switch off and on. The
-  conductor loads this file when it starts.
+  choices that are app settings, the choices that are a program of their own (the
+  spammer), and which blocks you can switch off and on. The conductor loads this
+  file when it starts.
 - **`course.js`**: the missions. Each one has a question, an intro, tasks that check
   the live numbers, what you learned, and a "What you measured" line. Numbers come
   from `K` (what the lab measured on your computer), so write `rate.scale(K)`, not
   `1,000`.
 
-Shared parts live in `blocks/`: the front door, the load balancer and the visitors.
+Shared parts live in `blocks/`: the front door, the load balancer, the visitors and
+the spammer.
 
 Today the conductor knows one problem, the link shortener. A second problem will
 mean choosing the problem by name instead of by a constant.
@@ -111,7 +147,7 @@ other `Host` header are refused.
 | Request | What it does |
 | --- | --- |
 | `GET /api/state` | Setup steps, containers, each block's numbers, and the log of what the lab did |
-| `POST /api/design` | The design you want: blocks, servers, visitors a second, on or paused, and `cfg` (the choices that are app settings, such as `fallback`) |
+| `POST /api/design` | The design you want: blocks, servers, visitors a second, on or paused, and `cfg` (the choices that are app settings, such as `fallback` and `limiter`, and `flood`: how many fake links a second a spammer creates, or 0) |
 | `POST /api/action` | Something you do to a block: `app` `kill` (crash a server) or `app` `start`; `stop` (switch it off) or `start` for `cache` and `worker` |
 | `POST /api/retry` | Try the setup again after it failed |
 

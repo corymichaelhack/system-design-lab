@@ -274,7 +274,7 @@
       case 'client':
         if (!S.run) return v('off', 'paused', 'Nobody is visiting right now');
         if (!M.on) return v('warn', 'on the way', `${fmt(c.client.reads)} visitors a second are on their way`);
-        return v('up', 'visiting', `${fmt(M.reads)} visitors a second`, M.flood ? { scribble: ['bad', 'a spammer!'] } : null);
+        return v('up', 'visiting', M.flood ? `${fmt(M.reads)} visitors a second, and one spammer` : `${fmt(M.reads)} visitors a second`, M.flood ? { scribble: ['bad', 'a spammer!'] } : null);
       case 'edge':
         if (!D.up.edge) return v('down', 'switched off', 'Nobody can get in', { scribble: ['bad', 'off!'] });
         return v('up', 'working', c.edge.cache ? `Answers ${fmt(100 * (M.reads ? M.edgeAnswered / M.reads : 0))}% of clicks itself` : c.edge.limit ? 'Turning spammers away' : 'Letting everyone through');
@@ -290,7 +290,8 @@
         if (!up && !starting) return v('down', 'all down', 'No server is running', { meters, scribble: ['bad', 'all crashed!'] });
         if (count('crashed')) return v('warn', `${up} of ${n} running`, line, { meters, scribble: ['bad', count('crashed') === 1 ? 'one crashed!' : `${count('crashed')} crashed!`] });
         if (starting) return v('warn', 'starting', `${starting === 1 ? 'A server is' : `${starting} servers are`} starting up…`, { meters });
-        return M.cpu >= 95 ? v('warn', 'overloaded', line, { meters, scribble: ['bad', 'too busy!'] }) : v('up', 'working', line, { meters });
+        if (M.cpu >= 95) return v('warn', 'overloaded', line, { meters, scribble: ['bad', 'too busy!'] });
+        return v('up', 'working', line, { meters, scribble: M.limiterLive && M.refusedApp >= 1 ? ['', 'turning spam away'] : null });
       }
       case 'cache': {
         const fill = Math.min(1, M.keys / Lab.CAL.codes);
@@ -1016,7 +1017,8 @@
     const st = Lab.live.state, box = $('hood-body');
     if (!st || !$('hood').open || Date.now() - hoodAt < 1500) return;
     hoodAt = Date.now();
-    const what = { 'lab-visitors': 'Visitors (k6)', 'lab-door': 'Front door: where the lab measures what visitors see', 'lab-lb': 'Load balancer (nginx)', 'lab-db': 'Database (Postgres)', 'lab-cache': 'Cache (Redis)' };
+    const what = { 'lab-visitors': 'Visitors (k6)', 'lab-spammer': 'The spammer (k6)', 'lab-door': 'Front door: where the lab measures what visitors see', 'lab-lb': 'Load balancer (nginx)', 'lab-db': 'Database (Postgres)', 'lab-cache': 'Cache (Redis)',
+      'lab-queue': 'Click queue (Redis)', 'lab-worker': 'Click counter (Ruby)' };
     const table = el('table', 'hood');
     const head = table.createTHead().insertRow();
     for (const h of ['Container', 'What it is', 'State', 'CPU']) head.appendChild(el('th', null, h));
@@ -1085,6 +1087,11 @@
     updateSetup();
     M = Lab.step(S, D, DT);
     const sig = D.appState.join() + '|' + M.cacheState + '|' + M.workerState;   // what a panel's buttons depend on
+    // The lab stopped the spammer by itself and cleared out its fake links. Show the choice as it now is.
+    if (M.floodStopped && S.cfg.client.flood) {
+      setCfg('client', 'flood', 0, true);
+      toast('The lab stopped the spammer.', 'It had saved a million fake links, and more would start to fill your disk. The lab is clearing them out. You can start a spammer again.', 12000);
+    }
     if (sig !== appSig) { appSig = sig; dirty.panel = true; }
     if (ready) remember();
     updateHood();

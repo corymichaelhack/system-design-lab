@@ -19,6 +19,7 @@
 
   const dead = (x) => x.D.appState.slice(0, x.c.app.n).some((s) => s === 'crashed');
   const share = (part, all) => (all > 0 ? part / all : 0);
+  const x100 = (v) => Math.round(v / 100) * 100;   // "about": the count runs a second or so behind
   const middle = (xs) => (xs && xs.length ? xs.slice().sort((a, b) => a - b)[Math.floor(xs.length / 2)] : null);
   // A queue this long is not behind: the counter takes notes out about twice a second.
   const caughtUp = (x) => x.M.backlog < Math.max(3000, 2 * x.M.reads);
@@ -41,11 +42,17 @@
   // An ordinary day from mission 5 on: what mission 4 ended with. Three servers carry it
   // at about half busy each, so one can restart or crash without anyone waiting.
   rate.normal = rate.crash;
+  // A spammer: half of what one server can answer, but as new links, and saving a link
+  // is several times the work of a click. Enough to fill three servers that were about
+  // two thirds busy, and few enough that the same servers can still turn every one away.
+  rate.spam = (K) => nice(0.5 * one(K));
 
   Lab.SCENARIO = {
     id: 'url-shortener',
     name: 'Build a link shortener',
     levels: ['Make it work', 'Make it fast', 'Make it survive'],
+    // How many fake links a second the spammer on the Visitors block tries to create.
+    flood: rate.spam,
 
     // The numbers under the board. Each mission shows the three that matter to it.
     // verdict: how the number is doing, as a tone and a word.
@@ -77,7 +84,7 @@
       },
       memory: {
         label: 'Answered from memory', value: (x) => (x.M.hit == null ? null : x.M.hit * 100), show: pct, max: 100,
-        help: 'The share of lookups the cache answered by itself over the last few seconds, without asking the database. The cache counts them itself. Engineers call it the cache hit rate.',
+        help: 'The share of lookups the cache answered by itself over the last few seconds, without asking the database. The cache counts them itself. Engineers call it the cache hit rate. With the limit on new links switched on, the cache counts the limit\'s own checks here too.',
         verdict: (v, x) => (x.M.cacheState === 'none' ? ['', 'no cache yet'] : v == null ? ['', x.M.cacheState === 'up' ? 'waiting for visitors' : x.M.cacheState === 'down' ? 'the cache is off' : 'the cache is starting'] : v > 90 ? ['good', 'nearly everything'] : ['', 'the cache is filling up']),
       },
       waiting: {
@@ -93,8 +100,19 @@
         verdict: (v, x) => (x.M.workerState === 'none' ? ['', 'no counter yet'] : x.M.workerState === 'down' ? ['', 'the counter is off']
           : x.M.counted > 0 ? ['good', `${num(x.M.counted)} a second`] : ['', x.M.workerState === 'starting' ? 'the counter is starting' : 'nothing to count']),
       },
+      junk: {
+        label: 'Fake links saved', value: (x) => x.D.tot.junk, show: num,
+        help: 'Fake links the spammer got saved, and that are still in your database. Counted at the front door. They stay there until someone cleans them up. (The lab does that when a mission starts.)',
+        verdict: (v, x) => (x.M.floodStored >= 1 ? ['bad', `${num(x.M.floodStored)} more every second`] : v < 1 ? ['good', 'none']
+          : x.M.flood > 0 && x.M.refusedApp >= 1 ? ['warn', 'hardly any new ones'] : ['warn', 'still in the database']),
+      },
+      blocked: {
+        label: 'Fake links turned away a second', value: (x) => x.M.refusedApp, show: num,
+        help: 'Requests to create a link that your app servers refused, because one person sent too many. Counted at the front door.',
+        verdict: (v, x) => (v >= 1 ? (x.M.limiterLive ? ['good', 'the limit is working'] : ['warn', 'on some servers so far']) : x.M.flood > 0 ? ['bad', 'nothing stops the spam'] : ['', '']),
+      },
     },
-    freeGauges: ['speed', 'errors', 'busy', 'memory', 'dbwork', 'waiting'],
+    freeGauges: ['speed', 'errors', 'busy', 'memory', 'dbwork', 'waiting', 'counted', 'junk', 'blocked'],
 
     // What the buttons for breaking and fixing things say, and what to watch after.
     actions: {
@@ -357,11 +375,87 @@
         },
         start: (K) => mk(CACHED, { client: visitors(rate.normal(K)), app: { n: 3, fallback: true } }),
       },
+      {
+        id: 'spam', level: 1, short: 'Stop the spam',
+        title: 'What if someone floods you with fake links?',
+        intro: (K) => [
+          `Not every visitor is friendly. Sooner or later someone writes a small program that creates fake links as fast as it can. Maybe to cause trouble, maybe by accident.`,
+          `Creating a link is the expensive kind of request: it has to be saved for good. A click only looks something up. So a flood of new links keeps your servers busy, and fills your database with junk.`,
+          `The spammer here tries to create ${num(rate.spam(K))} fake links every second. All of your visitors together create about ${num(rate.normal(K) / 100)}.`,
+        ],
+        tasks: [
+          { text: `Click the <b>Visitors</b> and start a spammer. Watch the fake links pile up`, target: 'client', ctl: 'set.flood', hold: 2, unlock: ['client.flood'],
+            hint: `Click the Visitors block on the board. The choice is called "A spammer creating fake links". The spammer only runs while visitors are arriving, so press Send visitors if they are paused.`,
+            // Your own spammer, saving links right now, with a pile to show for it.
+            test: (x) => x.c.client.flood && x.M.flood > 0 && x.M.floodStored >= 1 && x.D.tot.junk > 8 * x.M.flood },
+          // Held for fifteen seconds: the servers need several to work off what piled up
+          // during the restart, and the numbers on the done card are read after that.
+          { text: `Nothing stops it. Click the <b>App servers</b> and switch on <b>Limit how fast one person can create links</b>`, target: 'app', ctl: 'set.limiter', hold: 15, unlock: ['app.limiter'],
+            hint: `The lab restarts your app servers one at a time with the limit switched on. While one restarts, the other two carry all the visitors and all the spam, so replies get slower for a moment before they get faster. Once every server has the limit, give it fifteen seconds to settle.`,
+            // Nearly every fake link that gets an answer is refused. Measured against what
+            // arrives, not what the spammer wants to send: on a busy system it sends fewer.
+            test: (x) => x.M.flood > 0 && x.M.limiterLive && x.M.floodAtApp > 0.3 * x.M.flood && x.M.refusedApp > 0.9 * x.M.floodAtApp && x.M.floodStored < 5 && x.M.writeErr < 1 },
+        ],
+        gauges: ['junk', 'blocked', 'speed'],
+        // How busy the servers were and how slow the slowest replies, in three stretches:
+        // before the spam, with the spam, and with the limit on. Each is the middle of up to
+        // two minutes of readings. Also how many fake links got in, before the limit and after.
+        remember: (R, x) => {
+          if (!x.M.on) return;
+          const keep = (name, v) => { if (v != null) R[name] = (R[name] || []).concat(v).slice(-600); return middle(R[name]); };
+          const rolling = !!(Lab.live.state || {}).rolling;
+          const full = x.M.floodAtApp > 0.5 * x.M.flood;   // the spam has arrived in full, and gets answers
+          if (!x.c.client.flood && !R.spammed) {
+            // Before the spam, once the board runs as drawn: no server is restarting, or just has.
+            const settled = !rolling && !(Lab.rolledAt && x.D.t - Lab.rolledAt < 10) && x.M.cacheState === 'up' && x.M.queueState === 'up';
+            if (settled) { R.speed0 = keep('p0', x.M.p99); R.busy0 = keep('b0', x.M.cpu); }
+          } else if (x.M.flood > 0 && !x.c.app.limiter) {
+            R.spammed = true;
+            if (full) { R.saved = Math.max(R.saved || 0, x.M.floodStored); R.speed1 = keep('p1', x.M.p99); R.busy1 = keep('b1', x.M.cpu); }
+          } else if (x.M.flood > 0 && x.M.limiterLive && !rolling) {
+            // From here on, every app server has the limit.
+            if (R.limitAt == null) { R.limitAt = x.D.t; R.junkBefore = x.D.tot.junk; }
+            R.limitFor = x.D.t - R.limitAt;
+            // The front door's numbers run a few seconds behind, so the first five seconds can
+            // still show what happened while a server was restarting. What got through with
+            // the limit on, and whether a visitor's new link failed, are watched from then on.
+            if (R.limitFor > 5) {
+              if (R.watchAt == null) { R.watchAt = x.D.t; R.junkAt = x.D.tot.junk; R.honestErr = 0; }
+              R.watchFor = x.D.t - R.watchAt;
+              R.through = Math.max(0, x.D.tot.junk - R.junkAt);
+              R.honestErr = Math.max(R.honestErr, x.M.writeErr);
+            }
+            // Eleven seconds in: what piled up during the restart is gone (that took about
+            // six), and the slowest replies, which are read over three seconds and shown a
+            // moment late, are about the limit alone.
+            if (R.limitFor > 11 && x.M.refusedApp > 0.9 * x.M.floodAtApp && x.M.refusedApp >= 1) { R.refused = keep('r2', x.M.refusedApp); R.speed2 = keep('p2', x.M.p99); R.busy2 = keep('b2', x.M.cpu); }
+          }
+        },
+        done: {
+          learned: [
+            `The limit works like a doorman. Each person may create a few links quickly, and then has to slow down. The app tells people apart by the address their requests come from. The spammer is one address, so it is turned away before anything gets saved.`,
+            `The limit does not get in your visitors' way. Each of them creates a link now and then, far below it. The count for each person is kept in the cache, so all of your app servers share one count.`,
+            `Two things to notice. The fake links saved before the limit was on are still in your database: cleaning up is much harder than stopping a flood at the door. And look how busy the servers still are. Saying no is quick, but it is not free: every fake request still reaches an app server, which has to check the count before it refuses. Big sites turn floods away even earlier, before they reach the servers at all.`,
+          ],
+          words: [['Rate limit', 'A cap on how many requests one person can make in a given time.'], ['Token bucket', 'A common way to do it: everyone gets a small bucket of tokens that refills slowly, and each request spends one.'], ['Abuse', 'Use of your system that hurts it or its users, on purpose or by accident.']],
+          say: `Writes are rate limited per client with a token bucket in Redis. Every app server shares the same count, so one abusive client can't use up the system for everyone else.`,
+          yours: (K, R) => {
+            const was = R.busy0 != null ? [`, against ${pct(R.busy0)} before the spam`, `, against ${ms(R.speed0)}`] : ['', ''];
+            const spam = R.busy1 != null
+              ? `With the spammer saving up to ${num(R.saved)} fake links a second, each app server was ${pct(R.busy1)} busy${was[0]}, and the slowest replies took ${ms(R.speed1)}${was[1]}. `
+              : '';
+            if (R.refused == null) return `${spam}The spammer got about ${num(x100(R.junkBefore || 0))} fake links into your database.`;
+            const perMinute = R.watchFor > 3 ? `, and about ${num((60 * R.through) / R.watchFor)} a minute still got through` : '';
+            const honest = R.honestErr === 0 ? ` In that time, no new link from your visitors failed.` : '';
+            return `${spam}It got about ${num(x100(R.junkBefore))} fake links into your database before every server had the limit. With the limit on, ${num(R.refused)} a second were turned away${perMinute}. Saying no kept each server ${pct(R.busy2)} busy, and the slowest replies took ${ms(R.speed2)}.${honest}`;
+          },
+        },
+        start: (K) => mk(COUNTED, { client: visitors(rate.normal(K)), app: { n: 3, fallback: true } }),
+      },
     ],
 
     // Missions still being rebuilt on the real system. They show in the list, not yet playable.
     soon: [
-      { level: 1, short: 'Stop the spam', title: 'What if someone floods you with fake links?' },
       { level: 2, short: 'Keep a copy', title: 'What if the database dies?' },
       { level: 2, short: 'Switch by itself', title: 'It is 3 a.m. Who switches to the copy?' },
       { level: 2, short: 'Split the data', title: "What if one database isn't big enough?" },
@@ -382,6 +476,8 @@
         ['Too many servers', 'Add six servers. Do replies keep getting faster? Watch how busy each server is.'],
         ['A cache and one server', 'Take the load balancer off the board and add the cache. Does one server handle more visitors with a cache than without?'],
         ['Clicks at full speed', 'Add the click queue and the click counter, then raise the visitors as far as they go. Does the counter keep up? Watch the clicks waiting.'],
+        ['A flood and more servers', 'Start a spammer on the Visitors block, with no limit. Then add app servers. How many does it take before your visitors stop noticing the spam? And what is still wrong then?'],
+        ['Lose the cache during a flood', 'Add the cache, switch on the limit on the app servers, and start a spammer. Then switch the cache off. The limit keeps its counts there. What happens to the spam?'],
         ['Lose the cache at a busy time', 'Add the cache, choose "Ask the database instead" on the app servers, and raise the visitors. Then switch the cache off. Can the database carry it alone?'],
       ],
       presets: [
@@ -389,6 +485,7 @@
         ['A load balancer and three servers', () => mk(SCALED, { client: visitors(rate.scale(Lab.K)), app: { n: 3 } })],
         ['Three servers and a cache', () => mk(CACHED, { client: visitors(rate.normal(Lab.K)), app: { n: 3 } })],
         ['A cache and click counting', () => mk(COUNTED, { client: visitors(rate.normal(Lab.K)), app: { n: 3, fallback: true } })],
+        ['A spammer, held back by a limit', () => mk(COUNTED, { client: { reads: rate.normal(Lab.K), flood: 1 }, app: { n: 3, fallback: true, limiter: true } })],
       ],
     },
   };

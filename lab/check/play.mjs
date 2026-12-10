@@ -31,9 +31,10 @@ const FILES = ['lab/web/js/blocks.js', 'lab/web/js/live.js', 'problems/url-short
 // For example, a later mission might need:
 //   cache:    { 1: { move: 'choose', block: 'app', key: 'fallback', value: true } },
 //   failover: { 0: { move: 'act', block: 'db', id: 'stop', timeout: 180 } },
-//   flood:    { 2: { move: async (p) => { await p.choose('client', 'flood', 3000); await p.sleep(5); await p.choose('app', 'limiter', true); } } },
+//   flood:    { 2: { move: async (p) => { await p.choose('client', 'flood', 1); await p.sleep(5); await p.choose('app', 'limiter', true); } } },
 const PLAYS = {
   'cache-down': { 1: { value: true } },   // "If the cache stops answering": Ask the database instead
+  spam: { 0: { value: 1 }, 1: { value: true } },   // start one spammer; switch the limit on
 };
 
 // --- Load the page's own files ------------------------------------------------------------
@@ -178,6 +179,7 @@ function remember() {     // mirrors app.js remember
 function tick() {         // mirrors app.js tick (minus drawing, and minus re-entering when the lab becomes ready)
   const st = Lab.live.state, ready = !!(st && st.ready);
   M = Lab.step(S, D, DT);
+  if (M.floodStopped && S.cfg.client.flood) setCfg('client', 'flood', 0);   // the lab stopped the spammer: the choice follows
   if (ready) remember();
   runTasks();
 }

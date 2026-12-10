@@ -28,7 +28,11 @@ x-app: &app
     # Leave a note in the click queue for every click. On while the queue is on the board.
     CLICKS_ENABLED: ${CLICKS_ENABLED:-false}
     CLICKS_REDIS_URL: redis://queue:6379
-    RATE_LIMIT_ENABLED: "false"
+    # Limit how fast one person can create links. A choice on the App servers block.
+    # Each person may create 30 links at once, and then one more every two seconds.
+    RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-false}
+    RATE_LIMIT_BURST: "30"
+    RATE_LIMIT_PER_MINUTE: "30"
     BASE_URL: http://localhost
     PORT: "8000"
   # The size of one server: a share of one of your computer's cores, so that each
@@ -188,6 +192,20 @@ services:
     volumes:
       - ../../blocks/visitors:/blocks/visitors:ro
       - ../../lab/runtime:/lab/runtime:ro
+    restart: "no"
+
+  # Not a block: a program that creates fake links as fast as the board tells it to.
+  # It is a choice on the Visitors block. It comes in at the front door's second
+  # entrance, where it keeps its one real address (blocks/front-door/nginx.conf).
+  spammer:
+    image: grafana/k6:1.4.2
+    container_name: lab-spammer
+    command: ["run", "--quiet", "--no-summary", "--no-usage-report", "/blocks/spammer/spammer.js"]
+    environment:
+      RATE: ${SPAM_RATE:-100}
+      TARGET: http://door:81
+    volumes:
+      - ../../blocks/spammer:/blocks/spammer:ro
     restart: "no"
 
 volumes:

@@ -69,7 +69,8 @@ BLOCKS = {"client", "lb", "app", "db"} | set(EXTRA.BLOCKS)   # the blocks that r
 NEEDED = {"client", "app", "db"}                             # a design without these can't run
 IMAGES = {"db": "postgres:17", "lb": "nginx:1.30-alpine", "door": "nginx:1.30-alpine",
           "visitors": "grafana/k6:1.4.2", "app-1": "lab-url-shortener/app",
-          **{b["services"][0]: b["image"] for b in EXTRA.BLOCKS.values() if b["image"]}}
+          **{b["services"][0]: b["image"] for b in EXTRA.BLOCKS.values() if b["image"]},
+          **{s["service"]: s["image"] for s in EXTRA.SENDERS.values()}}
 
 
 def log(message):
@@ -216,11 +217,16 @@ class Cpu:
 
 
 class Traffic:
-    """What the visitors saw, read from the front door's log: one line per request."""
+    """What the visitors saw, read from the front door's log: one line per request.
+    The log also says who sent each request, so what another sender gets (a spammer,
+    say) is counted apart and never mixed into the visitors' numbers."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.recent = deque()   # (ended at, is a read, ok, seconds taken), the last 12 seconds
+        self.others = deque()   # (ended at, who, status): requests that are not the visitors', the last 12 seconds
+        self.saved = {}         # who -> how many of its requests were saved (answered 201) since the conductor started
+        self.since = time.time()
 
     def follow_forever(self):
         position = 0
@@ -232,29 +238,43 @@ class Traffic:
                 size = DOOR_LOG.stat().st_size
                 if size < position:   # someone emptied it
                     position = 0
-                if size > 64 * 1024 * 1024:   # keep the file small: nginx appends, so emptying it is safe
-                    os.truncate(DOOR_LOG, 0)
-                    position = 0
-                    continue
                 with open(DOOR_LOG, "rb") as f:
                     f.seek(position)
                     data = f.read()
                 cut = data.rfind(b"\n") + 1
                 position += cut
-                rows = []
+                # Keep the file small: nginx appends, so emptying it is safe. Only once every
+                # line in it was read, or the requests in the unread part would never be counted.
+                # (A line nginx writes in the instant between the check and the emptying is
+                # lost. nginx writes once a second, so that is rare, and at most one batch.)
+                if position > 64 * 1024 * 1024 and DOOR_LOG.stat().st_size == position:
+                    os.truncate(DOOR_LOG, 0)
+                    position = 0
+                rows, others, saved = [], [], {}
                 for line in data[:cut].split(b"\n"):
                     p = line.split()
-                    if len(p) != 4:
+                    if len(p) not in (4, 5):   # four: a line from before the door said who
                         continue
                     status = int(p[1])
+                    if len(p) == 5 and p[4] != b"visitor":
+                        who, ended = p[4].decode(), float(p[0])
+                        others.append((ended, who, status))
+                        # A conductor that restarts reads the whole log again: count only what is new.
+                        if status == 201 and ended >= self.since:
+                            saved[who] = saved.get(who, 0) + 1
+                        continue
                     read = p[3] == b"GET"
                     ok = (200 <= status < 400) or status == 404
                     rows.append((float(p[0]), read, ok, float(p[2])))
                 cutoff = time.time() - 12
                 with self.lock:
                     self.recent.extend(rows)
-                    while self.recent and self.recent[0][0] < cutoff:
-                        self.recent.popleft()
+                    self.others.extend(others)
+                    for who, n in saved.items():
+                        self.saved[who] = self.saved.get(who, 0) + n
+                    for q in (self.recent, self.others):
+                        while q and q[0][0] < cutoff:
+                            q.popleft()
             except Exception as e:
                 log(f"could not read the front door's log: {e}")
             time.sleep(0.25)
@@ -280,6 +300,23 @@ class Traffic:
             "writeErr": sum(1 for r in writes if not r[2]) * per,
             "p99": pct(0.99), "p50": pct(0.5),
         }
+
+    def total(self, who):
+        """How many of a sender's requests were saved since the conductor started."""
+        with self.lock:
+            return self.saved.get(who, 0)
+
+    def sender(self, who, seconds=3.0, lag=1.5):
+        """What a sender that is not the visitors got, a second, over the same few seconds:
+        seen (answered at all), saved (201), refused (429: told to slow down), failed."""
+        end = time.time() - lag
+        start = end - seconds
+        with self.lock:
+            codes = [r[2] for r in self.others if r[1] == who and start <= r[0] < end]
+        saved, refused = codes.count(201), codes.count(429)
+        per = 1 / seconds
+        return {"seen": len(codes) * per, "saved": saved * per, "refused": refused * per,
+                "failed": (len(codes) - saved - refused) * per}
 
 
 class Database:
@@ -325,7 +362,8 @@ class Lab:
         self.database = Database()
         self.probes = EXTRA.probes()   # block -> its own measurement
         self.cpu = Cpu([f"lab-app-{i}" for i in range(1, SERVERS + 1)] + ["lab-lb", "lab-db", "lab-door", "lab-visitors"]
-                       + [f"lab-{svc}" for b in EXTRA.BLOCKS.values() for svc in b["services"]])
+                       + [f"lab-{svc}" for b in EXTRA.BLOCKS.values() for svc in b["services"]]
+                       + [f"lab-{s['service']}" for s in EXTRA.SENDERS.values()])
         self.machine = {"cpus": os.cpu_count() or 2}
         self.lock = threading.Lock()
         self.changed = threading.Condition(self.lock)
@@ -340,6 +378,17 @@ class Lab:
         self.env_live = None        # the switches every running app server has; None while unknown
         self.rolling = None         # the app server restarting right now to pick up new switches
         self.rate_running = None    # the rate the visitors container was started with
+        self.sending = {}           # choice -> the rate its sender's container was started with
+        self.spent = set()          # senders the lab stopped: enough of their requests were saved
+        # What a sender has saved that is still in the database: what was there when the
+        # conductor started (kept), plus what the front door counted since (its count now,
+        # less its count at that moment or at the last clear-out: saved_base).
+        self.kept = {}
+        self.saved_base = {}
+        # Fresh starts asked for, and the last one whose clear-out of old links succeeded.
+        # A request stays open until the DELETE has really run.
+        self.fresh_asked = 0
+        self.fresh_done = 0
         self.target = None          # where the front door sends visitors
         self.busy = None            # what the lab is doing right now, in words
         self.events = deque(maxlen=40)
@@ -411,9 +460,25 @@ class Lab:
             self.env = EXTRA.app_env(set(blocks), cfg)
         self.event("The lab restarted and carries on with the board as it was")
 
-    def compose(self, *args, timeout=600, rate=None):
+    def in_db(self, key):
+        """How many of a sender's requests were saved and are still in the database."""
+        service = EXTRA.SENDERS[key]["service"]
+        return self.kept.get(key, 0) + self.traffic.total(service) - self.saved_base.get(key, 0)
+
+    def count_saved(self):
+        """Asks the database what each sender had already saved, once, as the conductor
+        starts: its own count begins at zero, and the links of an earlier run are still there."""
+        for key, s in EXTRA.SENDERS.items():
+            if not s.get("saved"):
+                continue
+            base = self.traffic.total(s["service"])
+            out = psql(s["saved"], timeout=120)
+            if out and out.strip().isdigit():
+                self.kept[key], self.saved_base[key] = int(out.strip()), base
+
+    def compose(self, *args, timeout=600, rate=None, more=None):
         env = {**self.env, "SERVER_CPU_QUOTA": str(self.machine.get("quota", 10000)),
-               "RATE": str(rate if rate is not None else (self.rate_running or 100))}
+               "RATE": str(rate if rate is not None else (self.rate_running or 100)), **(more or {})}
         return run("docker", "compose", "-f", str(COMPOSE_FILE), *args, env=env, timeout=timeout)
 
     def step(self, sid, state, detail=""):
@@ -461,6 +526,7 @@ class Lab:
             if not codes or not codes.startswith("["):
                 raise RuntimeError("Could not read the links back from the database.")
             (RUNTIME / "codes.json").write_text(codes)
+            self.count_saved()
             self.step("links", "done")
 
             self.step("measure", "doing")
@@ -469,6 +535,9 @@ class Lab:
             with self.lock:
                 # A board from before this measurement may ask for more than the computer can send.
                 self.want["rate"] = min(self.want["rate"], self.machine["max"])
+                for key in EXTRA.SENDERS:
+                    if (self.want.get("cfg") or {}).get(key, 0) > self.machine["max"]:
+                        self.want["cfg"][key] = self.machine["max"]
                 self.ready = True
                 self.changed.notify_all()
             self.event("The lab is ready")
@@ -493,6 +562,11 @@ class Lab:
             if not ok:
                 raise RuntimeError("Could not bring the lab's parts up to date. ./stop and then ./start "
                                    "starts them fresh.\n\n" + out[-600:])
+        # The front door and the load balancer read their config files when they start, so
+        # one that kept running still follows the old files. A reload drops no request.
+        for name in ("lab-door", "lab-lb"):
+            if self.containers.running(name):
+                run("docker", "exec", name, "nginx", "-c", "/etc/nginx/lab/nginx.conf", "-s", "reload", timeout=20)
 
     def size_servers(self):
         """How big one app server is: a share of a core, so the missions fit your computer.
@@ -640,6 +714,26 @@ class Lab:
         # it: it stays on the board, and "switched off" stays as you left it, but nothing runs.
         blocks = board - {name for name, b in EXTRA.BLOCKS.items() if b.get("needs") and b["needs"] not in board}
         done = True
+
+        def sending(key):
+            """How many requests a second a sender (a spammer) should send now. Senders are a
+            choice on the board, and they pause with the visitors."""
+            return (want.get("cfg") or {}).get(key, 0) if want["on"] and key not in self.spent else 0
+
+        with self.lock:
+            asked = self.fresh_asked
+        fresh = asked != self.fresh_done
+        # A sender the board no longer asks for stops first: the steps below can take a
+        # while (a rolling restart, say), and it would keep sending all through them. On a
+        # fresh start every sender stops, so that nothing it saves is cleared out with the
+        # old links. One the new board asks for starts again at the end.
+        for key, s in EXTRA.SENDERS.items():
+            if (fresh or not sending(key)) and (self.containers.running(f"lab-{s['service']}") or self.sending.get(key)):
+                self.compose("rm", "-sf", s["service"], timeout=60)
+                self.sending.pop(key, None)
+                self.event(f"Stopped {s['name']}", f"docker compose rm -sf {s['service']}")
+        if fresh and self.containers.running("lab-db"):
+            done = self.tidy_links(asked)   # while the database is down the request stays open
         with self.lock:   # a fresh start may arrive at any moment and clears both
             before = (set(self.crashed), set(self.off))
             self.crashed = {i for i in self.crashed if i <= n}
@@ -722,7 +816,55 @@ class Lab:
             self.compose("rm", "-sf", "visitors", timeout=60)
             self.rate_running = None
             self.event("Visitors paused", "docker compose rm -sf visitors")
+        # A sender the board asks for starts last, when everything it sends to is in place.
+        for key, s in EXTRA.SENDERS.items():
+            svc, name, rate = s["service"], s["name"], sending(key)
+            if rate and (self.sending.get(key) != rate or not self.containers.running(f"lab-{svc}")):
+                self.busy = f"Starting {name}"
+                ok, out = self.compose("up", "-d", "--no-deps", "--force-recreate", svc,
+                                       more={s["env"]: str(rate)}, timeout=120)
+                if ok:
+                    self.sending[key] = rate
+                self.event(f"Started {name}: {rate:,} requests a second" if ok else f"Could not start {name}: {out[-200:]}",
+                           f"{s['env']}={rate} docker compose up -d {svc}")
+                done = done and ok
         return done
+
+    def tidy_links(self, asked):
+        """A fresh start also clears out every link made before it, except the lab's own:
+        the new links of the visitors, and the fake ones of a spammer. Nobody clicks them,
+        and left alone they would slowly fill your disk. The lab's own links are the ones
+        with the lowest ids, the same ones the visitors click (codes.json, in prepare).
+        True when the database did it. If not, the request stays open and the lab tries again."""
+        self.busy = "Clearing out the links made since the last fresh start"
+        totals = {key: self.traffic.total(s["service"]) for key, s in EXTRA.SENDERS.items()}
+        out = psql(f"WITH gone AS (DELETE FROM urls WHERE id > (SELECT id FROM urls ORDER BY id "
+                   f"OFFSET {LINKS - 1} LIMIT 1) RETURNING 1) SELECT count(*) FROM gone", timeout=600)
+        if not (out and out.strip().isdigit()):
+            self.event("Could not clear out the links made since the last fresh start. The lab tries again.")
+            return False
+        self.kept, self.saved_base, self.fresh_done = {}, totals, asked
+        if int(out):
+            self.event(f"Cleared out {int(out):,} links made since the last fresh start",
+                       "DELETE FROM urls WHERE id > (the lab's own links)")
+        return True
+
+    def guard_forever(self):
+        """Stops a sender once enough of its requests were saved (most, in lab.blocks.py)."""
+        while True:
+            time.sleep(1)
+            for key, s in EXTRA.SENDERS.items():
+                if not s.get("most") or key in self.spent or not self.sending.get(key):
+                    continue
+                if self.in_db(key) < s["most"]:
+                    continue
+                with self.lock:
+                    self.spent.add(key)
+                    self.fresh_asked += 1             # and clear out what it saved
+                    self.want.pop("_applied", None)   # go over the design again: that stops it
+                    self.changed.notify_all()
+                self.event(f"The lab stopped {s['name']}: {s['most']:,} of its requests were saved, "
+                           f"and more would start to fill your disk")
 
     def roll(self, n):
         """A rolling restart: the app servers that run with old switches start again with
@@ -832,14 +974,18 @@ class Lab:
             raise ValueError(f"rate must be 1 to {top}")
         if not isinstance(on, bool):
             raise ValueError("on must be true or false")
-        cfg = EXTRA.read_cfg(d.get("cfg"))
+        cfg = EXTRA.read_cfg(d.get("cfg"), top)
         with self.lock:
+            # A sender the lab stopped may start again once the board has switched it off.
+            self.spent -= {key for key in EXTRA.SENDERS if not cfg.get(key)}
             if d.get("reset") is True:
                 # A fresh start, taken once and in the order you asked: what you crashed or
                 # switched off before it comes back, and what you do after it stays done.
                 self.crashed.clear()
                 self.off.clear()
                 self.actions.clear()
+                self.spent.clear()
+                self.fresh_asked += 1
                 self.resets += 1
             self.want = {"blocks": sorted(blocks), "servers": servers, "rate": rate, "on": on, "cfg": cfg}
             self.keep()
@@ -920,6 +1066,13 @@ class Lab:
                        for name, b in EXTRA.BLOCKS.items()},
             "db": {"state": block("lab-db"), "perSecond": self.database.per_second(sum(p.db_queries() for p in self.probes.values()))},
             "traffic": self.traffic.now(),
+            # The senders that are not the visitors: what the board asked for, and what the
+            # front door saw of them. stopped: the lab stopped it (see guard_forever).
+            # total: how many of its requests were saved and are still in the database.
+            "senders": {key: {"on": c.running(f"lab-{s['service']}"), "rate": self.sending.get(key),
+                              "stopped": key in self.spent, **self.traffic.sender(s["service"]),
+                              "total": self.in_db(key)}
+                        for key, s in EXTRA.SENDERS.items()},
             "events": list(self.events)[:20],
             "hood": hood,
         }
@@ -940,7 +1093,8 @@ class Lab:
         self.recall()
         with self.lock:
             self.keep()   # a board left from before ./stop must not come back at a later restart
-        for target in (self.containers.poll_forever, self.traffic.follow_forever, self.work_forever, self.prepare):
+        for target in (self.containers.poll_forever, self.traffic.follow_forever, self.work_forever, self.prepare,
+                       self.guard_forever):
             threading.Thread(target=target, daemon=True).start()
         threading.Thread(target=self.database.poll_forever, args=(self.containers,), daemon=True).start()
         for probe in self.probes.values():

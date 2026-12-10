@@ -27,7 +27,8 @@ BLOCKS = {
 }
 
 # Every switch the app servers have, and its value when nothing on the board changes it.
-APP_ENV = {"CACHE_ENABLED": "false", "CACHE_FALLBACK": "false", "CLICKS_ENABLED": "false"}
+APP_ENV = {"CACHE_ENABLED": "false", "CACHE_FALLBACK": "false", "CLICKS_ENABLED": "false",
+           "RATE_LIMIT_ENABLED": "false"}
 
 # A choice on the board that is one of the app's switches.
 #   env:    the switch, and its value for each choice.
@@ -35,6 +36,27 @@ APP_ENV = {"CACHE_ENABLED": "false", "CACHE_FALLBACK": "false", "CLICKS_ENABLED"
 #           value, so changing the choice restarts nothing.
 SETTINGS = {
     "fallback": {"env": "CACHE_FALLBACK", "values": {False: "false", True: "true"}, "needs": "cache"},
+    # The limit on new links keeps one small count for each person, and keeps it in the
+    # cache's Redis, where every app server sees the same count.
+    "limiter": {"env": "RATE_LIMIT_ENABLED", "values": {False: "false", True: "true"}, "needs": "cache"},
+}
+
+# A choice on the board that is a program of its own, sending requests of its own
+# through the front door. The choice is how many it sends a second; 0 is none.
+#   service: its name in lab.compose.yaml, and what the front door's log calls it.
+#   env:     the variable that carries the rate to its container.
+#   name:    what the lab's log calls it.
+#   image:   what Docker downloads the first time.
+#   most:    how many of its requests may be saved (answered 201) and still be in the
+#            database before the lab stops it and clears them out. A million fake links
+#            is about 170 MB of your disk, and a spammer left running overnight would fill it.
+#   saved:   how the database counts what it saved. The conductor asks once, when it
+#            starts, because its own count starts at zero then (blocks/spammer/spammer.js
+#            makes the addresses this looks for).
+SENDERS = {
+    "flood": {"service": "spammer", "env": "SPAM_RATE", "name": "the spammer", "image": "grafana/k6:1.4.2",
+              "most": 1_000_000,
+              "saved": "SELECT count(*) FROM urls WHERE long_url LIKE 'https://spam.example/%'"},
 }
 
 # What you can do to a block besides adding and removing it. A block that is
@@ -42,15 +64,19 @@ SETTINGS = {
 ACTIONS = {("cache", "stop"), ("cache", "start"), ("worker", "stop"), ("worker", "start")}
 
 
-def read_cfg(cfg):
-    """The board's choices, checked. Choices this file doesn't know are an error."""
+def read_cfg(cfg, top=None):
+    """The board's choices, checked. Choices this file doesn't know are an error.
+    top: the most requests a second this computer can send, when the lab knows it."""
     if cfg is None:
         return {}
-    if not isinstance(cfg, dict) or not set(cfg) <= set(SETTINGS):
+    if not isinstance(cfg, dict) or not set(cfg) <= set(SETTINGS) | set(SENDERS):
         raise ValueError("unknown choices")
     for key, value in cfg.items():
+        if key in SENDERS:
+            if type(value) is not int or value < 0 or (top is not None and value > top):
+                raise ValueError(f"{key} must be 0 to {top}")
         # True == 1 in Python, so check the type too.
-        if not any(value is v for v in SETTINGS[key]["values"]):
+        elif not any(value is v for v in SETTINGS[key]["values"]):
             raise ValueError(f"{key} has no such choice")
     return dict(cfg)
 
@@ -61,8 +87,8 @@ def app_env(blocks, cfg=None):
     for block in sorted(blocks):
         env.update(BLOCKS.get(block, {}).get("env", {}))
     for key, value in (cfg or {}).items():
-        setting = SETTINGS[key]
-        if setting["needs"] in blocks:
+        setting = SETTINGS.get(key)
+        if setting and setting["needs"] in blocks:
             env[setting["env"]] = setting["values"][value]
     return env
 

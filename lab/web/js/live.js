@@ -9,7 +9,7 @@
 
   // What runs for real so far. Other blocks and choices appear as missions reach them.
   Lab.REAL = ['client', 'lb', 'app', 'cache', 'db', 'queue', 'worker'];
-  Lab.REAL_SETTINGS = ['client.reads', 'app.n', 'app.fallback'];
+  Lab.REAL_SETTINGS = ['client.reads', 'client.flood', 'app.n', 'app.fallback', 'app.limiter'];
   Lab.CAL = { codes: 100000 };
   // This computer's numbers, measured by the conductor the first time the lab starts.
   Lab.K = { one: null, max: null, cpus: null, serverCpus: null };
@@ -55,8 +55,12 @@
       servers: S.cfg.app.n,
       rate: Math.max(1, Math.min(top, Math.round(S.cfg.client.reads))),
       on: !!S.run,
-      // The choices that are switches on the real app servers (SETTINGS in lab.blocks.py).
-      cfg: { fallback: !!S.cfg.app.fallback },
+      // The choices that are switches on the real app servers (SETTINGS in lab.blocks.py),
+      // and the spammer: how many fake links a second, or 0 for none (SENDERS there).
+      cfg: {
+        fallback: !!S.cfg.app.fallback, limiter: !!S.cfg.app.limiter,
+        flood: S.cfg.client.flood ? Math.max(1, Math.min(top, Math.round(Lab.SCENARIO.flood(Lab.K)))) : 0,
+      },
       reset,
     };
     const text = JSON.stringify(Object.assign({}, body, { reset: false }));
@@ -82,7 +86,8 @@
   function blank() {
     return {
       on: false, reads: 0, writes: 0, flood: 0, readOk: 0, writeOk: 0, readErr: 0, writeErr: 0, waiting: 0,
-      edgeAnswered: 0, refusedEdge: 0, refusedApp: 0, floodStored: 0, floodAtApp: 0, hit: null, keys: 0,
+      edgeAnswered: 0, refusedEdge: 0, refusedApp: 0, floodStored: 0, floodAtApp: 0, floodStopped: false,
+      limiterLive: false, hit: null, keys: 0,
       cacheState: 'none', misses: 0, n: 1, alive: 0, usable: 0, viaLb: false, share: [], cpu: 0, uApp: 0, uPool: 0,
       p99: null, p50: null, tx: { db: 0, replica: 0, shards: [] }, pgFull: { db: 0, replica: 0, shards: [] },
       counter: 'db', primary: 'db', standby: null, primaryOk: true, repl: false, inSync: false, syncHang: false,
@@ -177,14 +182,30 @@
       D.tot.counted = Math.max(0, worker.total - D.countedFrom);
     }
 
+    // The spammer: what the front door saw of it, apart from the visitors. flood is how many
+    // fake links a second it tries to create; the rest is what your system did with them.
+    const spam = (st.senders || {}).flood || {};
+    M.flood = M.on && spam.on ? spam.rate || 0 : 0;
+    M.floodAtApp = spam.seen || 0;
+    M.floodStored = spam.saved || 0;
+    M.refusedApp = spam.refused || 0;
+    M.floodStopped = !!spam.stopped;   // the lab stopped it, before the fake links fill the disk
+    // Whether every app server has the limit switched on yet.
+    M.limiterLive = (st.settings || {}).limiter === true;
+    // Fake links that were saved and are still in the database. The lab keeps this count:
+    // it starts again at zero whenever the lab clears the links out (a fresh start does).
+    if (spam.total != null) D.tot.junk = Math.max(0, spam.total);
+
     // The dots on the lines: how many requests really went each way.
     const errs = M.readErr + M.writeErr, front = has('lb') ? 'lb' : 'app';
     if (M.on) {
-      M.flows['client>' + front] = { r: tr.reads || 0, w: tr.writes || 0, x: 0, bad: errs > 0.5 && (front === 'app' ? !up(0) : st.lb.state !== 'up') };
+      M.flows['client>' + front] = { r: tr.reads || 0, w: (tr.writes || 0) + M.floodAtApp, x: 0, bad: errs > 0.5 && (front === 'app' ? !up(0) : st.lb.state !== 'up') };
       // With the cache off, the errors are the app servers' own answers: those visitors did reach a server.
       const atApp = M.cacheState === 'down' && reached.length > 0;
-      if (has('lb')) M.flows['lb>app'] = { r: atApp ? tr.reads || 0 : M.readOk, w: atApp ? tr.writes || 0 : M.writeOk, x: 0, bad: errs > 0.5 && !reached.length };
-      M.flows['app>db'] = { r: Math.max(0, M.tx.db - M.writeOk), w: M.writeOk, x: 0, bad: st.db.state !== 'up' };
+      if (has('lb')) M.flows['lb>app'] = { r: atApp ? tr.reads || 0 : M.readOk, w: (atApp ? tr.writes || 0 : M.writeOk) + M.floodAtApp, x: 0, bad: errs > 0.5 && !reached.length };
+      // Only the fake links that were saved go on to the database. The ones turned away stop at the app servers.
+      const saves = M.writeOk + M.floodStored;
+      M.flows['app>db'] = { r: Math.max(0, M.tx.db - saves), w: saves, x: 0, bad: st.db.state !== 'up' };
       if (has('cache') && cache.state === 'up') M.flows['app>cache'] = { r: cache.lookups || 0, w: 0, x: 0, bad: false };
       // Switched off with no other plan: the lookups that fail are the ones that went looking for it.
       else if (M.cacheState === 'down' && M.readErr > 0.5) M.flows['app>cache'] = { r: M.readErr, w: 0, x: 0, bad: true };
@@ -210,6 +231,9 @@
       else if (live === true && M.cacheDownFor > 5 && errs <= 0.05 * M.reads) M.notes.push('The cache is off. The app servers ask the database for every link instead.');
       else if (live === false && !S.cfg.app.fallback) M.notes.push('The cache is off, and the app servers have no other plan. Visitors get an error, though every link is still safe in the database.');
     }
+    // The limit keeps its counts in the cache. With no cache to keep them in, the app servers let everyone through.
+    if (S.cfg.app.limiter && !has('cache')) M.notes.push('The limit on new links keeps its counts in the cache, and there is no cache on the board. So nothing is limited.');
+    else if (M.limiterLive && M.cacheDownFor > 0 && M.flood > 0) M.notes.push('The limit on new links keeps its counts in the cache, and the cache is off. The app servers let everyone through instead of turning everyone away.');
     if (M.on && M.queueState === 'up' && M.workerState === 'none') M.notes.push('Every click now leaves a note in the queue. Nothing takes the notes out yet, so they pile up.');
     if (M.on && has('queue') && M.workerDownFor > 0) M.notes.push('The click counter is off. Visitors notice nothing: their clicks wait in the queue until it is back.');
     // Right after a restart a short queue is normal, so the note must not blame the design for it.
@@ -261,7 +285,7 @@
     if (!st) return '';
     const cores = (c) => (c >= 1 ? `${c} core${c > 1 ? 's' : ''}` : c === 0.5 ? 'half a core' : c === 0.25 ? 'a quarter of a core' : `${c} of a core`);
     switch (type) {
-      case 'client': return 'k6, in the container lab-visitors';
+      case 'client': return S.cfg.client.flood ? 'k6, in the container lab-visitors. The spammer is a second k6, in lab-spammer' : 'k6, in the container lab-visitors';
       case 'lb': return 'nginx, in the container lab-lb';
       case 'db': return 'Postgres 17, in the container lab-db';
       case 'cache': return 'Redis 8, in the container lab-cache';
