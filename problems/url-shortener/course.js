@@ -702,7 +702,7 @@
           `Big days are when things break. Every part works harder, and a crash that nobody would notice on a quiet morning now lands on servers that are already busy. So this time, plan for the crash <b>before</b> it happens. Then cause it, and see if your plan holds.`,
         ],
         tasks: [
-          { text: (K) => `Drag the <b>Visitors</b> slider up to ${num(rate.rush(K))} a second, and watch how busy each server gets`, target: 'rate', hold: 3,
+          { text: (K) => `Drag the <b>Visitors</b> slider up to ${num(rate.rush(K))} a second, and watch how busy each server gets`, target: 'rate', hold: 6,
             hint: `The slider is above the board. You can also click it and use the arrow keys.`,
             // The slider on this page too, not only what the lab runs: a board from before this
             // mission may still be sending more, for the moment it takes the lab to change over.
@@ -736,15 +736,17 @@
           if (!M.on) return;
           // "At the rush" for the sentences that name it: not far past it either.
           const full = M.reads >= 0.95 * top, near = full && M.reads <= 1.1 * top, down = dead(x);
-          const three = x.c.app.n === 3 && M.usable === 3;
+          // Three servers carrying everyone. A fourth that is still starting does not count yet.
+          const three = x.c.app.n >= 3 && M.usable === 3;
           // The last two seconds of the morning: at the start, the servers are still warming up.
           if (!R.rushed && three && M.reads <= 1.1 * rate.quiet(Lab.K) && M.readOk > 0) { R.q = (R.q || []).concat(M.cpu).slice(-10); R.calm = middle(R.q); }
           if (full) R.rushed = true;
           // Servers started again with the database still up: the next crash is the one that counts.
           if (!down && R.crashAt != null && R.from == null) { R.crashAt = null; R.crashErr = 0; R.crashWorst = null; R.plan = null; }
           if (near && !down && R.from == null) {
-            // The last reading before a server was added: the rush has had the longest to settle.
-            if (three) R.hot = M.cpu;
+            // The highest reading, not the last. The number is an average over a few seconds,
+            // so it is still climbing when a quick player adds the fourth server.
+            if (three) R.hot = Math.max(R.hot || 0, M.cpu);
             if (M.usable >= 2 && M.usable === x.c.app.n) {
               if (!R.plan || R.plan.n !== M.usable) R.plan = { n: M.usable, busy: [] };
               R.plan.busy = R.plan.busy.concat(M.cpu).slice(-25);
