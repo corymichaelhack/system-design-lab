@@ -92,8 +92,45 @@ What the copy saved after that is dropped. Those are visitors' test links, which
 fresh start clears out anyway, and the clicks counted in that time. The same happens
 when you take the copy off the board while it is in charge, and after `./stop`.
 
+The **shards** are three small Postgres databases, in the containers `lab-shard-0`
+to `lab-shard-2`. They are not a block of their own: they are the Database block's
+choice "3 smaller ones (shards)". When you choose it, the lab does four things:
+
+1. It starts the three shards, empty.
+2. It copies every link, and every link's click count, from the database to the
+   shard the link belongs on (`scripts/shard_backfill.rb`). The app works that out
+   from the link's code, with a hash ring (`apps/ruby/lib/shard_router.rb`).
+3. It restarts the app servers one at a time with `DB_SHARDS=3`. New codes are
+   random from then on.
+4. It restarts the click counter, which saves each count on the link's own shard.
+
+The lab leaves a mark in each shard before the copy starts, and a second one only
+when the whole copy has finished. If the copy fails, or the conductor restarts in the
+middle, the second mark is missing: the shards are emptied and the copy starts over.
+
+A link made between step 2 and the moment its server restarts stays behind in the one
+database, and so does a click counted in that time. A real move to shards also has to
+catch those. The lab does not: its visitors only click the links that were there from
+the start, and a few seconds of click counts do not change what you see.
+
+The copy reads from the database (`lab-db`). If a watchdog had put the Database copy
+in charge, the lab first puts the database back in charge, as on a fresh start. If
+the database is still crashed then, the shards wait until you start it again.
+
+The lab keeps no copy of each shard, to go easy on your computer. So the Database copy
+and the Watchdog rest while the links are on shards: they stay on the board, and
+nothing of them runs. The one database (`lab-db`) keeps running, and nothing asks it.
+
+"Switch one shard off" stops `lab-shard-2` (`docker compose stop`). Links on it can't
+be saved or looked up until you switch it back on, and the click counter waits.
+
+When you go back to one database, the app servers and the click counter restart
+again, and the lab deletes the shards and their files. Links and clicks saved on the
+shards are dropped. A fresh start with shards on the board empties them and fills
+them again, with the click counter stopped meanwhile.
+
 The conductor writes the board down in `runtime/board.json`: the design, the servers
-you crashed and the blocks you switched off. If only the conductor restarts (after an
+you crashed, the blocks you switched off and a shard you switched off. If only the conductor restarts (after an
 update, for example) while the lab's containers keep running, it reads the board back
 and carries on. After `./stop`, or after your computer restarts, nothing is running,
 so the lab starts small with no visitors.
@@ -150,6 +187,7 @@ Two rules stop them from filling your disk:
 | Fake links saved, fake links turned away | The front door's log, for requests that came in at the spammer's entrance. Saved is the answer 201, turned away is 429. |
 | Clicks failing, new links failing | The front door's log again: clicks (GET) and new links (POST) that got an error. |
 | The database copy: following, lookups | Asked of the copy's own Postgres. It lists its connection to the database as "streaming" while it follows, and it counts its own transactions. "Database lookups a second" is the database and the copy together. |
+| Work on the busiest shard | Each shard's own transaction counter, asked once a second. The share is the busiest shard's count out of all three. With the links on shards, "Database lookups a second" is the three together, and "Clicks counted" is the sum over the three. |
 | Which database is in charge | Each Postgres says itself whether it is a standby (`pg_is_in_recovery()`). The one that is not takes the writes. |
 | Time with no database in charge | The watchdog's own clock: from the moment Docker saw the old database stop to the moment the copy took writes. It writes its times to `runtime/db/watchdog.json`. While it is still happening, the page counts the seconds. |
 
@@ -184,12 +222,13 @@ A problem lives in `problems/<name>/` and gives the lab three files:
 - **`lab.compose.yaml`**: every container the problem could ever need, with fixed
   names (`lab-app-1` ... `lab-app-6`, `lab-db`, `lab-lb`, `lab-door`,
   `lab-visitors`, `lab-spammer`, `lab-cache`, `lab-queue`, `lab-worker`,
-  `lab-db-copy`, `lab-watchdog`). The
+  `lab-db-copy`, `lab-watchdog`, `lab-shard-0` to `lab-shard-2`). The
   conductor only starts and stops them. It never writes a compose file.
 - **`lab.blocks.py`**: the problem's own blocks. For each one: its container, the
   app setting it switches on, and how it is measured. It also lists the board's
   choices that are app settings, the choices that are a program of their own (the
-  spammer), and which blocks you can switch off and on. The conductor loads this
+  spammer), the choices that are a group of containers (the shards), and which
+  blocks you can switch off and on. The conductor loads this
   file when it starts.
 - **`course.js`**: the missions. Each one has a question, an intro, tasks that check
   the live numbers, what you learned, and a "What you measured" line. Numbers come
@@ -210,8 +249,8 @@ other `Host` header are refused.
 | Request | What it does |
 | --- | --- |
 | `GET /api/state` | Setup steps, containers, each block's numbers, and the log of what the lab did |
-| `POST /api/design` | The design you want: blocks, servers, visitors a second, on or paused, and `cfg` (the choices that are app settings, such as `fallback` and `limiter`, and `flood`: how many fake links a second a spammer creates, or 0) |
-| `POST /api/action` | Something you do to a block: `kill` (crash it) or `start` for `app` and `db`; `stop` (switch it off) or `start` for `cache` and `worker` |
+| `POST /api/design` | The design you want: blocks, servers, visitors a second, on or paused, and `cfg` (the choices that are app settings, such as `fallback` and `limiter`; `flood`: how many fake links a second a spammer creates, or 0; and `shards`: 1 for one database, 3 for three shards) |
+| `POST /api/action` | Something you do to a block: `kill` (crash it) or `start` for `app` and `db`; `stop` (switch it off) or `start` for `cache` and `worker`, and for `shards`, where it is one shard of the three |
 | `POST /api/retry` | Try the setup again after it failed |
 
 POST requests need the header `X-Lab: 1` and a JSON body, so another web page can't

@@ -20,7 +20,12 @@ x-app: &app
     # first, and the one in charge when the other has no answer or can't be reached.
     READ_REPLICA_ENABLED: ${READ_REPLICA_ENABLED:-false}
     DATABASE_REPLICA_URL: postgres://app:app@db-copy:5432,db:5432/shortener?target_session_attrs=prefer-standby
-    DB_SHARDS: "0"
+    # "Store the links in", on the Database block. 0: one database. 3: three smaller
+    # ones, shard-0 to shard-2 below. Each link lives on exactly one of them, and the
+    # app works out which from the link's code. New codes are random then, because
+    # counting up would need one counter that every shard shares.
+    DB_SHARDS: ${DB_SHARDS:-0}
+    DATABASE_SHARD_URLS: &shard-urls "postgres://app:app@shard-0:5432/shortener,postgres://app:app@shard-1:5432/shortener,postgres://app:app@shard-2:5432/shortener"
     PUMA_THREADS: "5"
     DB_POOL: "5"
     # Blocks you haven't added yet are switched off. When you add one, the conductor
@@ -104,12 +109,56 @@ x-database-files:
   - &node ./db/node:/node:ro                           # start.sh
   - &leader ../../lab/runtime/db:/runtime:ro           # the leader record
 
+# One shard: a small Postgres of its own, holding a share of the links. Its tables
+# are in db/shards. They have no counter: the link's code is the key.
+x-shard: &shard
+  image: postgres:17
+  environment:
+    POSTGRES_USER: app
+    POSTGRES_PASSWORD: app
+    POSTGRES_DB: shortener
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U app -d shortener"]
+    start_period: 60s
+    start_interval: 1s
+    interval: 1s
+    timeout: 3s
+    retries: 5
+  restart: "no"
+
 services:
   # The database, and its copy once the Database copy is on your board.
   db: { <<: *database, container_name: lab-db, environment: { <<: *database-env, NODE_NAME: db },
         volumes: [*tables, *node, *leader, "links:/var/lib/postgresql/data"] }
   db-copy: { <<: *database, container_name: lab-db-copy, environment: { <<: *database-env, NODE_NAME: db-copy },
              volumes: [*tables, *node, *leader, "links-copy:/var/lib/postgresql/data"] }
+
+  # The shards, while the Database block says "3 smaller ones". They start empty each
+  # time, and the lab fills them from the database (shard-fill below).
+  shard-0: { <<: *shard, container_name: lab-shard-0, volumes: ["./db/shards:/docker-entrypoint-initdb.d:ro", "shard-0:/var/lib/postgresql/data"] }
+  shard-1: { <<: *shard, container_name: lab-shard-1, volumes: ["./db/shards:/docker-entrypoint-initdb.d:ro", "shard-1:/var/lib/postgresql/data"] }
+  shard-2: { <<: *shard, container_name: lab-shard-2, volumes: ["./db/shards:/docker-entrypoint-initdb.d:ro", "shard-2:/var/lib/postgresql/data"] }
+
+  # Not a block: a job the lab runs once the shards are up. It reads every link and
+  # click count from the database, and copies each to the shard its code belongs on
+  # (scripts/shard_backfill.rb). It runs in the app server's image, so it picks the
+  # shard exactly as the app servers will.
+  shard-fill:
+    image: lab-url-shortener/app
+    pull_policy: never   # the lab builds this image for the app servers
+    command: ["ruby", "/shard_backfill.rb"]
+    environment:
+      DATABASE_URL: *in-charge
+      DB_SHARDS: "3"
+      DATABASE_SHARD_URLS: *shard-urls
+    volumes:
+      - ./scripts/shard_backfill.rb:/shard_backfill.rb:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
 
   # The cache: a Redis that keeps answers in memory. Set up as a cache, not a
   # database: a memory cap, the least recently used answers dropped when it is full,
@@ -154,7 +203,9 @@ services:
       DATABASE_URL: *in-charge   # counts are writes: they go to the database in charge
       CLICKS_REDIS_URL: redis://queue:6379
       CLICK_WORKER_NAME: counter-1   # the same after a restart, so it finds where it stopped
-      DB_SHARDS: "0"
+      # With shards, a link's count is kept on the shard that holds the link.
+      DB_SHARDS: ${DB_SHARDS:-0}
+      DATABASE_SHARD_URLS: *shard-urls
     cpus: 1
     mem_limit: 256m
     read_only: true
@@ -276,4 +327,7 @@ networks:
 volumes:
   links:   # the database's files: your links survive a restart of the lab
   links-copy:   # the copy's files. The lab deletes them when the copy leaves your board.
+  shard-0:      # the shards' files. The lab deletes them when you go back to one database.
+  shard-1:
+  shard-2:
   clicks:  # the click queue's file: clicks that wait survive a restart too

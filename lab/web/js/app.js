@@ -311,8 +311,9 @@
           const k = c.db.shards, up = D.shardUp.slice(0, k).filter(Boolean).length;
           const meters = D.shardUp.slice(0, k).map((ok, i) => ({ dead: !ok, v: ok ? M.pgFull.shards[i] || 0 : 0 }));
           if (M.moving) return v('warn', 'moving links', `${k} shards, making room for a new one`, { meters });
-          return up === k ? v('up', 'working', `${k} shards, each holding a share of the links`, { meters })
-            : v(up ? 'warn' : 'down', `${up} of ${k} running`, 'Links on a shard that is off cannot be saved', { meters, scribble: ['bad', 'one is off!'] });
+          if (M.shardState === 'starting') return v('warn', 'starting', M.shardBooting ? (D.up.db ? `Starting ${k} small databases` : 'Waiting for the database, which is down') : M.shardFilling ? 'Copying each link to its shard' : M.sharded ? 'One shard is starting again' : 'The servers are restarting to use them', { meters });
+          return up === k ? v('up', 'working', `${k} shards, ${fmt(M.tx.db)} lookups and saves a second`, { meters })
+            : v(up ? 'warn' : 'down', `${up} of ${k} running`, "One shard's links are out of reach", { meters, scribble: ['bad', 'one is off!'] });
         }
         if (t === 'replica' && sharded) return v('off', 'resting', 'Not used while the links are on shards');
         const pair = M.repl, role = pair ? (isPrimary ? 'in charge' : 'the copy') : null;
@@ -337,6 +338,7 @@
         if (!D.up.worker) return v('down', 'switched off', 'Nobody is counting', { scribble: ['bad', 'off!'] });
         if (!wired('queue', 'worker')) return v('off', 'not connected', 'Needs a click queue to read from');
         if (M.workerState === 'starting') return v('warn', 'starting', 'Starting up');
+        if (M.shardState === 'down') return v('warn', 'waiting', 'Waits for the shard that is off');
         // Running, with a pile of notes, and the database's total does not move: it is stuck.
         if (!(M.counted > 0) && M.backlog > Math.max(3000, 3 * M.reads)) return v('warn', 'not counting', 'Running, but no clicks reach the database');
         return v('up', 'working', `Counting ${fmt(M.counted)} clicks a second`);
@@ -736,7 +738,7 @@
     card.append(dl, el('h3', null, 'In an interview, you could say'), el('p', 'say', `“${d.say}”`));
     if (i < MS.length - 1) card.append(button('btn primary', 'Next mission →', () => enter(MS[i + 1].id)));
     else {
-      if (SC.soon && SC.soon.length) card.append(el('p', 'note', `That's every mission that runs for real so far. The next ${SC.soon.length}, starting with "${SC.soon[0].title}", are being rebuilt on the real system. Until then, try your own designs in Free build.`));
+      if (SC.soon && SC.soon.length) card.append(el('p', 'note', `That's every mission that runs for real so far. ${SC.soon.length === 1 ? `The last one, "${SC.soon[0].title}", is` : `The next ${SC.soon.length}, starting with "${SC.soon[0].title}", are`} being rebuilt on the real system. Until then, try your own designs in Free build.`));
       card.append(button('btn primary', 'Open Free build', goFree));
     }
     return card;
@@ -1029,7 +1031,7 @@
     const st = Lab.live.state, box = $('hood-body');
     if (!st || !$('hood').open || Date.now() - hoodAt < 1500) return;
     hoodAt = Date.now();
-    const what = { 'lab-visitors': 'Visitors (k6)', 'lab-spammer': 'The spammer (k6)', 'lab-door': 'Front door: where the lab measures what visitors see', 'lab-lb': 'Load balancer (nginx)', 'lab-db': 'Database (Postgres)', 'lab-db-copy': 'Database copy (Postgres)', 'lab-watchdog': 'Watchdog (a script)', 'lab-cache': 'Cache (Redis)',
+    const what = { 'lab-visitors': 'Visitors (k6)', 'lab-spammer': 'The spammer (k6)', 'lab-door': 'Front door: where the lab measures what visitors see', 'lab-lb': 'Load balancer (nginx)', 'lab-db': 'Database (Postgres)', 'lab-db-copy': 'Database copy (Postgres)', 'lab-watchdog': 'Watchdog (a script)', 'lab-shard-0': 'Shard 0 (Postgres)', 'lab-shard-1': 'Shard 1 (Postgres)', 'lab-shard-2': 'Shard 2 (Postgres)', 'lab-cache': 'Cache (Redis)',
       'lab-queue': 'Click queue (Redis)', 'lab-worker': 'Click counter (Ruby)' };
     const table = el('table', 'hood');
     const head = table.createTHead().insertRow();

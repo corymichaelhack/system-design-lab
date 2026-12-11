@@ -35,6 +35,7 @@ const FILES = ['lab/web/js/blocks.js', 'lab/web/js/live.js', 'problems/url-short
 const PLAYS = {
   'cache-down': { 1: { value: true } },   // "If the cache stops answering": Ask the database instead
   spam: { 0: { value: 1 }, 1: { value: true } },   // start one spammer; switch the limit on
+  shards: { 0: { value: 3, timeout: 240 } },       // "Store the links in": 3 smaller ones
 };
 
 // --- Load the page's own files ------------------------------------------------------------

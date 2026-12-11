@@ -117,6 +117,12 @@
         help: 'How long nobody could save a new link, the last time it happened: from the moment the database stopped until a database was in charge again. While it is happening, this page counts the seconds. After a watchdog has switched, it is the watchdog\'s own timing.',
         verdict: (v, x) => (x.M.noLeader ? ['bad', 'and counting'] : v == null ? ['good', 'it has not happened'] : ['', 'the last time it happened']),
       },
+      shardwork: {
+        label: 'Work on the busiest shard', value: (x) => (x.M.shardState === 'up' || x.M.shardState === 'down' ? 100 * share(Math.max(0, ...x.M.tx.shards), x.M.tx.shards.reduce((a, b) => a + b, 0)) : null), show: pct, max: 100,
+        help: 'Out of all the lookups and saves on the shards, the share that the busiest shard handles. Each shard counts its own. With three shards and an even split, it is about a third.',
+        verdict: (v, x) => (x.M.shardState === 'none' ? ['', 'no shards yet'] : x.M.shardState === 'starting' ? ['', 'the shards are starting'] : x.M.shardState === 'down' ? ['warn', 'one shard is off']
+          : v == null || !x.M.on ? ['', 'waiting for visitors'] : v < 45 ? ['good', 'an even split'] : ['warn', 'uneven']),
+      },
       junk: {
         label: 'Fake links saved', value: (x) => x.D.tot.junk, show: num,
         help: 'Fake links the spammer got saved, and that are still in your database. Counted at the front door. They stay there until someone cleans them up. (The lab does that when a mission starts.)',
@@ -141,6 +147,8 @@
       'worker:start': ['Switch it back on', 'It works through everything that waited, many clicks at a time.'],
       'db:kill': ['Crash it', 'Watch the numbers under the board. Which visitors still get what they came for?'],
       'db:start': ['Start it again', 'The database checks its files and starts again. That takes a second or two, and the app servers find it by themselves.'],
+      'db:shardoff': ['Switch one shard off', 'Watch New links failing. Is it every new link this time, or only some?'],
+      'db:shardon': ['Switch it back on', 'The shard starts again with its links still on its disk. Watch the click counter work through everything that waited.'],
     },
 
     missions: [
@@ -602,11 +610,73 @@
         },
         start: (K) => mk(COPIED, { client: visitors(rate.normal(K)), app: { n: 3, fallback: true, limiter: true } }),
       },
+      {
+        id: 'shards', level: 2, short: 'Split the data',
+        title: "What if one database isn't big enough?",
+        intro: [
+          `A crash now costs you a few seconds. But every link still lives in one database, and links only pile up. One day they will not fit on its disk, or new links will arrive faster than one database can save them. A copy is no help with that: a copy holds everything too, and saves everything too.`,
+          `The way out is to split the links over several smaller databases, called <b>shards</b>. Each link lives on exactly one of them. The app works out which one from the link's code with a little arithmetic, so it never has to ask around.`,
+          `Your 100,000 links fit in one database with room to spare, so nothing here is forcing you. This mission is about what the split does, and what it costs. To go easy on your computer, the lab gives the shards no copies. So the <b>Database copy</b> and the <b>Watchdog</b> rest while the links are on shards. A real system gives every shard its own copy and its own watchdog.`,
+        ],
+        tasks: [
+          { text: `Click the <b>Database</b> and choose <b>3 smaller ones (shards)</b>`, target: 'db', ctl: 'set.shards', hold: 3,
+            hint: `Click the Database block on the board. The choice is in the panel under the board. Then wait about twenty seconds. The lab starts three small databases, copies every link to the shard that its code picks, and restarts your app servers one at a time to look there. Visitors have to be arriving, so press Send visitors if they are paused.`,
+            test: (x) => x.M.on && x.M.shardState === 'up' && x.M.writeOk > 0.9 * x.M.writes && x.M.readErr < 1 },
+          { text: `Now press <b>Switch one shard off</b>, and watch <b>New links failing</b>. Every one, like when the database crashed?`, target: 'db', ctl: 'act.shardoff', hold: 2, unlock: ['db:shardoff'],
+            hint: `Click the Database and press "Switch one shard off". The numbers under the board run a few seconds behind. If your database is crashed from before, the shards cannot be filled: press "Start it again" first.`,
+            // About a third of the new links: the ones whose code picks the shard that is off.
+            test: (x) => x.M.on && x.M.shardState === 'down' && x.M.shardDownFor > 4 && x.M.writeErr > 0.15 * x.M.writes && x.M.writeOk > 0.3 * x.M.writes },
+          { text: `About one new link in three fails, and the others are saved. Press <b>Switch it back on</b>`, target: 'db', ctl: 'act.shardon', hold: 3,
+            hint: `Click the Database and press "Switch it back on". The shard starts in a second or two, and then the click counter works through the clicks that waited.`,
+            test: (x) => x.M.on && x.M.shardState === 'up' && x.M.writeErr < 1 && x.M.readErr < 1 && x.M.workerState === 'up' && caughtUp(x) },
+        ],
+        unlock: ['db.shards'],
+        gauges: ['shardwork', 'newfail', 'waiting'],
+        // How evenly the work was split, then the outage of one shard: the share of new links
+        // that failed, the clicks that got an error, the clicks that waited, and how long the
+        // counter took to get through them. Each rate is the middle of its readings.
+        remember: (R, x) => {
+          const keep = (name, v) => { if (v != null) R[name] = (R[name] || []).concat(v).slice(-600); return middle(R[name]); };
+          const M = x.M;
+          if (M.on && M.shardState === 'up' && R.waited == null) R.per = M.tx.shards.map((v, i) => keep('t' + i, v));
+          if (M.on && M.shardState === 'down' && M.shardDownFor > 4) {
+            R.failed = keep('f', 100 * share(M.writeErr, M.writeErr + M.writeOk));
+            R.clickErr = keep('c', M.readErr);
+            R.clickShare = keep('s', 100 * share(M.readErr, M.readOk + M.readErr));
+          }
+          if (M.shardState === 'down') {
+            R.waited = Math.max(R.waited || 0, M.backlog);
+            R.backAt = null; R.caughtIn = null;
+          } else if (R.waited != null && R.caughtIn == null && M.shardState === 'up') {
+            if (R.backAt == null) R.backAt = x.D.t;
+            if (M.workerState === 'up' && caughtUp(x)) R.caughtIn = x.D.t - R.backAt;
+          }
+        },
+        done: {
+          learned: [
+            `Each link now lives on exactly one shard. The app turns the link's code into a number, a <b>hash</b>, and the number picks the shard. The value you split by is the <b>shard key</b>. Here it is the code, which is what every click arrives with, so one click asks one shard. And because a hash scatters the codes, each shard got about a third of the links and a third of the work.`,
+            `With one shard off, about a third of the new links failed, and the rest were saved. When your one database crashed, every new link failed. How much breaks when one part fails is the <b>blast radius</b>, and sharding made it smaller. The other side of that: there are three databases that can fail now instead of one, so something is broken more often. That is why each shard needs its own copy.`,
+            `The split had costs. Codes used to count up, and counting up needs one counter that everyone shares, the very thing you just split. So the codes are random now. A question about all the links, like "which ten were clicked the most?", has to ask every shard and put the answers together. And your click counter stopped while one shard was off, for every link: it counts the clicks in order and will not skip the ones for the missing shard. Waiting or skipping is a choice, and each has a price.`,
+            `One more for later. With three shards full, you will want a fourth, and then links have to move. The simple way to pick a shard, the remainder after dividing by the number of shards, would move most of them. Your app uses <b>consistent hashing</b> instead, where a new shard takes only its own share. Because of all this, teams shard late: first a bigger machine, a cache, and copies that answer lookups.`,
+          ],
+          words: [['Shard', 'One of several databases that each hold a part of the data.'], ['Shard key', 'The value that decides which shard a row lives on. Here, the link\'s code.'], ['Blast radius', 'How much stops working when one part fails.']],
+          say: `When one database can't hold the data or the writes, I'd shard by the short code, with consistent hashing so adding a shard moves only a small share of the links. Each shard gets its own replica and failover. The price is that queries across shards get harder and ids can't come from one counter, so I'd shard late.`,
+          yours: (K, R) => {
+            const per = R.per && R.per.length === 3 && R.per.every((v) => v != null)
+              ? `Each shard did about a third of the work: ${R.per.map((v) => num(v)).join(', ').replace(/, ([^,]*)$/, ' and $1')} lookups and saves a second. `
+              : '';
+            if (R.failed == null) return `${per}You split the links over three shards.`;
+            const clicks = R.clickErr < 1 ? 'No click got an error' : `About ${num(R.clickErr)} click${Math.round(R.clickErr) === 1 ? '' : 's'} a second got an error, ${R.clickShare < 1 ? 'under 1%' : pct(R.clickShare)} of all clicks: the cache still remembered most of that shard's links`;
+            const back = R.caughtIn == null ? '' : ` About ${R.caughtIn < 1.5 ? 'a second' : `${num(R.caughtIn)} seconds`} after the shard was back, the queue was down to its usual length.`;
+            return `${per}With one shard off, ${pct(R.failed)} of the new links failed and the others were saved. ${clicks}. ${num(x100(R.waited || 0))} clicks waited in the queue.${back}`;
+          },
+        },
+        start: (K) => mk(COPIED.concat('watcher'), { client: visitors(rate.normal(K)), app: { n: 3, fallback: true, limiter: true } }),
+      },
     ],
 
     // Missions still being rebuilt on the real system. They show in the list, not yet playable.
     soon: [
-      { level: 2, short: 'Split the data', title: "What if one database isn't big enough?" },
       { level: 2, short: 'The big day', title: 'Can it survive the big day?' },
     ],
 
@@ -628,6 +698,7 @@
         ['Lose the cache during a flood', 'Add the cache, switch on the limit on the app servers, and start a spammer. Then switch the cache off. The limit keeps its counts there. What happens to the spam?'],
         ['Lose the database with no cache', 'Take the cache off the board, add the database copy, and crash the database. Who answers the clicks now? Then try it with no copy either.'],
         ['A watchdog with nothing to switch to', 'Add the watchdog, take the database copy off the board, and crash the database. What can the watchdog do now?'],
+        ['A shard and no cache', 'Take the cache off the board, choose 3 shards on the Database, and switch one shard off. How many clicks fail now? Compare it with the cache on the board.'],
         ['Lose the cache at a busy time', 'Add the cache, choose "Ask the database instead" on the app servers, and raise the visitors. Then switch the cache off. Can the database carry it alone?'],
       ],
       presets: [
@@ -637,6 +708,7 @@
         ['A cache and click counting', () => mk(COUNTED, { client: visitors(rate.normal(Lab.K)), app: { n: 3, fallback: true } })],
         ['A database and its copy', () => mk(COPIED, { client: visitors(rate.normal(Lab.K)), app: { n: 3, fallback: true, limiter: true } })],
         ['A copy, and a watchdog to switch to it', () => mk(COPIED.concat('watcher'), { client: visitors(rate.normal(Lab.K)), app: { n: 3, fallback: true, limiter: true } })],
+        ['The links on three shards', () => mk(COUNTED, { client: visitors(rate.normal(Lab.K)), app: { n: 3, fallback: true, limiter: true }, db: { shards: 3 } })],
         ['A spammer, held back by a limit', () => mk(COUNTED, { client: { reads: rate.normal(Lab.K), flood: 1 }, app: { n: 3, fallback: true, limiter: true } })],
       ],
     },

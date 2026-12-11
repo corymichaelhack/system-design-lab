@@ -23,24 +23,46 @@ from pathlib import Path
 #   built:    True when image is one the lab builds itself the first time, from the
 #             folder that lab.compose.yaml names.
 #   needs:    a block it can't work without. It only runs while that one is on the board.
-#   fresh:    a volume in lab.compose.yaml that the block must find empty each time it
-#             starts. The conductor deletes it before the block starts and after it stops.
+#   fresh:    the volumes in lab.compose.yaml that the block must find empty each time
+#             it starts. The conductor deletes them before the block starts and after it stops.
+#   fill:     a job in lab.compose.yaml that the conductor runs once the block's containers
+#             are up, to put the links in them. Until it is done, the app servers aren't told.
+#   begin:    what the conductor tells each of the block's containers before the fill job
+#   mark:     runs, and once it has finished: two small empty tables, kept with the links.
+#             They go when the volume goes.
+#   full:     a question for each container: how many of the two are there? 0: never
+#             filled. 2: full. 1: a fill began and did not finish, so the block starts over.
+#   rests:    blocks that don't run while this one does.
+#   one:      True when "Switch it off" stops one of its containers, not all of them.
+#   takes:    the app's switches that this block's own container reads too. When one
+#             changes, the conductor starts the container again, after the app servers.
 BLOCKS = {
     "cache": {"services": ["cache"], "env": {"CACHE_ENABLED": "true"}, "name": "the cache", "image": "redis:8"},
     # Each click leaves a note in the queue, and the counter adds the notes up in the database.
     "queue": {"services": ["queue"], "env": {"CLICKS_ENABLED": "true"}, "name": "the click queue", "image": "redis:8"},
-    "worker": {"services": ["worker"], "env": {}, "name": "the click counter", "image": None, "needs": "queue"},
+    "worker": {"services": ["worker"], "env": {}, "name": "the click counter", "image": None, "needs": "queue",
+               "takes": ["DB_SHARDS"]},
     # A second Postgres that follows the first (db/node/start.sh). While it is on the
     # board the app servers ask it first when they look a link up. It starts by copying
     # everything, from an empty folder: a copy that was away for a while may have missed
     # more changes than the database still keeps for it, and could never catch up.
     "replica": {"services": ["db-copy"], "env": {"READ_REPLICA_ENABLED": "true"}, "name": "the database copy",
-                "image": "postgres:17", "fresh": "links-copy"},
+                "image": "postgres:17", "fresh": ["links-copy"]},
     # Asks the database in charge a question every second, and puts the copy in charge
     # when it stops answering (blocks/watchdog/watchdog.sh). It changes nothing about
     # the app servers: they already try both databases and take the one in charge.
     "watcher": {"services": ["watchdog"], "env": {}, "name": "the watchdog", "image": "lab-url-shortener/watchdog",
                 "built": True, "needs": "replica"},
+    # Three small databases in place of the one. Not a block on the page: it is the
+    # Database block's choice "Store the links in" (GROUPS below). The lab keeps no copy
+    # of each shard, to go easy on your computer, so the copy and the watchdog rest.
+    "shards": {"services": ["shard-0", "shard-1", "shard-2"], "env": {"DB_SHARDS": "3"}, "name": "the shards",
+               "image": "postgres:17", "fresh": ["shard-0", "shard-1", "shard-2"], "fill": "shard-fill",
+               "begin": "CREATE TABLE IF NOT EXISTS lab_filling ()",
+               "mark": "CREATE TABLE IF NOT EXISTS lab_filled ()",
+               "full": "SELECT (to_regclass('public.lab_filling') IS NOT NULL)::int"
+                       " + (to_regclass('public.lab_filled') IS NOT NULL)::int",
+               "rests": ["replica", "watcher"], "one": True},
 }
 
 # The database and its copy can swap places. The leader record (lab/runtime/db/primary)
@@ -53,7 +75,7 @@ WATCHDOG = "watcher"
 
 # Every switch the app servers have, and its value when nothing on the board changes it.
 APP_ENV = {"CACHE_ENABLED": "false", "CACHE_FALLBACK": "false", "CLICKS_ENABLED": "false",
-           "RATE_LIMIT_ENABLED": "false", "READ_REPLICA_ENABLED": "false"}
+           "RATE_LIMIT_ENABLED": "false", "READ_REPLICA_ENABLED": "false", "DB_SHARDS": "0"}
 
 # A choice on the board that is one of the app's switches.
 #   env:    the switch, and its value for each choice.
@@ -84,9 +106,19 @@ SENDERS = {
               "saved": "SELECT count(*) FROM urls WHERE long_url LIKE 'https://spam.example/%'"},
 }
 
+# A choice on the board that is a group of containers of its own. The group is an
+# entry in BLOCKS that the page never names as a block: the choice puts it on the
+# board, or takes it off.
+#   block:  its entry in BLOCKS.
+#   values: the choice's values, and whether the group runs for each.
+GROUPS = {
+    "shards": {"block": "shards", "values": {1: False, 3: True}},
+}
+
 # What you can do to a block besides adding and removing it. A block that is
 # switched off stays on the board, and the app servers still expect it.
-ACTIONS = {("cache", "stop"), ("cache", "start"), ("worker", "stop"), ("worker", "start")}
+ACTIONS = {("cache", "stop"), ("cache", "start"), ("worker", "stop"), ("worker", "start"),
+           ("shards", "stop"), ("shards", "start")}
 
 
 def read_cfg(cfg, top=None):
@@ -94,16 +126,40 @@ def read_cfg(cfg, top=None):
     top: the most requests a second this computer can send, when the lab knows it."""
     if cfg is None:
         return {}
-    if not isinstance(cfg, dict) or not set(cfg) <= set(SETTINGS) | set(SENDERS):
+    if not isinstance(cfg, dict) or not set(cfg) <= set(SETTINGS) | set(SENDERS) | set(GROUPS):
         raise ValueError("unknown choices")
     for key, value in cfg.items():
         if key in SENDERS:
             if type(value) is not int or value < 0 or (top is not None and value > top):
                 raise ValueError(f"{key} must be 0 to {top}")
+        elif key in GROUPS:
+            if type(value) is not int or value not in GROUPS[key]["values"]:
+                raise ValueError(f"{key} has no such choice")
         # True == 1 in Python, so check the type too.
         elif not any(value is v for v in SETTINGS[key]["values"]):
             raise ValueError(f"{key} has no such choice")
     return dict(cfg)
+
+
+def board(blocks, cfg=None):
+    """Everything a design puts on the board: its blocks, and each group that one of
+    its choices asks for."""
+    out = set(blocks)
+    for key, group in GROUPS.items():
+        if group["values"].get((cfg or {}).get(key)):
+            out.add(group["block"])
+    return out
+
+
+def running(blocks, cfg=None):
+    """The blocks of a design that run. A block that needs another one rests without it
+    (the click counter needs the queue): it stays on the board and nothing of it runs.
+    So does a block that another one on the board sends to rest (rests, in BLOCKS)."""
+    on = board(blocks, cfg)
+    resting = {name for name, b in BLOCKS.items() if b.get("needs") and b["needs"] not in on}
+    for name in on & set(BLOCKS):
+        resting |= set(BLOCKS[name].get("rests", []))
+    return on - resting
 
 
 def app_env(blocks, cfg=None):
@@ -308,6 +364,49 @@ class Standby(Sampled):
                 "perSecond": round(max(0.0, (n1 - n0) / (t1 - t0) - 1), 1) if t1 > t0 else None}
 
 
+class Shards(Sampled):
+    """Each shard's own numbers, asked of each shard once a second: how many lookups and
+    saves a second it handles, and the clicks counted on it. A link's click count lives
+    on the shard that holds the link, so the total is the sum over the shards."""
+
+    def __init__(self, containers):
+        super().__init__()
+        self.names = containers
+
+    def read(self, run, containers):
+        if not any(containers.running(name) for name in self.names):
+            return None
+        row = []
+        for name in self.names:
+            done = clicks = None
+            if containers.running(name):
+                ok, out = run("docker", "exec", "-i", name, "psql", "-U", "app", "-d", "shortener", "-At", "-q",
+                              "-c", "SELECT (SELECT xact_commit + xact_rollback FROM pg_stat_database "
+                                    "WHERE datname = 'shortener'), (SELECT coalesce(sum(clicks), 0) FROM click_counts)",
+                              timeout=5)
+                parts = out.strip().split("|")
+                if ok and len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    done, clicks = int(parts[0]), int(parts[1])
+            row.append((done, clicks))
+        return (tuple(row),)
+
+    def now(self):
+        w = self.window()
+        if not w:
+            return {"perSecond": [None] * len(self.names), "total": None, "counted": None}
+        (t0, before), (t1, after) = w
+        span = t1 - t0
+        # Less three a second: the health check (pg_isready in lab.compose.yaml), and this
+        # question itself, which Postgres counts as two (one for connecting, one for asking).
+        each = [round(max(0.0, (b[0] - a[0]) / span - 3), 1) if span > 0 and a[0] is not None and b[0] is not None else None
+                for a, b in zip(before, after)]
+        # With a shard off, the total is not known, and the counter waits for that shard anyway.
+        total = sum(b[1] for b in after) if all(b[1] is not None for b in after) else None
+        was = sum(a[1] for a in before) if all(a[1] is not None for a in before) else None
+        counted = round(max(0, total - was) / span, 1) if span > 0 and total is not None and was is not None else None
+        return {"perSecond": each, "total": total, "counted": counted}
+
+
 class Watchdog:
     """What the watchdog itself wrote down after its last check (blocks/watchdog/watchdog.sh):
     which database it watches, how many checks in a row got no answer, and its last switch.
@@ -375,4 +474,5 @@ class Watchdog:
 def probes():
     """One measurement per block that has its own numbers."""
     return {"cache": RedisCounters("lab-cache"), "queue": ClickQueue("lab-queue"), "worker": ClicksCounted(),
-            "replica": Standby("lab-db-copy"), "watcher": Watchdog("lab-watchdog")}
+            "replica": Standby("lab-db-copy"), "watcher": Watchdog("lab-watchdog"),
+            "shards": Shards([f"lab-{svc}" for svc in BLOCKS["shards"]["services"]])}

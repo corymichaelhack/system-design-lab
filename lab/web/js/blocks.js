@@ -99,7 +99,7 @@
       defaults: { shards: 1, router: 'ring' },
       settings: [
         { key: 'shards', label: 'Store the links in', type: 'choice', env: 'DB_SHARDS',
-          options: [[1, 'One database'], [3, '3 smaller ones (shards)'], [4, '4 shards', true]] },
+          options: [[1, 'One database'], [3, '3 smaller ones (shards)']] },
         { key: 'router', label: 'How a link picks its shard', type: 'choice', adv: true,
           options: [['ring', 'A hash ring'], ['modulo', 'A remainder (modulo)']] },
       ],
@@ -154,7 +154,7 @@
       snowflake: 'Codes are now built from the clock and the server. No shared counter, but the codes are longer.', random: 'Codes are now 7 random letters. Nobody can guess the next link.' },
     'cache.on': { false: 'The app skips the cache now. Every lookup goes to the database.' },
     'cache.size': { small: 'The cache can now remember about 1 link in 12. It forgets the ones nobody asked for lately.', big: 'The cache can remember every link again.' },
-    'db.shards': { 3: 'The links are now spread over 3 smaller databases. Each link lives on exactly one of them.', 4: 'The links are now spread over 4 smaller databases.', 1: 'All the links are in one database again.' },
+    'db.shards': { 3: 'The lab starts 3 smaller databases and copies each link to exactly one of them. That takes about twenty seconds.', 1: 'The app servers go back to the one database. What was saved on the shards since is dropped.' },
     'db.router': { modulo: 'A link\'s shard is now a remainder. Change the number of shards and most links have to move.', ring: 'A hash ring: a new shard takes only its own share of the links.' },
     'replica.mode': { sync: 'A new link now counts as saved only when the copy has it too. Nothing can be lost, but saving waits for the copy.', async: 'A new link counts as saved at once. If the main database dies, the last moment of links may be missing from the copy.' },
     'replica.reads': { false: 'The copy only copies now. Lookups go to the main database.' },

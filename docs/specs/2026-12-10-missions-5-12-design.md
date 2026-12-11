@@ -46,7 +46,7 @@ choices: `fallback`, `limiter`, `flood`, `shards`. The conductor checks each one
 | 8 | Stop the spam | `lab-spammer` (k6) | Starts a spammer, switches on the limit | Fake links saved and turned away, at the front door |
 | 9 | Keep a copy | `lab-db-copy` (Postgres standby) | Crashes the database and starts it again, adds the copy, then crashes and starts it once more | Clicks failing and new links failing, each a second |
 | 10 | Switch by itself | `lab-watchdog` | Adds the watchdog, crashes the database, fixes nothing, then starts the old database and sees it come back as the copy | Time with no database in charge |
-| 11 | Split the data | `lab-shard-0` to `lab-shard-2` | Picks 3 shards, switches one off and on | Share of new links failing |
+| 11 | Split the data | `lab-shard-0` to `lab-shard-2` | Picks 3 shards, switches one off and on | Work on the busiest shard, and new links failing a second |
 | 12 | The big day | none | Triples the visitors, adds servers, crashes a server, crashes the database | All of the above |
 
 ## Changes that are more than wiring
@@ -83,7 +83,9 @@ choices: `fallback`, `limiter`, `flood`, `shards`. The conductor checks each one
   copy, and `./stop` all put `lab-db` back in charge. What only the copy had is
   dropped: test links and some click counts.
 - **Shards (mission 11).** Three small Postgres databases, filled from the main
-  one the first time. The copy and the watchdog rest while shards are in use.
+  one each time they start. They are a choice on the Database block, not a block.
+  The copy and the watchdog rest while shards are in use. Going back to one
+  database deletes the shards, with the links and clicks saved on them since.
 
 ## Checking each mission
 

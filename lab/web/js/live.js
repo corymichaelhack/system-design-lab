@@ -9,7 +9,7 @@
 
   // What runs for real so far. Other blocks and choices appear as missions reach them.
   Lab.REAL = ['client', 'lb', 'app', 'cache', 'db', 'replica', 'queue', 'worker', 'watcher'];
-  Lab.REAL_SETTINGS = ['client.reads', 'client.flood', 'app.n', 'app.fallback', 'app.limiter'];
+  Lab.REAL_SETTINGS = ['client.reads', 'client.flood', 'app.n', 'app.fallback', 'app.limiter', 'db.shards'];
   Lab.CAL = { codes: 100000 };
   // This computer's numbers, measured by the conductor the first time the lab starts.
   Lab.K = { one: null, max: null, cpus: null, serverCpus: null };
@@ -60,6 +60,8 @@
       cfg: {
         fallback: !!S.cfg.app.fallback, limiter: !!S.cfg.app.limiter,
         flood: S.cfg.client.flood ? Math.max(1, Math.min(top, Math.round(Lab.SCENARIO.flood(Lab.K)))) : 0,
+        // One database, or three smaller ones that each hold a share of the links (GROUPS there).
+        shards: S.cfg.db.shards > 1 ? 3 : 1,
       },
       reset,
     };
@@ -96,6 +98,7 @@
       sharded: false, k: 1, moving: false, watching: false, redirects: 0, queued: 0, counted: 0, commits: 0,
       dropped: 0, backlog: 0, counting: false, queueState: 'none', workerState: 'none', workerDownFor: 0,
       dbDownFor: 0, copyState: 'none', copyBooting: false, following: false,
+      shardState: 'none', shardBooting: false, shardFilling: false, shardDownFor: 0,
       noLeader: false, leaderGap: null, takingOver: false, dbFollows: false,
       watchState: 'none', misses: 0, mostMisses: 3, failover: null,
       notes: [], flows: {}, live: true,
@@ -161,26 +164,30 @@
     // writes; the other follows it while the two are connected. Postgres on each says
     // which it is. The copy is in charge only after a watchdog promoted it.
     const db = block('db', st.db), copy = block('replica'), dog = block('watcher');
-    const copyLeads = has('replica') && copy.state === 'up' && copy.standby === false;
+    // Three shards in place of the one database. The lab keeps no copy of each shard, so
+    // the copy and the watchdog rest while the links are on shards (rests, in lab.blocks.py).
+    const split = S.cfg.db.shards > 1, sh = block('shards');
+    const hasCopy = has('replica') && !split, hasDog = has('watcher') && !split;
+    const copyLeads = hasCopy && copy.state === 'up' && copy.standby === false;
     D.dbState = db.state;
     D.up.db = db.state !== 'down';
     D.readyAt.db = db.state === 'starting' ? st.t + 5 : 0;
     D.up.replica = true;
     D.primary = copyLeads ? 'replica' : 'db';
     M.dbDownFor = db.downFor;
-    M.repl = has('replica');
-    M.copyState = !has('replica') ? 'none' : copy.state === 'up' && copy.inUse ? 'up' : 'starting';
-    M.copyBooting = has('replica') && copy.state !== 'up';   // the copy itself is starting, not the servers
+    M.repl = hasCopy;
+    M.copyState = !hasCopy ? 'none' : copy.state === 'up' && copy.inUse ? 'up' : 'starting';
+    M.copyBooting = hasCopy && copy.state !== 'up';   // the copy itself is starting, not the servers
     M.dbFollows = copyLeads && db.state === 'up' && db.standby === true;   // the database came back as the one that follows
-    M.following = copyLeads ? M.dbFollows && db.following === true : has('replica') && copy.state === 'up' && copy.following === true;
-    M.tx.replica = has('replica') && copy.state === 'up' ? copy.perSecond || 0 : 0;
+    M.following = copyLeads ? M.dbFollows && db.following === true : hasCopy && copy.state === 'up' && copy.following === true;
+    M.tx.replica = hasCopy && copy.state === 'up' ? copy.perSecond || 0 : 0;
     // The record names the copy, and it does not take writes yet: it is being promoted.
-    M.takingOver = has('replica') && st.leader === 'replica' && !copyLeads;
+    M.takingOver = hasCopy && st.leader === 'replica' && !copyLeads;
     // Nobody in charge: the database is down, or it follows a copy that does not lead.
     // How long that lasted is counted here, to the second. The watchdog's own times are
     // finer: from the moment Docker saw the database stop to the moment the copy took writes.
-    M.noLeader = !copyLeads && (db.state === 'down' || db.standby === true);
-    const last = has('watcher') ? dog.last : null;
+    M.noLeader = !split && !copyLeads && (db.state === 'down' || db.standby === true);
+    const last = hasDog ? dog.last : null;
     // A fresh start first puts the database back in charge. Until the lab has done that,
     // its reports are about the board before, and a gap in them is not this board's.
     const stale = st.fresh || st.t * 1000 < (live.resetAt || 0) + 500;
@@ -195,12 +202,32 @@
     }
     M.leaderGap = D.leaderGap;
     // The watchdog. It rests with no copy on the board: there is nothing to switch to.
-    M.watchState = !has('watcher') ? 'none' : !has('replica') ? 'idle' : dog.state === 'up' && dog.watching ? 'up' : 'starting';
+    M.watchState = !has('watcher') ? 'none' : !hasCopy ? 'idle' : dog.state === 'up' && dog.watching ? 'up' : 'starting';
     M.watching = M.watchState === 'up';
     M.watchTarget = M.watching ? dog.watching : null;
     M.misses = M.watching ? dog.misses || 0 : 0;
     M.mostMisses = dog.most || 3;
     M.failover = M.watching && last && last.promoted ? last : null;
+
+    // The shards. In use once the lab has copied every link to the shard it belongs on, and
+    // every app server has restarted to look there. Each shard is asked for its own numbers.
+    const each = split && sh.each ? sh.each : [];
+    const shardsLive = split && sh.inUse === true;
+    M.sharded = shardsLive;
+    M.k = split ? 3 : 1;
+    M.shardState = !split ? 'none' : !shardsLive ? 'starting' : sh.state === 'down' ? 'down' : sh.state === 'up' ? 'up' : 'starting';
+    M.shardBooting = split && !shardsLive && sh.state !== 'up';   // the shards themselves are starting
+    M.shardFilling = split && !shardsLive && sh.state === 'up' && /^Copying/.test(st.busy || '');
+    M.shardDownFor = shardsLive ? sh.downFor : 0;
+    // A press of "Switch one shard off" shows at once, on the last one: that is the one the lab stops.
+    D.shardUp = [0, 1, 2, 3].map((i) => (sh.state !== 'down' ? true : each.includes('down') ? each[i] !== 'down' : i !== each.length - 1));
+    D.shardsLive = shardsLive;
+    M.tx.shards = each.map((e, i) => (e === 'up' && sh.perSecond ? sh.perSecond[i] || 0 : 0));
+    M.pgFull.shards = each.map((e, i) => (e === 'up' && sh.cpu ? Math.min(1, sh.cpu[i] || 0) : 0));
+    // "Database lookups a second" is the three together. The one database is asked nothing.
+    // While the move is under way, the one database still does its part.
+    const onShards = M.tx.shards.reduce((a, b) => a + b, 0);
+    if (split) M.tx.db = shardsLive ? onShards : M.tx.db + onShards;
 
     const cache = block('cache');
     D.up.cache = cache.state !== 'down';
@@ -224,11 +251,16 @@
     M.backlog = has('queue') && queue.state === 'up' ? queue.waiting || 0 : 0;
     M.queued = has('queue') && queue.state === 'up' ? queue.added || 0 : 0;
     M.counting = M.workerState === 'up' && queue.state === 'up';
-    M.counted = M.counting ? worker.counted || 0 : 0;
-    // Clicks counted since this board was set up: the database's total now, less its total then.
-    if (worker.total != null) {
-      if (D.countedFrom == null) D.countedFrom = worker.total;
-      D.tot.counted = Math.max(0, worker.total - D.countedFrom);
+    // The counter saves each count where the link is: in the database, or on the link's shard.
+    const counts = shardsLive ? sh : worker, where = shardsLive ? 'shards' : 'db';
+    M.counted = M.counting ? counts.counted || 0 : 0;
+    // Clicks counted since this board was set up: each rise of the total, added up. When the
+    // counts move (to the shards, or back), the total starts from another number, and the
+    // sum carries on from there. With a shard off there is no total, and nothing is counted.
+    if (counts.total != null) {
+      if (D.countedIn !== where || D.countedLast == null) { D.countedIn = where; D.countedLast = counts.total; }
+      D.tot.counted += Math.max(0, counts.total - D.countedLast);
+      D.countedLast = counts.total;
     }
 
     // The spammer: what the front door saw of it, apart from the visitors. flood is how many
@@ -255,9 +287,10 @@
       // Only the fake links that were saved go on to the database. The ones turned away stop at the app servers.
       // New links go to the one in charge. Lookups go to each as Postgres itself counted them.
       const saves = M.writeOk + M.floodStored;
-      if (!copyLeads) M.flows['app>db'] = { r: Math.max(0, M.tx.db - saves), w: saves, x: 0, bad: db.state !== 'up' };
+      if (shardsLive) M.flows['app>db'] = { r: Math.max(0, M.tx.db - saves), w: saves, x: 0, bad: M.shardState === 'down' };
+      else if (!copyLeads) M.flows['app>db'] = { r: Math.max(0, M.tx.db - saves), w: saves, x: 0, bad: db.state !== 'up' };
       else if (db.state === 'up') M.flows['app>db'] = { r: M.tx.db, w: 0, x: 0, bad: false };
-      if (has('replica') && copy.state === 'up') M.flows['app>replica'] = copyLeads ? { r: Math.max(0, M.tx.replica - saves), w: saves, x: 0, bad: false } : { r: M.tx.replica, w: 0, x: 0, bad: false };
+      if (hasCopy && copy.state === 'up') M.flows['app>replica'] = copyLeads ? { r: Math.max(0, M.tx.replica - saves), w: saves, x: 0, bad: false } : { r: M.tx.replica, w: 0, x: 0, bad: false };
       if (has('cache') && cache.state === 'up') M.flows['app>cache'] = { r: cache.lookups || 0, w: 0, x: 0, bad: false };
       // Switched off with no other plan: the lookups that fail are the ones that went looking for it.
       else if (M.cacheState === 'down' && M.readErr > 0.5) M.flows['app>cache'] = { r: M.readErr, w: 0, x: 0, bad: true };
@@ -300,6 +333,13 @@
       else if (has('cache') && M.readOk > 0.5 * M.reads) M.notes.push('The database has crashed. The cache still answers the links it remembers. Every other click gets an error, and nobody can save a new link.');
       else M.notes.push('The database has crashed. Nobody can save a new link, and clicks get an error.');
     }
+    if (M.shardBooting) M.notes.push(D.up.db ? 'Three small databases are starting, empty. Then the lab copies every link to the shard it belongs on.' : 'The shards get their links from the database, and the database is down. They wait.');
+    else if (M.shardFilling) M.notes.push('The lab is copying every link to the shard that its code picks. Until that is done, the app servers keep using the one database.');
+    else if (M.shardState === 'starting' && !M.sharded) M.notes.push('Every link is on its shard. The app servers are restarting one at a time to look there.');
+    else if (M.on && M.shardState === 'down' && M.shardDownFor > 2) {
+      M.notes.push(`One shard is off. A link whose code picks that shard can't be saved, and can't be looked up${has('cache') ? ' unless the cache remembers it' : ''}. Links on the other two work as before.`);
+      if (M.counting) M.notes.push('The click counter waits too. It counts the clicks in order, and it will not skip the ones that belong on the missing shard.');
+    }
     if (M.copyBooting) M.notes.push(D.up.db ? 'The database copy starts by copying everything the database has.' : 'The database copy starts by copying the database, and the database is down. It waits.');
     else if (M.copyState === 'starting') M.notes.push('The copy has everything. The app servers are restarting one at a time to ask it first.');
     // The limit keeps its counts in the cache. With no cache to keep them in, the app servers let everyone through.
@@ -325,6 +365,14 @@
     if (SWITCHES.includes(type)) {
       return D.up[type] ? [{ id: 'stop', label: 'Switch it off', tone: 'break' }] : [{ id: 'start', label: 'Switch it back on', tone: 'fix' }];
     }
+    // With the links on shards, the Database block is the three of them, and you switch one off.
+    if (type === 'db' && S.cfg.db.shards > 1) {
+      const out = D.shardUp.slice(0, 3).every(Boolean) ? [{ id: 'shardoff', label: 'Switch one shard off', tone: 'break', off: !D.shardsLive }]
+        : [{ id: 'shardon', label: 'Switch it back on', tone: 'fix' }];
+      // The shards get their links from the one database. Crashed, it has to start first.
+      if (!D.up.db) out.push({ id: 'start', label: 'Start it again', tone: 'fix' });
+      return out;
+    }
     if (type === 'db') return D.up.db ? [{ id: 'kill', label: 'Crash it', tone: 'break' }] : [{ id: 'start', label: 'Start it again', tone: 'fix' }];
     if (type !== 'app') return [];
     const n = S.cfg.app.n, states = D.appState.slice(0, n);
@@ -337,6 +385,12 @@
       post('/api/action', { block: type, action: id });
       live.asked[type] = { state: id === 'stop' ? 'down' : 'starting', at: Date.now() };
       D.up[type] = id !== 'stop';
+      return true;
+    }
+    if (type === 'db' && ['shardoff', 'shardon'].includes(id)) {
+      post('/api/action', { block: 'shards', action: id === 'shardoff' ? 'stop' : 'start' });
+      live.asked.shards = { state: id === 'shardoff' ? 'down' : 'starting', at: Date.now() };
+      D.shardUp = [true, true, id !== 'shardoff', true];
       return true;
     }
     if (type === 'db' && ['kill', 'start'].includes(id)) {
@@ -366,7 +420,8 @@
     switch (type) {
       case 'client': return S.cfg.client.flood ? 'k6, in the container lab-visitors. The spammer is a second k6, in lab-spammer' : 'k6, in the container lab-visitors';
       case 'lb': return 'nginx, in the container lab-lb';
-      case 'db': return 'Postgres 17, in the container lab-db';
+      case 'db': return S.cfg.db.shards > 1 ? 'Postgres 17, three of them, in the containers lab-shard-0 to lab-shard-2. The one database (lab-db) keeps running, and nothing asks it'
+        : 'Postgres 17, in the container lab-db';
       case 'replica': return 'Postgres 17, in the container lab-db-copy';
       case 'watcher': return 'a small script with psql and docker, in the container lab-watchdog';
       case 'cache': return 'Redis 8, in the container lab-cache';
