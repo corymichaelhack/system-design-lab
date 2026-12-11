@@ -45,7 +45,7 @@ choices: `fallback`, `limiter`, `flood`, `shards`. The conductor checks each one
 | 7 | Count every click | `lab-queue` (Redis), `lab-worker` | Adds both, switches the counter off and on | Clicks waiting (the stream), clicks counted (Postgres) |
 | 8 | Stop the spam | `lab-spammer` (k6) | Starts a spammer, switches on the limit | Fake links saved and turned away, at the front door |
 | 9 | Keep a copy | `lab-db-copy` (Postgres standby) | Crashes the database and starts it again, adds the copy, then crashes and starts it once more | Clicks failing and new links failing, each a second |
-| 10 | Switch by itself | `lab-watchdog` | Adds the watchdog, crashes the database, fixes nothing | Seconds with no database in charge |
+| 10 | Switch by itself | `lab-watchdog` | Adds the watchdog, crashes the database, fixes nothing, then starts the old database and sees it come back as the copy | Time with no database in charge |
 | 11 | Split the data | `lab-shard-0` to `lab-shard-2` | Picks 3 shards, switches one off and on | Share of new links failing |
 | 12 | The big day | none | Triples the visitors, adds servers, crashes a server, crashes the database | All of the above |
 
@@ -75,7 +75,13 @@ choices: `fallback`, `limiter`, `flood`, `shards`. The conductor checks each one
 - **The watchdog (mission 10).** A container with `psql` and the Docker
   command-line tool. It reuses the logic in `scripts/watcher.sh`: three missed
   checks, kill the old database (fencing), then promote the copy. It mounts the
-  Docker socket, like the conductor.
+  Docker socket, like the conductor. As built: it writes the leader record before
+  the kill, not after, so a database started in between can't come up in charge.
+  The app servers and the click counter get both database addresses and pick the
+  one that takes writes.
+- **Back to the start position (mission 10).** A fresh start, a board without the
+  copy, and `./stop` all put `lab-db` back in charge. What only the copy had is
+  dropped: test links and some click counts.
 - **Shards (mission 11).** Three small Postgres databases, filled from the main
   one the first time. The copy and the watchdog rest while shards are in use.
 

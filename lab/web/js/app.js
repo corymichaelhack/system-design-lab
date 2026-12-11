@@ -316,13 +316,14 @@
         }
         if (t === 'replica' && sharded) return v('off', 'resting', 'Not used while the links are on shards');
         const pair = M.repl, role = pair ? (isPrimary ? 'in charge' : 'the copy') : null;
-        if (!D.up[t]) return v('down', 'crashed', isPrimary ? 'Nobody can save a new link' : 'Not copying right now', { scribble: ['bad', 'crashed!'] });
-        if (D.t < D.readyAt[t]) return v('warn', 'starting', 'Waking up…', { role });
+        // (Short lines: the copy sits just above the Database, and must not grow into it.)
+        if (!D.up[t]) return v('down', 'crashed', isPrimary ? 'Nobody can save a new link' : t === 'db' ? 'Its copy has taken over' : 'Not copying right now', { scribble: ['bad', 'crashed!'] });
+        if (D.t < D.readyAt[t]) return v('warn', 'starting', isPrimary ? 'Waking up…' : 'Coming back as the copy', { role });
         if (t === 'replica' && M.copyState === 'starting') return v('warn', 'starting', M.copyBooting ? (D.up.db ? 'Copying all the links' : 'Waiting for the database') : 'The servers are restarting to use it', { role });
-        // The database is down: the copy has nothing to follow, and still answers lookups.
-        // (Short lines: the block sits just above the Database, and must not grow into it.)
-        if (t === 'replica' && !D.up.db) return v('up', 'working', `Answering ${fmt(M.tx.replica)} lookups a second`, { role, scribble: ['', 'on its own now'] });
-        if (isPrimary && D.t < D.noPrimaryUntil) return v('warn', 'taking over', 'Getting ready to be in charge', { role });
+        if (t === 'replica' && M.takingOver) return v('warn', 'taking over', 'Getting ready to be in charge', { role });
+        // The database is down, and nothing has put the copy in charge: it has nothing to
+        // follow, and still answers lookups.
+        if (t === 'replica' && !isPrimary && !D.up.db) return v('up', 'working', `Answering ${fmt(M.tx.replica)} lookups a second`, { role, scribble: ['', 'on its own now'] });
         if (isPrimary) return v(M.syncHang ? 'warn' : 'up', M.syncHang ? 'waiting' : 'working', M.syncHang ? 'Saves are waiting for a copy that is gone' : `${fmt(M.tx[t])} lookups and saves a second`,
           { role, scribble: t === 'replica' ? ['', 'in charge now!'] : null });
         if (!pair) return v('off', 'not connected', 'Has nothing to copy');
@@ -341,8 +342,13 @@
         return v('up', 'working', `Counting ${fmt(M.counted)} clicks a second`);
       case 'watcher':
         if (sharded) return v('off', 'resting', 'Not used while the links are on shards');
-        if (!D.up.watcher) return v('off', 'switched off', 'Nobody is watching the database');
-        return M.repl ? v('up', 'watching', 'Checks the database every second') : v('warn', 'no copy', 'Has no copy to switch to');
+        if (!M.repl) return v('warn', 'no copy', 'Has no copy to switch to');
+        if (!M.watching) return v('warn', 'starting', 'Starting up');
+        // Its own report runs up to a second behind what the databases say themselves.
+        if (M.takingOver) return v('warn', 'switching', 'Putting the copy in charge');
+        if (M.misses > 0 && D.primary === 'db') return v('warn', 'alarmed', `${M.misses} of ${M.mostMisses} checks got no answer`, { scribble: ['bad', 'no answer!'] });
+        return v('up', 'watching', D.primary === 'replica' ? 'Checks the copy, which is in charge' : 'Checks the database every second',
+          { scribble: D.primary === 'replica' ? ['', 'switched!'] : null });
     }
     return v('up', 'working', '');
   }
@@ -1023,7 +1029,7 @@
     const st = Lab.live.state, box = $('hood-body');
     if (!st || !$('hood').open || Date.now() - hoodAt < 1500) return;
     hoodAt = Date.now();
-    const what = { 'lab-visitors': 'Visitors (k6)', 'lab-spammer': 'The spammer (k6)', 'lab-door': 'Front door: where the lab measures what visitors see', 'lab-lb': 'Load balancer (nginx)', 'lab-db': 'Database (Postgres)', 'lab-db-copy': 'Database copy (Postgres)', 'lab-cache': 'Cache (Redis)',
+    const what = { 'lab-visitors': 'Visitors (k6)', 'lab-spammer': 'The spammer (k6)', 'lab-door': 'Front door: where the lab measures what visitors see', 'lab-lb': 'Load balancer (nginx)', 'lab-db': 'Database (Postgres)', 'lab-db-copy': 'Database copy (Postgres)', 'lab-watchdog': 'Watchdog (a script)', 'lab-cache': 'Cache (Redis)',
       'lab-queue': 'Click queue (Redis)', 'lab-worker': 'Click counter (Ruby)' };
     const table = el('table', 'hood');
     const head = table.createTHead().insertRow();

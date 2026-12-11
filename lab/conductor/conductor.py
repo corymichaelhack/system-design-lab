@@ -48,6 +48,7 @@ DOOR_LOG = RUNTIME / "door.log"
 DOOR_TARGET = RUNTIME / "door-target.conf"
 MACHINE_FILE = RUNTIME / "machine.json"
 BOARD_FILE = RUNTIME / "board.json"     # the board as it stands, for a conductor that restarts
+LEADER_FILE = RUNTIME / "db" / "primary"   # the leader record: which database is in charge
 SOCKET = "/var/run/docker.sock"
 
 SERVERS = 6          # app-1 to app-6 in lab.compose.yaml
@@ -71,6 +72,10 @@ IMAGES = {"db": "postgres:17", "lb": "nginx:1.30-alpine", "door": "nginx:1.30-al
           "visitors": "grafana/k6:1.4.2", "app-1": "lab-url-shortener/app",
           **{b["services"][0]: b["image"] for b in EXTRA.BLOCKS.values() if b["image"]},
           **{s["service"]: s["image"] for s in EXTRA.SENDERS.values()}}
+# The images the lab builds itself. The others are downloaded.
+BUILT = {"app-1"} | {b["services"][0] for b in EXTRA.BLOCKS.values() if b.get("built")}
+# The database's copy, which can take its place, and the block that puts it there.
+COPY = EXTRA.BLOCKS[EXTRA.STANDBY]["services"][0]
 
 
 def log(message):
@@ -131,8 +136,19 @@ def run(*command, env=None, timeout=600, stdin=None):
     return done.returncode == 0, (done.stdout + done.stderr).strip()
 
 
-def psql(query, timeout=60, db="shortener"):
-    ok, out = run("docker", "exec", "-i", "lab-db", "psql", "-U", "app", "-d", db, "-At", "-q",
+def leader():
+    """The database in charge, by its name in lab.compose.yaml: "db", or its copy after
+    a watchdog put the copy in charge. The leader record says which. A record with
+    anything else in it, or none at all, means db."""
+    try:
+        return COPY if LEADER_FILE.read_text().strip() == COPY else "db"
+    except OSError:
+        return "db"
+
+
+def psql(query, timeout=60, db="shortener", node=None):
+    """Asks a database one question. node: its container; the one in charge when not given."""
+    ok, out = run("docker", "exec", "-i", node or f"lab-{leader()}", "psql", "-U", "app", "-d", db, "-At", "-q",
                   "-c", query, timeout=timeout)
     return out if ok else None
 
@@ -145,10 +161,12 @@ class Containers:
     def __init__(self):
         self.lock = threading.Lock()
         self.by_name = {}
+        self.primary = f"lab-{leader()}"   # the container of the database in charge
 
     def refresh(self):
         """Asks Docker now. The lab does this before it changes anything: a list that is
         a second old still shows a server that was stopped a moment ago as running."""
+        self.primary = f"lab-{leader()}"
         filters = urllib.parse.quote(json.dumps({"label": [f"com.docker.compose.project={PROJECT}"]}))
         try:
             status, items = DOCKER.get(f"/containers/json?all=1&filters={filters}", timeout=5)
@@ -320,26 +338,46 @@ class Traffic:
 
 
 class Database:
-    """Lookups and saves a second, from Postgres's own counter of finished transactions."""
+    """Lookups and saves a second, from Postgres's own counter of finished transactions.
+    Also what the database is right now: in charge, or a standby that follows its copy
+    (after a watchdog put the copy in charge, and the database was started again)."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.samples = deque(maxlen=6)
+        self.standby = None      # True while it is a standby; None while it does not say
+        self.following = None    # True while changes arrive from the one in charge
 
     def poll_forever(self, containers):
         while True:
+            parts = []
             if containers.running("lab-db"):
                 # Asked through the "postgres" database, so that asking does not add to the
                 # count for "shortener", the one the app uses.
-                out = psql("SELECT xact_commit + xact_rollback FROM pg_stat_database WHERE datname = 'shortener'",
-                           timeout=5, db="postgres")
-                if out and out.strip().isdigit():
-                    with self.lock:
-                        self.samples.append((time.time(), int(out.strip())))
-            else:
-                with self.lock:
-                    self.samples.clear()
+                out = psql("SELECT xact_commit + xact_rollback, pg_is_in_recovery(), "
+                           "coalesce((SELECT status FROM pg_stat_wal_receiver), 'alone') "
+                           "FROM pg_stat_database WHERE datname = 'shortener'",
+                           timeout=5, db="postgres", node="lab-db")
+                parts = (out or "").strip().split("|")
+            with self.lock:
+                if len(parts) == 3 and parts[0].isdigit():
+                    self.samples.append((time.time(), int(parts[0])))
+                    self.standby, self.following = parts[1] == "t", parts[2] == "streaming"
+                else:
+                    self.standby = self.following = None
+                    if not containers.running("lab-db"):
+                        self.samples.clear()
             time.sleep(1)
+
+    def role(self):
+        with self.lock:
+            return {"standby": self.standby, "following": self.following}
+
+    def promoted(self):
+        """The lab has just put the database in charge. Said here at once: the next time this
+        asks is up to a second away, and until then the page would see a standby."""
+        with self.lock:
+            self.standby, self.following = False, False
 
     def per_second(self, ours=0.0):
         """ours: how many transactions a second a block's own measurement adds. They are
@@ -390,6 +428,7 @@ class Lab:
         self.fresh_asked = 0
         self.fresh_done = 0
         self.counted = False        # count_saved has asked the database (it may be down when the conductor starts)
+        self.led = leader()         # the database in charge when the lab last looked (guard_forever)
         self.target = None          # where the front door sends visitors
         self.busy = None            # what the lab is doing right now, in words
         self.events = deque(maxlen=40)
@@ -503,7 +542,7 @@ class Lab:
             self.size_servers()
             self.step("parts", "doing")
             missing = [svc for svc, image in IMAGES.items() if DOCKER.get(f"/images/{image}/json")[0] != 200]
-            pulls = [svc for svc in missing if svc != "app-1"]
+            pulls = [svc for svc in missing if svc not in BUILT]
             if pulls:
                 self.step("parts", "doing", "Downloading the database, the cache, nginx and k6 (first time only)")
                 ok, out = self.compose("pull", "--quiet", *pulls, timeout=1800)
@@ -515,6 +554,14 @@ class Lab:
                 ok, out = self.compose("build", "app-1", timeout=1800)
                 if not ok:
                     raise RuntimeError("The app server would not build.\n\n" + out[-800:])
+            small = [svc for svc in missing if svc in BUILT and svc != "app-1"]
+            if small:
+                # From images the steps above have fetched, plus Docker's own command-line tool.
+                self.step("parts", "doing", "Building the lab's small helpers (first time only)")
+                ok, out = self.compose("build", *small, timeout=900)
+                if not ok:
+                    raise RuntimeError("A part of the lab would not build. Check your internet connection, "
+                                       "then press Try again.\n\n" + out[-800:])
             self.step("parts", "done")
 
             # A database you crashed before the conductor restarted stays down: starting it
@@ -522,6 +569,11 @@ class Lab:
             # the links were read on an earlier start, and so was this computer's measurement.
             # Otherwise the lab can't get ready without it, and it starts.
             self.containers.refresh()
+            # The copy is named in charge and is not running: after ./stop, or after your
+            # computer restarted. The lab starts small, with the database in charge.
+            if leader() != "db" and not self.containers.running(f"lab-{COPY}") and not self.go_home():
+                raise RuntimeError("The lab could not put the database back in charge. ./stop and then ./start "
+                                   "starts it fresh.")
             crashed = "db" in self.off and not self.containers.running("lab-db") \
                 and (RUNTIME / "codes.json").exists() and self.measured() is not None
             if "db" in self.off and not crashed:
@@ -531,7 +583,7 @@ class Lab:
             self.step("database", "doing")
             if not crashed:
                 ok, out = self.compose("up", "-d", "--wait", "db", timeout=180)
-                if not ok:
+                if not ok or not self.crown():
                     raise RuntimeError("The database would not start.\n\n" + out[-600:])
             self.refresh_parts()
             self.step("database", "done", "You crashed it. It stays down until you start it again." if crashed else "")
@@ -763,6 +815,17 @@ class Lab:
                 self.compose("rm", "-sf", s["service"], timeout=60)
                 self.sending.pop(key, None)
                 self.event(f"Stopped {s['name']}", f"docker compose rm -sf {s['service']}")
+        # A watchdog that is leaving, or a fresh start: the watchdog stops before the lab
+        # looks at who is in charge. Left running, it could put the copy in charge a
+        # moment after the lab looked, while the lab is taking the copy away.
+        if (fresh or EXTRA.WATCHDOG not in blocks) and not self.stop_watchdog():
+            return False
+        # The copy is in charge, and can't stay there: a fresh start begins with the
+        # database in charge, a board without the copy has only the database, and a copy
+        # that is not running is in charge of nothing.
+        if leader() != "db" and (fresh or EXTRA.STANDBY not in blocks or not self.containers.running(f"lab-{COPY}")):
+            if not self.go_home():
+                return False   # nothing below may run on a guess about who is in charge
         # The database runs unless you crashed it. A fresh start puts it back.
         if "db" not in self.off and not self.containers.running("lab-db"):
             self.busy = "Starting the database"
@@ -771,8 +834,9 @@ class Lab:
                        "docker compose up -d db")
             self.containers.refresh()
             done = ok
-        if not self.counted and self.containers.running("lab-db"):
-            self.count_saved()   # the database was down when the conductor started
+        done = self.crown() and done
+        if not self.counted and self.containers.running(f"lab-{leader()}"):
+            self.count_saved()   # the database in charge was down when the conductor started
         if fresh and self.containers.running("lab-db"):
             done = self.tidy_links(asked) and done   # while the database is down the request stays open
         with self.lock:   # a fresh start may arrive at any moment and clears both
@@ -796,7 +860,7 @@ class Lab:
             # first. One that runs and is not ready yet is still copying. It is left to
             # finish, however long that takes: emptying it would start the copy all over.
             if b.get("fresh") and not any(self.containers.running(f"lab-{svc}") for svc in b["services"]):
-                if not self.containers.running("lab-db"):
+                if not self.containers.running("lab-db"):   # here the database is the one in charge: see go_home
                     # It starts by copying the database, and there is nothing to copy from.
                     self.event(f"{b['name'].capitalize()} waits for the database: it starts by copying it")
                     missing.add(name)
@@ -907,6 +971,75 @@ class Lab:
         run("docker", "volume", "rm", "-f", f"{PROJECT}_{b['fresh']}", timeout=60)
         self.containers.refresh()
 
+    def go_home(self):
+        """Puts the database back in charge, after a watchdog put its copy there. The copy
+        stops, the leader record goes, and the copy's files go when it next starts (fresh,
+        in lab.blocks.py): it starts over, as a copy of the database.
+
+        A database that was started again after the switch follows the copy, and has
+        nearly everything the copy has. One that stayed down has only what it had when
+        it crashed. What the copy saved since then is dropped: new links of the visitors,
+        which a fresh start clears out anyway, and the clicks counted in that time.
+
+        True when the record names the database again. False when a step failed: then
+        nothing was changed that the lab can't try again, and no database was promoted."""
+        self.busy = "Putting the database back in charge"
+        # The watchdog first. It would take the copy's stop for a crash, and step in.
+        if not self.stop_watchdog():
+            return False
+        # A database in charge that is stopped, not killed, first sends the one that
+        # follows it every change it has.
+        ok, out = self.compose("stop", "-t", "20", COPY, timeout=60)
+        self.containers.refresh()
+        if self.containers.running(f"lab-{COPY}"):
+            # It still takes writes. Changing the record now would put two in charge.
+            self.event(f"Could not stop the database copy, which is in charge. The lab tries again: {out[-200:]}")
+            return False
+        try:
+            LEADER_FILE.unlink(missing_ok=True)
+        except OSError as e:
+            self.event(f"Could not remove the leader record. The lab tries again: {e}")
+            return False
+        self.led = "db"
+        down = ", though it is still crashed" if "db" in self.off and not self.containers.running("lab-db") else ""
+        self.event(f"The database is back in charge{down}. Its copy starts over, from nothing, the next time it starts",
+                   f"docker compose stop {COPY}; rm lab/runtime/db/primary")
+        return True
+
+    def stop_watchdog(self):
+        """Stops the watchdog, and makes sure. True when it is not running."""
+        services = EXTRA.BLOCKS[EXTRA.WATCHDOG]["services"]
+        if not any(self.containers.running(f"lab-{svc}") for svc in services):
+            return True
+        ok, out = self.compose("stop", "-t", "2", *services, timeout=60)
+        self.containers.refresh()
+        if any(self.containers.running(f"lab-{svc}") for svc in services):
+            self.event(f"Could not stop the watchdog. The lab tries again: {out[-200:]}")
+            return False
+        return True
+
+    def crown(self):
+        """A database that is named in charge, runs, and is still a standby: promote it.
+        That is the database after go_home, if it had followed the copy. Its start script
+        leaves the promotion to whoever changed the record (db/node/start.sh).
+        True when the database in charge takes writes, or is down."""
+        if leader() != "db" or not self.containers.running("lab-db"):
+            return True
+        out = psql("SELECT pg_is_in_recovery()", timeout=10, db="postgres", node="lab-db")
+        if out is None:
+            return False
+        if out.strip() != "t":
+            return True
+        self.busy = "Putting the database back in charge"
+        # Waits until it takes writes, 60 seconds at most.
+        out = psql("SELECT pg_promote(true, 60)", timeout=70, db="postgres", node="lab-db")
+        ok = out is not None and out.strip() == "t"
+        if ok:
+            self.database.promoted()
+        self.event("The database takes new links again" if ok else "The database could not be put in charge. The lab tries again.",
+                   "SELECT pg_promote()")
+        return ok
+
     def tidy_links(self, asked):
         """A fresh start also clears out every link made before it, except the lab's own:
         the new links of the visitors, and the fake ones of a spammer. Nobody clicks them,
@@ -927,9 +1060,22 @@ class Lab:
         return True
 
     def guard_forever(self):
-        """Stops a sender once enough of its requests were saved (most, in lab.blocks.py)."""
+        """Stops a sender once enough of its requests were saved (most, in lab.blocks.py).
+        Also writes in the lab's log when the watchdog has changed which database is in charge."""
         while True:
             time.sleep(1)
+            now = leader()
+            if now != self.led:
+                # Not the lab's own doing (go_home says so itself): the watchdog's.
+                self.led = now
+                if now != "db":
+                    self.event("The watchdog put the database copy in charge",
+                               "docker kill lab-db; SELECT pg_promote() on lab-db-copy")
+                # Go over the design again: if the copy was leaving the board just then,
+                # it can't stay in charge.
+                with self.lock:
+                    self.want.pop("_applied", None)
+                    self.changed.notify_all()
             for key, s in EXTRA.SENDERS.items():
                 if not s.get("most") or key in self.spent or not self.sending.get(key):
                     continue
@@ -1025,8 +1171,12 @@ class Lab:
             if not self.containers.running("lab-db"):
                 self.busy = "Starting the database"
                 ok, out = self.compose("up", "-d", "--no-deps", "--wait", "db", timeout=180)
-                self.event("Started the database again" if ok else f"Could not start the database: {out[-200:]}",
-                           "docker compose up -d db")
+                # With its copy in charge, it comes back as the one that follows.
+                again = "Started the database again" if leader() == "db" \
+                    else "Started the database again. Its copy stays in charge, and the database follows it"
+                self.event(again if ok else f"Could not start the database: {out[-200:]}", "docker compose up -d db")
+                self.containers.refresh()
+                self.crown()
             # Go over the design again: a block that waited for the database can start now.
             with self.lock:
                 self.want.pop("_applied", None)
@@ -1138,6 +1288,7 @@ class Lab:
                 out[key] = next((v for v, text in setting["values"].items() if text == have), None)
             return out
 
+        lead = leader()
         hood = []
         for name, info in sorted(c.all().items()):
             cores = self.cpu.now(name)
@@ -1146,6 +1297,7 @@ class Lab:
         return {
             "t": time.time(),
             "ready": self.ready, "failed": self.failed, "setup": self.setup,
+            "fresh": self.fresh_asked != self.fresh_done,   # a fresh start is asked for and not finished
             "machine": {k: self.machine.get(k) for k in ("cpus", "serverCpus", "one", "max")},
             "design": {k: want.get(k) for k in ("blocks", "servers", "rate", "on", "cfg")},
             "busy": self.busy,
@@ -1162,7 +1314,13 @@ class Lab:
                               and all(self.env_live.get(k) == v for k, v in b["env"].items()),
                               **(self.probes[name].now() if name in self.probes else {})}
                        for name, b in EXTRA.BLOCKS.items()},
-            "db": {"state": block("lab-db"), "perSecond": self.database.per_second(sum(p.db_queries() for p in self.probes.values()))},
+            # standby: it follows its copy, which is in charge. perSecond leaves out what the
+            # blocks' own measurements ask the database in charge.
+            "db": {"state": block("lab-db"), **self.database.role(),
+                   "perSecond": self.database.per_second(sum(p.db_queries() for p in self.probes.values())
+                                                         if lead == "db" else 0)},
+            # The database the leader record names: "db", or the block that took its place.
+            "leader": "db" if lead == "db" else EXTRA.STANDBY,
             "traffic": self.traffic.now(),
             # The senders that are not the visitors: what the board asked for, and what the
             # front door saw of them. stopped: the lab stopped it (see guard_forever).

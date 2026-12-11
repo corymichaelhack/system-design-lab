@@ -12,9 +12,12 @@ x-app: &app
   build: ./apps/ruby
   image: lab-url-shortener/app
   environment:
-    DATABASE_URL: postgres://app:app@db:5432/shortener
-    # Where lookups go while the Database copy is on your board: the copy first, and
-    # the database itself when the copy has no answer or can't be reached.
+    # Where new links are saved: whichever of the two databases is in charge. The app
+    # tries db first, then db-copy, and takes the one that accepts writes. So when a
+    # watchdog puts the copy in charge, the app servers find it by themselves.
+    DATABASE_URL: &in-charge postgres://app:app@db:5432,db-copy:5432/shortener?target_session_attrs=read-write
+    # Where lookups go while the Database copy is on your board: the one that follows
+    # first, and the one in charge when the other has no answer or can't be reached.
     READ_REPLICA_ENABLED: ${READ_REPLICA_ENABLED:-false}
     DATABASE_REPLICA_URL: postgres://app:app@db-copy:5432,db:5432/shortener?target_session_attrs=prefer-standby
     DB_SHARDS: "0"
@@ -148,7 +151,7 @@ services:
     container_name: lab-worker
     command: ["bundle", "exec", "ruby", "bin/click_worker"]
     environment:
-      DATABASE_URL: postgres://app:app@db:5432/shortener
+      DATABASE_URL: *in-charge   # counts are writes: they go to the database in charge
       CLICKS_REDIS_URL: redis://queue:6379
       CLICK_WORKER_NAME: counter-1   # the same after a restart, so it finds where it stopped
       DB_SHARDS: "0"
@@ -167,6 +170,34 @@ services:
       interval: 10s
       timeout: 2s
       retries: 3
+    restart: "no"
+
+  # The watchdog: asks the database in charge one question a second. When three in a
+  # row get no answer, it makes sure that database is off, and puts the other one in
+  # charge (blocks/watchdog/watchdog.sh). It only runs while the Database copy is on
+  # your board: without a copy there is nothing to switch to.
+  watchdog:
+    build: ../../blocks/watchdog
+    image: lab-url-shortener/watchdog
+    container_name: lab-watchdog
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      MISSES: "3"
+    volumes:
+      - ../../blocks/watchdog:/watchdog:ro
+      - ../../lab/runtime/db:/runtime                # the leader record, which it writes
+      # To kill a database that stopped answering, it needs Docker, like the conductor.
+      # With this it could do anything Docker can on your computer. It runs one script,
+      # takes no requests, and sits on the closed network below.
+      - /var/run/docker.sock:/var/run/docker.sock
+    cpus: 0.5
+    mem_limit: 128m
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 3s
     restart: "no"
 
   app-1: { <<: *app, container_name: lab-app-1 }

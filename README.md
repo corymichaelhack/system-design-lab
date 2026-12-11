@@ -41,7 +41,7 @@ terminal (we haven't tried Windows yet).
 
 | Problem | Missions | What runs on your computer |
 | --- | --- | --- |
-| Link shortener | 9 ready, 3 coming | Ruby app servers, nginx load balancer, Postgres and a standby copy of it, a Redis cache, a Redis click queue, a click counter, k6 visitors, a k6 spammer |
+| Link shortener | 10 ready, 2 coming | Ruby app servers, nginx load balancer, Postgres and a standby copy of it, a watchdog that switches to the copy, a Redis cache, a Redis click queue, a click counter, k6 visitors, a k6 spammer |
 
 The first four missions are Level 1, "Make it work": what happens on a click, how
 far one server goes, adding servers behind a load balancer, and crashing a server on
@@ -53,7 +53,9 @@ the counter off to watch the clicks wait. In mission 8 a spammer floods you with
 fake links, and you stop it with a limit on how fast one person can create links.
 Level 3, "Make it survive", starts with mission 9: you crash the database, give it a
 copy that follows every change, and crash it again to see what the copy saves.
-The page lists the three missions still to come (failover, shards, the big day). **Free build** lets you try any design with the parts that are ready.
+In mission 10 a watchdog puts the copy in charge by itself when the database dies,
+and you time how long nobody could save a link.
+The page lists the two missions still to come (shards, the big day). **Free build** lets you try any design with the parts that are ready.
 
 ## How it works
 
@@ -105,5 +107,5 @@ See [problems/url-shortener](problems/url-shortener/README.md). It runs on its o
 with `docker compose` from that folder, and also needs k6 and Python 3. The git tag
 `v1` marks the repo as it was before this rewrite.
 
-Missions 10 to 12 will bring those parts into the course, one at a time.
+Missions 11 and 12 will bring the rest of those parts into the course, one at a time.
 The plan is in [docs/specs](docs/specs/2026-12-10-missions-5-12-design.md).

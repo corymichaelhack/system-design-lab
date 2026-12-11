@@ -15,6 +15,7 @@
   const SCALED = ['client', 'lb', 'app', 'db'];
   const CACHED = SCALED.concat('cache');
   const COUNTED = CACHED.concat('queue', 'worker');
+  const COPIED = COUNTED.concat('replica');
   const visitors = (reads) => ({ reads });
 
   const dead = (x) => x.D.appState.slice(0, x.c.app.n).some((s) => s === 'crashed');
@@ -27,6 +28,7 @@
   const num = (v) => Math.round(v).toLocaleString('en-US');
   const ms = (v) => (v == null ? '–' : v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${v < 10 ? v.toFixed(1) : Math.round(v)} ms`);
   const pct = (v) => `${v > 99.5 && v < 100 ? v.toFixed(1) : Math.round(v)}%`;
+  const secs = (v) => (v < 10 ? `${v.toFixed(1)} s` : `${Math.round(v)} s`);
   // Round numbers of visitors, sized to this computer.
   const nice = (v) => (v < 1000 ? Math.max(50, Math.round(v / 50) * 50) : Math.round(v / 100) * 100);
   const one = (K) => K.one || 500;
@@ -109,6 +111,11 @@
         label: 'New links failing a second', value: (x) => (x.M.on ? x.M.writeErr : null), show: num,
         help: 'Visitors who tried to create a short link and got an error instead. Counted at the front door, every second.',
         verdict: (v, x) => (!x.M.on ? ['', 'paused'] : v < 0.5 ? ['good', 'none'] : x.M.writeOk < 1 ? ['bad', 'every one fails'] : ['warn', 'some fail']),
+      },
+      nolead: {
+        label: 'Time with no database in charge', value: (x) => x.M.leaderGap, show: secs,
+        help: 'How long nobody could save a new link, the last time it happened: from the moment the database stopped until a database was in charge again. While it is happening, this page counts the seconds. After a watchdog has switched, it is the watchdog\'s own timing.',
+        verdict: (v, x) => (x.M.noLeader ? ['bad', 'and counting'] : v == null ? ['good', 'it has not happened'] : ['', 'the last time it happened']),
       },
       junk: {
         label: 'Fake links saved', value: (x) => x.D.tot.junk, show: num,
@@ -536,11 +543,69 @@
         },
         start: (K) => mk(COUNTED, { client: visitors(rate.normal(K)), app: { n: 3, fallback: true, limiter: true } }),
       },
+      {
+        id: 'failover', level: 2, short: 'Switch by itself',
+        title: 'It is 3 a.m. Who switches to the copy?',
+        intro: [
+          `Last time the copy kept the clicks working. But nobody could create a link until you started the database again, and you were sitting right there. Databases prefer to die at 3 a.m.`,
+          `So teams hand the job to a program. A <b>watchdog</b> asks the database a small question every second. When the answers stop, it puts the copy in charge by itself. Engineers call that a <b>failover</b>.`,
+          `It has to be careful. A database that does not answer may be only slow, not dead. If it woke up after the switch, there would be two databases in charge, each saving links the other never sees. So before it switches, the watchdog makes sure the old one is really off.`,
+        ],
+        tasks: [
+          { text: `Add the <b>Watchdog</b> to the board`, target: 'tray:watcher', hold: 2,
+            hint: `Drag it from "Add to your design" onto the board, or just click it. It is a small program in a container of its own, and it starts in a second or two. Your app servers do not restart: they already know both databases.`,
+            test: (x) => x.M.watching && x.M.watchTarget === 'db' && x.M.copyState === 'up' && x.M.following },
+          { text: `Click the <b>Database</b> and press <b>Crash it</b>. Then hands off. Fix nothing, and watch <b>New links failing</b>`, target: 'db', ctl: 'act.kill', hold: 2,
+            hint: `Click the Database block on the board. The button is in the panel under the board. Then wait: the watchdog asks three times, a second apart, before it steps in. The numbers under the board run a few seconds behind. If you started the database again before the watchdog stepped in, crash it once more and leave it. Visitors have to be arriving, so press Send visitors if they are paused.`,
+            // The copy says itself that it is in charge, which only the watchdog can bring about, and
+            // the front door sees new links saved again. A learner who has already started the old
+            // database again is not held up here: the next step ticks right after.
+            test: (x) => x.M.on && x.D.primary === 'replica' && x.M.writeOk > 0.9 * x.M.writes && x.M.writeErr < 1 && x.M.readErr < 1 },
+          { text: `New links are saved again, and you did nothing. The old database is still down. Press <b>Start it again</b>, and see what it comes back as`, target: 'db', ctl: 'act.start', hold: 3,
+            hint: `Click the Database and press "Start it again". It takes a few seconds: it first has to undo anything it saved that the copy never got.`,
+            test: (x) => x.M.on && x.M.dbFollows && x.M.following && x.M.writeOk > 0.9 * x.M.writes && x.M.readErr < 1 },
+        ],
+        adds: ['watcher'], unlock: ['db:kill'],
+        gauges: ['nolead', 'newfail', 'clickfail'],
+        // The outage, in the watchdog's own times, and what visitors lost in it: the failing
+        // rates added up over time, from the crash until six seconds after the copy took
+        // over. (A rate is an average over three seconds, read a moment late. So its sum
+        // over time is the number of requests that failed, once those six seconds have
+        // let the last of them be counted.)
+        remember: (R, x) => {
+          if (x.M.dbDownFor > 0 && R.from == null) R.from = x.D.t;
+          if (R.from == null) return;
+          if (x.D.primary === 'replica' && R.until == null) R.until = x.D.t + 6;
+          const dt = R.until != null && x.D.t > R.until ? 0 : Math.max(0, x.D.t - (R.at || x.D.t));
+          R.at = x.D.t;
+          R.lost = (R.lost || 0) + x.M.writeErr * dt;
+          R.clicks = (R.clicks || 0) + x.M.readErr * dt;
+          const f = x.M.failover;
+          if (f && f.died && f.promoted > R.from - 10) { R.gap = f.promoted - f.died; R.sure = f.noticed - f.died; R.took = f.promoted - f.noticed; R.most = Math.round(+x.M.mostMisses) || 3; }
+          if (x.M.dbFollows && x.M.following) R.back = true;
+        },
+        done: {
+          learned: [
+            `Nobody had to wake up. The watchdog noticed, switched, and new links were saved again a few seconds later. With a person in the loop, that outage lasts as long as it takes to find one.`,
+            `Most of those seconds were spent waiting on purpose. The watchdog asks three times before it acts, so that a database that was only slow for a moment is not thrown out. Fewer checks would switch faster, and would also switch when nothing was wrong. Every failover has this trade-off.`,
+            `Before the switch, the watchdog made sure the old database was off. That is <b>fencing</b>. Without it, a slow database could wake up and keep saving links next to the new one: two databases in charge, called <b>split brain</b>. It is also why the old database came back as the copy. It read a small record that says who is in charge, saw it was not the one, undid anything only it had, and followed.`,
+            `Your app servers needed no restart. They know both addresses, and each new connection asks: are you the one in charge? Two honest limits, though. A link saved in the last instant before the crash may never have reached the copy, and is gone. And the watchdog is now a single point of failure itself. Real systems run three of them, and two have to agree before anything is switched.`,
+          ],
+          words: [['Failover', 'Putting a standby in charge when the primary fails. Automatic when a program does it.'], ['Fencing', 'Making sure the old primary is really off before another one takes over.'], ['Split brain', 'Two databases that both act as the one in charge, each saving things the other never sees.']],
+          say: `Failover is automatic. A monitor promotes the standby after a few missed health checks, and it fences the old primary first, so we can't get split brain. I'd expect a few seconds of failed writes, and the clients find the new primary by themselves.`,
+          yours: (K, R) => {
+            if (R.gap == null) return `The watchdog put the copy in charge after the database crashed.`;
+            const lost = `Over that outage about ${num(R.lost || 0)} new link${Math.round(R.lost || 0) === 1 ? '' : 's'} failed, and ${R.clicks < 1 ? 'no click got an error' : `about ${num(R.clicks)} clicks got an error`}.`;
+            const back = R.back ? ` When you started the old database again, it came back as the copy.` : '';
+            return `After the crash, nobody was in charge for ${secs(R.gap)}. The watchdog spent ${secs(R.sure)} of that making sure: ${R.most} checks, a second apart, with no answer. Then it switched in ${secs(R.took)}. ${lost} You touched nothing.${back}`;
+          },
+        },
+        start: (K) => mk(COPIED, { client: visitors(rate.normal(K)), app: { n: 3, fallback: true, limiter: true } }),
+      },
     ],
 
     // Missions still being rebuilt on the real system. They show in the list, not yet playable.
     soon: [
-      { level: 2, short: 'Switch by itself', title: 'It is 3 a.m. Who switches to the copy?' },
       { level: 2, short: 'Split the data', title: "What if one database isn't big enough?" },
       { level: 2, short: 'The big day', title: 'Can it survive the big day?' },
     ],
@@ -562,6 +627,7 @@
         ['A flood and more servers', 'Start a spammer on the Visitors block, with no limit. Then add app servers. How many does it take before your visitors stop noticing the spam? And what is still wrong then?'],
         ['Lose the cache during a flood', 'Add the cache, switch on the limit on the app servers, and start a spammer. Then switch the cache off. The limit keeps its counts there. What happens to the spam?'],
         ['Lose the database with no cache', 'Take the cache off the board, add the database copy, and crash the database. Who answers the clicks now? Then try it with no copy either.'],
+        ['A watchdog with nothing to switch to', 'Add the watchdog, take the database copy off the board, and crash the database. What can the watchdog do now?'],
         ['Lose the cache at a busy time', 'Add the cache, choose "Ask the database instead" on the app servers, and raise the visitors. Then switch the cache off. Can the database carry it alone?'],
       ],
       presets: [
@@ -569,7 +635,8 @@
         ['A load balancer and three servers', () => mk(SCALED, { client: visitors(rate.scale(Lab.K)), app: { n: 3 } })],
         ['Three servers and a cache', () => mk(CACHED, { client: visitors(rate.normal(Lab.K)), app: { n: 3 } })],
         ['A cache and click counting', () => mk(COUNTED, { client: visitors(rate.normal(Lab.K)), app: { n: 3, fallback: true } })],
-        ['A database and its copy', () => mk(COUNTED.concat('replica'), { client: visitors(rate.normal(Lab.K)), app: { n: 3, fallback: true, limiter: true } })],
+        ['A database and its copy', () => mk(COPIED, { client: visitors(rate.normal(Lab.K)), app: { n: 3, fallback: true, limiter: true } })],
+        ['A copy, and a watchdog to switch to it', () => mk(COPIED.concat('watcher'), { client: visitors(rate.normal(Lab.K)), app: { n: 3, fallback: true, limiter: true } })],
         ['A spammer, held back by a limit', () => mk(COUNTED, { client: { reads: rate.normal(Lab.K), flood: 1 }, app: { n: 3, fallback: true, limiter: true } })],
       ],
     },

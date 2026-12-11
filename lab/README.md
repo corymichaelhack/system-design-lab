@@ -61,6 +61,37 @@ program dies with no warning, and its files stay on your disk. It stays down unt
 you start it, or until a fresh start. A conductor that restarts leaves it down too. A copy added while the database is down waits
 for it: there is nothing to copy from.
 
+The **Watchdog** is a small script in the container `lab-watchdog`
+(`blocks/watchdog/watchdog.sh`). Every second it asks the database in charge one
+question. After three in a row with no answer, it does a **failover**:
+
+1. It checks that the copy answers and follows.
+2. It writes the **leader record**, `runtime/db/primary`: the copy is in charge now.
+   Both databases read this record when they start, so the old one can't start as
+   the one in charge again.
+3. It kills the old database (`docker kill`), in case it was only slow. This is the
+   **fence**: it stops two databases from taking writes at once (split brain).
+4. It promotes the copy (`pg_promote`), which then takes writes. If this step
+   fails, the watchdog tries it again at its next check.
+
+If the record can't be written, or the old database can't be killed, the watchdog
+switches nothing: a wrong switch is worse than a late one.
+
+The app servers know both databases and connect to the one that takes writes, so
+they need no restart. When you start the old database again, it reads the record,
+undoes what only it had (`pg_rewind`), and follows the copy. The two have swapped
+places.
+
+The watchdog only runs while the Database copy is on the board. To kill a database it
+needs the Docker socket, like the conductor. It runs one script and takes no requests.
+
+A **fresh start** puts the database back in charge: the copy stops, the record is
+removed, the database is promoted if it was following, and the copy starts over from
+nothing. If the old database was still down, it has only what it had when it crashed.
+What the copy saved after that is dropped. Those are visitors' test links, which a
+fresh start clears out anyway, and the clicks counted in that time. The same happens
+when you take the copy off the board while it is in charge, and after `./stop`.
+
 The conductor writes the board down in `runtime/board.json`: the design, the servers
 you crashed and the blocks you switched off. If only the conductor restarts (after an
 update, for example) while the lab's containers keep running, it reads the board back
@@ -119,6 +150,8 @@ Two rules stop them from filling your disk:
 | Fake links saved, fake links turned away | The front door's log, for requests that came in at the spammer's entrance. Saved is the answer 201, turned away is 429. |
 | Clicks failing, new links failing | The front door's log again: clicks (GET) and new links (POST) that got an error. |
 | The database copy: following, lookups | Asked of the copy's own Postgres. It lists its connection to the database as "streaming" while it follows, and it counts its own transactions. "Database lookups a second" is the database and the copy together. |
+| Which database is in charge | Each Postgres says itself whether it is a standby (`pg_is_in_recovery()`). The one that is not takes the writes. |
+| Time with no database in charge | The watchdog's own clock: from the moment Docker saw the old database stop to the moment the copy took writes. It writes its times to `runtime/db/watchdog.json`. While it is still happening, the page counts the seconds. |
 
 One number is less exact than its name. With the limit switched on, the app servers
 ask the cache's Redis about the limit too, and Redis counts those questions with the
@@ -151,7 +184,7 @@ A problem lives in `problems/<name>/` and gives the lab three files:
 - **`lab.compose.yaml`**: every container the problem could ever need, with fixed
   names (`lab-app-1` ... `lab-app-6`, `lab-db`, `lab-lb`, `lab-door`,
   `lab-visitors`, `lab-spammer`, `lab-cache`, `lab-queue`, `lab-worker`,
-  `lab-db-copy`). The
+  `lab-db-copy`, `lab-watchdog`). The
   conductor only starts and stops them. It never writes a compose file.
 - **`lab.blocks.py`**: the problem's own blocks. For each one: its container, the
   app setting it switches on, and how it is measured. It also lists the board's
@@ -186,7 +219,8 @@ send them from your browser. The conductor only runs a fixed list of commands, a
 checks every design against the blocks it knows.
 
 The conductor can control Docker, because it mounts the Docker socket. That is how
-it starts containers for you. Like anything with the Docker socket, treat it as
+it starts containers for you. The watchdog mounts it too, to kill a database that
+stopped answering. Like anything with the Docker socket, treat it as
 having full control of your computer's Docker, and only run it from a copy of this
 repo you trust.
 

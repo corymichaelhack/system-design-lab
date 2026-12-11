@@ -8,9 +8,11 @@ switches, it restarts the app servers one at a time so they pick them up.
 
 Python standard library only, like the conductor.
 """
+import json
 import threading
 import time
 from collections import deque
+from pathlib import Path
 
 # A block that is a container of its own.
 #   services: its names in lab.compose.yaml. The container is always "lab-" + name.
@@ -18,6 +20,8 @@ from collections import deque
 #   name:     what the lab's log calls it.
 #   image:    what Docker downloads the first time. None: it runs the app server's own
 #             image, which the lab builds.
+#   built:    True when image is one the lab builds itself the first time, from the
+#             folder that lab.compose.yaml names.
 #   needs:    a block it can't work without. It only runs while that one is on the board.
 #   fresh:    a volume in lab.compose.yaml that the block must find empty each time it
 #             starts. The conductor deletes it before the block starts and after it stops.
@@ -32,7 +36,20 @@ BLOCKS = {
     # more changes than the database still keeps for it, and could never catch up.
     "replica": {"services": ["db-copy"], "env": {"READ_REPLICA_ENABLED": "true"}, "name": "the database copy",
                 "image": "postgres:17", "fresh": "links-copy"},
+    # Asks the database in charge a question every second, and puts the copy in charge
+    # when it stops answering (blocks/watchdog/watchdog.sh). It changes nothing about
+    # the app servers: they already try both databases and take the one in charge.
+    "watcher": {"services": ["watchdog"], "env": {}, "name": "the watchdog", "image": "lab-url-shortener/watchdog",
+                "built": True, "needs": "replica"},
 }
+
+# The database and its copy can swap places. The leader record (lab/runtime/db/primary)
+# names the one in charge, and both start scripts read it (db/node/start.sh).
+#   STANDBY:  the block that can take the database's place.
+#   WATCHDOG: the block that puts it there. When the lab itself moves the two back, it
+#             stops this block first, or it would take the move for a crash and step in.
+STANDBY = "replica"
+WATCHDOG = "watcher"
 
 # Every switch the app servers have, and its value when nothing on the board changes it.
 APP_ENV = {"CACHE_ENABLED": "false", "CACHE_FALLBACK": "false", "CLICKS_ENABLED": "false",
@@ -229,7 +246,8 @@ class ClicksCounted(Sampled):
     def db_queries(self):
         # Each time it asks, Postgres counts two transactions: one for connecting and one
         # for the question (measured: 20 questions added 40). How often it really asks
-        # comes from the samples' own times.
+        # comes from the samples' own times. (The lab takes them off the database's
+        # number. After a switch they land on the copy, whose number is then 2 too high.)
         with self.lock:
             s = list(self.samples)
         if len(s) < 2 or time.time() - s[-1][0] > 3:
@@ -237,9 +255,10 @@ class ClicksCounted(Sampled):
         return 2 * (len(s) - 1) / (s[-1][0] - s[0][0])
 
     def read(self, run, containers):
-        if not (containers.running("lab-queue") and containers.running("lab-db")):
+        node = containers.primary   # the database in charge: the counter saves there
+        if not (containers.running("lab-queue") and containers.running(node)):
             return None
-        ok, out = run("docker", "exec", "-i", "lab-db", "psql", "-U", "app", "-d", "shortener", "-At", "-q",
+        ok, out = run("docker", "exec", "-i", node, "psql", "-U", "app", "-d", "shortener", "-At", "-q",
                       "-c", "SELECT coalesce(sum(clicks), 0) FROM click_counts", timeout=5)
         return (int(out.strip()),) if ok and out.strip().isdigit() else None
 
@@ -252,13 +271,15 @@ class ClicksCounted(Sampled):
 
 
 class Standby(Sampled):
-    """The database copy's own numbers, asked of the copy itself: whether it is following
-    the database right now, and how many lookups a second it answers.
+    """The database copy's own numbers, asked of the copy itself: whether it is a standby
+    or in charge, whether it is following the database right now, and how many lookups
+    a second it answers.
 
     A standby holds one connection to its primary, and the changes arrive over it. While
-    that connection is up, Postgres lists it in pg_stat_wal_receiver as "streaming". The
-    lookups are its counter of finished transactions, like the database's own. Asked
-    through the "postgres" database, so that asking adds nothing to the count."""
+    that connection is up, Postgres lists it in pg_stat_wal_receiver as "streaming". A
+    standby is "in recovery" until it is promoted: then it is in charge, and takes
+    writes. The lookups are its counter of finished transactions, like the database's
+    own. Asked through the "postgres" database, so that asking adds nothing to the count."""
 
     def __init__(self, container):
         super().__init__()
@@ -269,22 +290,89 @@ class Standby(Sampled):
             return None
         ok, out = run("docker", "exec", "-i", self.container, "psql", "-U", "app", "-d", "postgres", "-At", "-q",
                       "-c", "SELECT coalesce((SELECT status FROM pg_stat_wal_receiver), 'alone'), "
-                            "xact_commit + xact_rollback FROM pg_stat_database WHERE datname = 'shortener'",
+                            "pg_is_in_recovery(), xact_commit + xact_rollback "
+                            "FROM pg_stat_database WHERE datname = 'shortener'",
                       timeout=5)
-        status, _, done = out.strip().partition("|")
-        return (status == "streaming", int(done)) if ok and done.isdigit() else None
+        parts = out.strip().split("|")
+        if not ok or len(parts) != 3 or not parts[2].isdigit():
+            return None
+        return parts[0] == "streaming", parts[1] == "t", int(parts[2])
 
     def now(self):
         w = self.window()
         if not w:
-            return {"following": None, "perSecond": None}
-        (t0, _, n0), (t1, following, n1) = w
+            return {"following": None, "standby": None, "perSecond": None}
+        (t0, _, _, n0), (t1, following, standby, n1) = w
         # Less one a second: the health check (pg_isready in lab.compose.yaml), as for the database.
-        return {"following": following,
+        return {"following": following, "standby": standby,
                 "perSecond": round(max(0.0, (n1 - n0) / (t1 - t0) - 1), 1) if t1 > t0 else None}
+
+
+class Watchdog:
+    """What the watchdog itself wrote down after its last check (blocks/watchdog/watchdog.sh):
+    which database it watches, how many checks in a row got no answer, and its last switch.
+    It writes a small file next to the leader record, and this reads it once a second."""
+
+    NAMES = {"db": "db", "db-copy": "replica"}   # the watchdog's names for the two -> their blocks
+
+    def __init__(self, container):
+        self.container = container
+        self.file = Path(__file__).resolve().parents[2] / "lab" / "runtime" / "db" / "watchdog.json"
+        self.lock = threading.Lock()
+        self.seen = None
+
+    def db_queries(self):
+        return 0   # it asks through the "postgres" database, which the lab doesn't count
+
+    def poll_forever(self, run, containers):
+        while True:
+            seen = None
+            if containers.running(self.container):
+                try:
+                    seen = self.checked(json.loads(self.file.read_text()))
+                except (OSError, ValueError):
+                    seen = None
+            with self.lock:
+                self.seen = seen
+            time.sleep(1)
+
+    @classmethod
+    def checked(cls, doc):
+        """The file's content, taken apart and checked. A container wrote it, so nothing in
+        it is trusted: names must be the two this file knows, and numbers must be numbers.
+        None for a file that is old (the watchdog has not checked yet, or is stuck) or wrong."""
+        def number(v):
+            return type(v) in (int, float) and v == v and abs(v) != float("inf")
+
+        def count(v):
+            return v if type(v) is int and 0 <= v <= 1000 else None
+
+        def name(v):
+            return cls.NAMES.get(v) if isinstance(v, str) else None
+
+        if not isinstance(doc, dict) or not number(doc.get("at")) or time.time() - doc["at"] > 5:
+            return None
+        if name(doc.get("watching")) is None:
+            return None
+        last, switch = doc.get("last"), None
+        # died: when Docker saw the old database stop. missed: the first check with no
+        # answer. noticed: the last one, when the watchdog stepped in. promoted: when the
+        # other database took writes.
+        if isinstance(last, dict) and name(last.get("from")) and name(last.get("to")) \
+                and all(number(last.get(k)) for k in ("missed", "noticed", "promoted")):
+            switch = {"from": name(last["from"]), "to": name(last["to"]),
+                      "died": last["died"] if number(last.get("died")) else None,
+                      **{k: last[k] for k in ("missed", "noticed", "promoted")}}
+        return {"watching": name(doc["watching"]), "misses": count(doc.get("misses")),
+                "most": count(doc.get("most")), "last": switch}
+
+    def now(self):
+        with self.lock:
+            seen = self.seen
+        return dict(seen) if seen else {"watching": None, "misses": None, "most": None, "last": None}
 
 
 def probes():
     """One measurement per block that has its own numbers."""
     return {"cache": RedisCounters("lab-cache"), "queue": ClickQueue("lab-queue"), "worker": ClicksCounted(),
-            "replica": Standby("lab-db-copy")}
+            "replica": Standby("lab-db-copy"), "watcher": Watchdog("lab-watchdog")}

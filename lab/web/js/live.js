@@ -8,7 +8,7 @@
   const Lab = (window.Lab = window.Lab || {});
 
   // What runs for real so far. Other blocks and choices appear as missions reach them.
-  Lab.REAL = ['client', 'lb', 'app', 'cache', 'db', 'replica', 'queue', 'worker'];
+  Lab.REAL = ['client', 'lb', 'app', 'cache', 'db', 'replica', 'queue', 'worker', 'watcher'];
   Lab.REAL_SETTINGS = ['client.reads', 'client.flood', 'app.n', 'app.fallback', 'app.limiter'];
   Lab.CAL = { codes: 100000 };
   // This computer's numbers, measured by the conductor the first time the lab starts.
@@ -65,6 +65,7 @@
     };
     const text = JSON.stringify(Object.assign({}, body, { reset: false }));
     if (text === sent && !reset) return;
+    if (reset) live.resetAt = Date.now();   // what the lab reported before this is about the board before it
     clearTimeout(timer);
     // A short pause, so dragging the slider sends one change, not fifty.
     timer = setTimeout(() => { sent = text; post('/api/design', body); }, reset ? 0 : 300);
@@ -78,6 +79,7 @@
       readyAt: { db: 0, replica: 0 }, appUp: [true, true, true, true, true, true], shardUp: [true, true, true, true],
       appState: [], appBusy: [], lbState: 'off', dbState: 'off',
       primary: 'db', fenced: null, noPrimaryUntil: 0, lag: false, cacheSlow: false, breaker: false, backlog: 0,
+      leaderLostAt: null, leaderGap: null,   // the last stretch with no database in charge: when it began, how long it was
       tot: { links: 0, junk: 0, lost: 0, counted: 0, uncounted: 0, hidden: 0, dropped: 0, readErr: 0, writeErr: 0 },
       out: [], flags: {},
     };
@@ -94,6 +96,8 @@
       sharded: false, k: 1, moving: false, watching: false, redirects: 0, queued: 0, counted: 0, commits: 0,
       dropped: 0, backlog: 0, counting: false, queueState: 'none', workerState: 'none', workerDownFor: 0,
       dbDownFor: 0, copyState: 'none', copyBooting: false, following: false,
+      noLeader: false, leaderGap: null, takingOver: false, dbFollows: false,
+      watchState: 'none', misses: 0, mostMisses: 3, failover: null,
       notes: [], flows: {}, live: true,
     };
   }
@@ -153,20 +157,50 @@
       return b;
     };
     // The database, which you can crash, and its copy. The copy is in use once every app
-    // server has restarted to ask it first. It follows the database while the two are
-    // connected: Postgres on the copy says so itself.
-    const db = block('db', st.db), copy = block('replica');
+    // server has restarted to ask it first. One of the two is in charge and takes the
+    // writes; the other follows it while the two are connected. Postgres on each says
+    // which it is. The copy is in charge only after a watchdog promoted it.
+    const db = block('db', st.db), copy = block('replica'), dog = block('watcher');
+    const copyLeads = has('replica') && copy.state === 'up' && copy.standby === false;
     D.dbState = db.state;
     D.up.db = db.state !== 'down';
     D.readyAt.db = db.state === 'starting' ? st.t + 5 : 0;
     D.up.replica = true;
-    D.primary = 'db';
+    D.primary = copyLeads ? 'replica' : 'db';
     M.dbDownFor = db.downFor;
     M.repl = has('replica');
     M.copyState = !has('replica') ? 'none' : copy.state === 'up' && copy.inUse ? 'up' : 'starting';
     M.copyBooting = has('replica') && copy.state !== 'up';   // the copy itself is starting, not the servers
-    M.following = has('replica') && copy.state === 'up' && copy.following === true;
+    M.dbFollows = copyLeads && db.state === 'up' && db.standby === true;   // the database came back as the one that follows
+    M.following = copyLeads ? M.dbFollows && db.following === true : has('replica') && copy.state === 'up' && copy.following === true;
     M.tx.replica = has('replica') && copy.state === 'up' ? copy.perSecond || 0 : 0;
+    // The record names the copy, and it does not take writes yet: it is being promoted.
+    M.takingOver = has('replica') && st.leader === 'replica' && !copyLeads;
+    // Nobody in charge: the database is down, or it follows a copy that does not lead.
+    // How long that lasted is counted here, to the second. The watchdog's own times are
+    // finer: from the moment Docker saw the database stop to the moment the copy took writes.
+    M.noLeader = !copyLeads && (db.state === 'down' || db.standby === true);
+    const last = has('watcher') ? dog.last : null;
+    // A fresh start first puts the database back in charge. Until the lab has done that,
+    // its reports are about the board before, and a gap in them is not this board's.
+    const stale = st.fresh || st.t * 1000 < (live.resetAt || 0) + 500;
+    if (stale) { D.leaderLostAt = null; D.leaderGap = null; D.leaderBack = false; M.noLeader = false; }
+    else if (M.noLeader) {
+      if (D.leaderLostAt == null || D.leaderBack) { D.leaderLostAt = st.t; D.leaderBack = false; }
+      D.leaderGap = st.t - D.leaderLostAt;
+    } else if (D.leaderLostAt != null) {
+      D.leaderBack = true;
+      // The watchdog's report of this switch can arrive a second after the copy says it leads.
+      if (last && last.died && Math.abs(last.died - D.leaderLostAt) < 10) D.leaderGap = last.promoted - last.died;
+    }
+    M.leaderGap = D.leaderGap;
+    // The watchdog. It rests with no copy on the board: there is nothing to switch to.
+    M.watchState = !has('watcher') ? 'none' : !has('replica') ? 'idle' : dog.state === 'up' && dog.watching ? 'up' : 'starting';
+    M.watching = M.watchState === 'up';
+    M.watchTarget = M.watching ? dog.watching : null;
+    M.misses = M.watching ? dog.misses || 0 : 0;
+    M.mostMisses = dog.most || 3;
+    M.failover = M.watching && last && last.promoted ? last : null;
 
     const cache = block('cache');
     D.up.cache = cache.state !== 'down';
@@ -219,9 +253,11 @@
       const atApp = M.cacheState === 'down' && reached.length > 0;
       if (has('lb')) M.flows['lb>app'] = { r: atApp ? tr.reads || 0 : M.readOk, w: (atApp ? tr.writes || 0 : M.writeOk) + M.floodAtApp, x: 0, bad: errs > 0.5 && !reached.length };
       // Only the fake links that were saved go on to the database. The ones turned away stop at the app servers.
+      // New links go to the one in charge. Lookups go to each as Postgres itself counted them.
       const saves = M.writeOk + M.floodStored;
-      M.flows['app>db'] = { r: Math.max(0, M.tx.db - saves), w: saves, x: 0, bad: db.state !== 'up' };
-      if (has('replica') && copy.state === 'up') M.flows['app>replica'] = { r: M.tx.replica, w: 0, x: 0, bad: false };
+      if (!copyLeads) M.flows['app>db'] = { r: Math.max(0, M.tx.db - saves), w: saves, x: 0, bad: db.state !== 'up' };
+      else if (db.state === 'up') M.flows['app>db'] = { r: M.tx.db, w: 0, x: 0, bad: false };
+      if (has('replica') && copy.state === 'up') M.flows['app>replica'] = copyLeads ? { r: Math.max(0, M.tx.replica - saves), w: saves, x: 0, bad: false } : { r: M.tx.replica, w: 0, x: 0, bad: false };
       if (has('cache') && cache.state === 'up') M.flows['app>cache'] = { r: cache.lookups || 0, w: 0, x: 0, bad: false };
       // Switched off with no other plan: the lookups that fail are the ones that went looking for it.
       else if (M.cacheState === 'down' && M.readErr > 0.5) M.flows['app>cache'] = { r: M.readErr, w: 0, x: 0, bad: true };
@@ -231,11 +267,15 @@
     if (M.queued > 0) M.flows['app>queue'] = { r: 0, w: 0, x: M.queued, bad: false };
     if (M.counted > 0) {
       M.flows['queue>worker'] = { r: 0, w: 0, x: M.counted, bad: false };
-      M.flows['worker>db'] = { r: 0, w: 0, x: M.counted, bad: false };
+      // The counts are saved by the one in charge. The board has no line from the counter to the copy.
+      if (!copyLeads) M.flows['worker>db'] = { r: 0, w: 0, x: M.counted, bad: false };
     }
 
-    // Every change the database makes goes on to its copy, new links among them.
-    if (M.following && db.state === 'up') M.flows['db>replica'] = { r: 0, w: M.writeOk + M.floodStored, x: 0, bad: false };
+    // Every change the one in charge makes goes on to the other, new links among them.
+    // rev: with the copy in charge, they travel the other way along the same line.
+    if (M.following) M.flows['db>replica'] = { r: 0, w: M.writeOk + M.floodStored, x: 0, bad: false, rev: copyLeads };
+    // The watchdog's question, once a second, while it watches the database.
+    if (M.watching && M.watchTarget === 'db') M.flows['watcher>db'] = { r: 0, w: 0, x: 1, bad: M.misses > 0 };
 
     // Plain words about what is going on, when something is worth a note.
     if (st.rolling) M.notes.push(`App server ${st.rolling} is restarting to pick up your change. ${viaLb && reached.length ? 'The load balancer sends its visitors to the other servers meanwhile.' : 'Until it is back, nobody else can answer its visitors.'}`);
@@ -251,7 +291,11 @@
       else if (live === false && !S.cfg.app.fallback) M.notes.push('The cache is off, and the app servers have no other plan. Visitors get an error, though every link is still safe in the database.');
     }
     // Only once the lab has reported the database down for a few seconds, like the cache.
-    if (M.on && M.dbDownFor > 3) {
+    if (copyLeads && db.state === 'down') M.notes.push('The watchdog put the copy in charge, and new links are saved there now. The old database is still down, so nothing follows the copy. You are back to one database with no spare.');
+    else if (M.dbFollows) M.notes.push('The old database is back, as the copy. It could not just take charge again: the other one has links it never saw. So it undid what only it had, and follows.');
+    else if (M.takingOver) M.notes.push('The watchdog has made sure the old database is off. The copy is taking over.');
+    else if (M.watching && M.misses > 0) M.notes.push(`The database has stopped answering. The watchdog has asked ${M.misses} time${M.misses === 1 ? '' : 's'} and got no answer. After ${M.mostMisses} it steps in.`);
+    else if (M.on && M.dbDownFor > 3 && !copyLeads) {
       if (M.copyState === 'up') M.notes.push('The database has crashed. Its copy answers the lookups the cache can\'t. But nobody can save a new link: the copy only copies, and nothing has put it in charge.');
       else if (has('cache') && M.readOk > 0.5 * M.reads) M.notes.push('The database has crashed. The cache still answers the links it remembers. Every other click gets an error, and nobody can save a new link.');
       else M.notes.push('The database has crashed. Nobody can save a new link, and clicks get an error.');
@@ -324,6 +368,7 @@
       case 'lb': return 'nginx, in the container lab-lb';
       case 'db': return 'Postgres 17, in the container lab-db';
       case 'replica': return 'Postgres 17, in the container lab-db-copy';
+      case 'watcher': return 'a small script with psql and docker, in the container lab-watchdog';
       case 'cache': return 'Redis 8, in the container lab-cache';
       case 'queue': return 'Redis 8, in the container lab-queue';
       case 'worker': return 'Ruby, in the container lab-worker';
