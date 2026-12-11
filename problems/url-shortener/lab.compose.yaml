@@ -267,6 +267,12 @@ services:
     volumes:
       - ../../blocks/load-balancer:/etc/nginx/lab:ro
     command: ["nginx", "-c", "/etc/nginx/lab/nginx.conf", "-g", "daemon off;"]
+    # Every connection to the next block needs a port number of its own, and a closed
+    # one keeps its number for a minute. In a rush that can use them all up. These give
+    # the container more numbers, and let it take a closed connection's number again.
+    sysctls: &many-connections
+      net.ipv4.ip_local_port_range: "10000 65535"
+      net.ipv4.tcp_tw_reuse: "1"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1/lb-health"]
       interval: 1s
@@ -281,6 +287,7 @@ services:
       - ../../blocks/front-door:/etc/nginx/lab:ro   # the folder, for the same reason as lb
       - ../../lab/runtime:/lab/runtime
     command: ["nginx", "-c", "/etc/nginx/lab/nginx.conf", "-g", "daemon off;"]
+    sysctls: *many-connections
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1/door-health"]
       interval: 1s

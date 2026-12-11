@@ -19,6 +19,9 @@
   const visitors = (reads) => ({ reads });
 
   const dead = (x) => x.D.appState.slice(0, x.c.app.n).some((s) => s === 'crashed');
+  // Replies are fast, and there were replies to measure. (With none, p99 is null, and
+  // JavaScript calls null less than 100.)
+  const fast = (x) => x.M.p99 != null && x.M.p99 < 100;
   const share = (part, all) => (all > 0 ? part / all : 0);
   const x100 = (v) => Math.round(v / 100) * 100;   // "about": the count runs a second or so behind
   const middle = (xs) => (xs && xs.length ? xs.slice().sort((a, b) => a - b)[Math.floor(xs.length / 2)] : null);
@@ -48,6 +51,15 @@
   // is several times the work of a click. Enough to fill three servers that were about
   // two thirds busy, and few enough that the same servers can still turn every one away.
   rate.spam = (K) => nice(0.5 * one(K));
+  // The big day: a quiet morning, then three times as many visitors. The rush is the most
+  // the course ever sends, and it is sized to what one computer can play with every block
+  // running at once: the visitors, two doors, up to six servers, the cache, the queue, the
+  // counter and two databases. (A 12-core laptop carried about twice one server's limit
+  // that way, and no more, however many servers it had.)
+  rate.quiet = (K) => Math.min(nice(0.6 * one(K)), nice((0.8 * (K.max || 3 * one(K))) / 3));
+  rate.rush = (K) => 3 * rate.quiet(K);
+  // How busy each server would be if one more stopped and the others shared its visitors.
+  const oneDown = (x) => (x.M.viaLb && x.M.usable >= 2 ? (x.M.cpu * x.M.usable) / (x.M.usable - 1) : null);
 
   Lab.SCENARIO = {
     id: 'url-shortener',
@@ -123,6 +135,11 @@
         verdict: (v, x) => (x.M.shardState === 'none' ? ['', 'no shards yet'] : x.M.shardState === 'starting' ? ['', 'the shards are starting'] : x.M.shardState === 'down' ? ['warn', 'one shard is off']
           : v == null || !x.M.on ? ['', 'waiting for visitors'] : v < 45 ? ['good', 'an even split'] : ['warn', 'uneven']),
       },
+      spare: {
+        label: 'With one server down', value: (x) => (x.M.on ? oneDown(x) : null), show: pct, max: 100,
+        help: 'How busy each of your servers would be if one of them crashed right now, and the others had to share its visitors. The lab works it out from how busy they are at the moment: 4 servers that are each 60% busy would be 3 servers that are each 80% busy. Under 90%, the ones left can carry everyone.',
+        verdict: (v, x) => (!x.M.on ? ['', 'paused'] : v == null ? ['bad', 'there is no other server'] : v < 90 ? ['good', 'the others could carry it'] : ['bad', 'the others would be full']),
+      },
       junk: {
         label: 'Fake links saved', value: (x) => x.D.tot.junk, show: num,
         help: 'Fake links the spammer got saved, and that are still in your database. Counted at the front door. They stay there until someone cleans them up. (The lab does that when a mission starts.)',
@@ -185,7 +202,7 @@
           `Keep an eye on <b>Slowest replies</b> under the board. It shows how long the unluckiest visitors wait. You want it under 100 milliseconds, which is a tenth of a second.`,
         ],
         tasks: [
-          { text: (K) => `Drag the <b>Visitors</b> slider up to ${num(rate.push(K))} a second`, target: 'rate', hint: `The slider is above the board. You can also click it and use the arrow keys.`, test: (x) => x.M.reads >= rate.push(Lab.K) && x.M.readOk > 0 },
+          { text: (K) => `Drag the <b>Visitors</b> slider up to ${num(rate.push(K))} a second`, target: 'rate', hint: `The slider is above the board. You can also click it and use the arrow keys.`, test: (x) => x.c.client.reads >= rate.push(Lab.K) && x.M.reads >= rate.push(Lab.K) && x.M.readOk > 0 },
           { text: `Keep going until <b>Slowest replies</b> goes over 100 ms`, target: 'rate', hint: (K) => `Go a little at a time and wait a few seconds after each move. It happens somewhere past ${num(one(K))}.`, hold: 2, test: (x) => x.M.usable === 1 && x.M.p99 > 100 },
         ],
         gauges: ['speed', 'busy', 'answered'],
@@ -213,7 +230,7 @@
         tasks: [
           { text: `Add the <b>Load balancer</b> to the board`, target: 'tray:lb', hint: `Drag it from "Add to your design" onto the board, or just click it. It takes a second or two to start.`, test: (x) => x.has('lb') && x.M.viaLb },
           { text: `Click the <b>App server</b> and add servers until replies are fast again`, target: 'app', ctl: 'set.n', hint: `Press + next to "How many servers". Each new server takes a few seconds to start.`, hold: 4,
-            test: (x) => x.c.app.n >= 2 && x.M.viaLb && x.M.usable >= 2 && x.M.reads >= rate.scale(Lab.K) && x.M.p99 < 100 },
+            test: (x) => x.c.app.n >= 2 && x.M.viaLb && x.M.usable >= 2 && x.M.reads >= rate.scale(Lab.K) && fast(x) },
         ],
         adds: ['lb'], unlock: ['app.n'],
         gauges: ['speed', 'busy', 'answered'],
@@ -238,7 +255,7 @@
         tasks: [
           { text: `Click the <b>App servers</b> and press <b>Crash one server</b>`, target: 'app', ctl: 'act.kill', hold: 3, test: (x) => dead(x) && x.M.viaLb && x.M.readOk > 0 },
           { text: `One server is left, and it can't keep up. Add a spare, so replies are fast even with one down`, target: 'app', ctl: 'set.n', hint: `Press + to add a third server. Leave the crashed one off.`, hold: 4,
-            test: (x) => dead(x) && x.M.usable >= 2 && x.M.reads >= 0.9 * rate.crash(Lab.K) && x.M.p99 < 100 },
+            test: (x) => dead(x) && x.M.usable >= 2 && x.M.reads >= 0.9 * rate.crash(Lab.K) && fast(x) },
         ],
         unlock: ['app:kill'],
         gauges: ['errors', 'speed', 'busy'],
@@ -581,10 +598,13 @@
         // over time is the number of requests that failed, once those six seconds have
         // let the last of them be counted.)
         remember: (R, x) => {
+          // The database started again before the watchdog switched: that outage does not count.
+          if (R.from != null && R.until == null && x.M.dbDownFor === 0 && x.D.primary === 'db') { R.from = null; R.lost = 0; R.clicks = 0; }
           if (x.M.dbDownFor > 0 && R.from == null) R.from = x.D.t;
-          if (R.from == null) return;
+          if (R.from == null) { R.at = x.D.t; return; }
           if (x.D.primary === 'replica' && R.until == null) R.until = x.D.t + 6;
-          const dt = R.until != null && x.D.t > R.until ? 0 : Math.max(0, x.D.t - (R.at || x.D.t));
+          // At most a second at a time: this is not called while the visitors are paused.
+          const dt = R.until != null && x.D.t > R.until ? 0 : Math.min(1, Math.max(0, x.D.t - (R.at || x.D.t)));
           R.at = x.D.t;
           R.lost = (R.lost || 0) + x.M.writeErr * dt;
           R.clicks = (R.clicks || 0) + x.M.readErr * dt;
@@ -673,15 +693,112 @@
         },
         start: (K) => mk(COPIED.concat('watcher'), { client: visitors(rate.normal(K)), app: { n: 3, fallback: true, limiter: true } }),
       },
-    ],
-
-    // Missions still being rebuilt on the real system. They show in the list, not yet playable.
-    soon: [
-      { level: 2, short: 'The big day', title: 'Can it survive the big day?' },
+      {
+        id: 'peak', level: 2, short: 'The big day',
+        title: 'Can it survive the big day?',
+        intro: (K) => [
+          `It is a quiet morning. ${num(rate.quiet(K))} visitors a second, and your three servers have little to do. Then a famous account shares one of your links. In a moment there will be <b>three times</b> as many visitors, more than on your busiest day so far.`,
+          `You are back to one database, with its copy and its watchdog. Your links fit in it with room to spare, so the shards can wait.`,
+          `Big days are when things break. Every part works harder, and a crash that nobody would notice on a quiet morning now lands on servers that are already busy. So this time, plan for the crash <b>before</b> it happens. Then cause it, and see if your plan holds.`,
+        ],
+        tasks: [
+          { text: (K) => `Drag the <b>Visitors</b> slider up to ${num(rate.rush(K))} a second, and watch how busy each server gets`, target: 'rate', hold: 3,
+            hint: `The slider is above the board. You can also click it and use the arrow keys.`,
+            // The slider on this page too, not only what the lab runs: a board from before this
+            // mission may still be sending more, for the moment it takes the lab to change over.
+            test: (x) => x.M.on && x.c.client.reads >= rate.rush(Lab.K) && x.M.reads >= rate.rush(Lab.K) && x.M.readOk > 0 },
+          { text: `Your servers may still keep up. But could they lose one now? Click the <b>App servers</b> and add servers until <b>With one server down</b> is under 90%`, target: 'app', ctl: 'set.n', hold: 4,
+            hint: (K) => `Press + next to "How many servers". Each new server takes a few seconds to start. The number under the board is a small sum: 4 servers that are each 60% busy would be 3 servers that are each 80% busy. If a server is crashed already, press "Start them again" first: the plan is for a crash that has not happened yet. If you raised the visitors past ${num(rate.rush(K))}, bring them back down. Your computer has to play the visitors too, and it has a limit of its own.`,
+            // Every server running: the crash in the next step then tests this plan.
+            test: (x) => x.M.on && x.M.reads >= 0.95 * rate.rush(Lab.K) && !dead(x) && x.M.usable === x.c.app.n && oneDown(x) != null && oneDown(x) < 90 && fast(x) },
+          { text: `Now test your plan. Press <b>Crash one server</b>, in the middle of the rush. Do replies stay fast?`, target: 'app', ctl: 'act.kill', hold: 4,
+            hint: `Click the App servers. The button is in the panel under the board. If the slowest replies go over 100 ms, the servers that are left are too busy: add one more.`,
+            test: (x) => x.M.on && dead(x) && x.M.viaLb && x.M.reads >= 0.95 * rate.rush(Lab.K) && fast(x) && x.M.readErr + x.M.writeErr < 1 },
+          { text: `One more, at the worst time. The rush is still on and you are a server down. Click the <b>Database</b> and press <b>Crash it</b>. Then hands off`, target: 'db', ctl: 'act.kill', hold: 3,
+            hint: `Click the Database block on the board and press "Crash it". Then wait: the watchdog asks three times, a second apart, before it puts the copy in charge. The numbers under the board run a few seconds behind. If you started the database again before the watchdog stepped in, crash it once more and leave it. One app server has to be crashed still: if you started it again, crash one more.`,
+            // As in mission 10: the copy says itself that it is in charge, and the front door
+            // sees new links saved again. Here the rush is still on, a server is still down,
+            // and replies are fast.
+            test: (x) => x.M.on && dead(x) && x.M.viaLb && x.M.reads >= 0.95 * rate.rush(Lab.K) && x.D.primary === 'replica' && x.M.writeOk > 0.9 * x.M.writes && x.M.writeErr < 1 && x.M.readErr < 1 && fast(x) },
+        ],
+        gauges: ['spare', 'speed', 'errors'],
+        // The morning and the rush on the three servers the mission starts with, the plan
+        // (how many servers, how busy, just before one crashed), what the server crash cost
+        // in the eight seconds after it, and the database's outage as in mission 10. Failing
+        // rates are added up over time: a rate is an average over three seconds, so its sum
+        // is a count of requests.
+        remember: (R, x) => {
+          const M = x.M, t = x.D.t, top = rate.rush(Lab.K);
+          // Time since the last look, for the sums. At most a second: this is not called
+          // while the visitors are paused, and a pause is not time that requests failed in.
+          const dt = Math.min(1, Math.max(0, t - (R.at || t)));
+          R.at = t;
+          if (!M.on) return;
+          // "At the rush" for the sentences that name it: not far past it either.
+          const full = M.reads >= 0.95 * top, near = full && M.reads <= 1.1 * top, down = dead(x);
+          const three = x.c.app.n === 3 && M.usable === 3;
+          // The last two seconds of the morning: at the start, the servers are still warming up.
+          if (!R.rushed && three && M.reads <= 1.1 * rate.quiet(Lab.K) && M.readOk > 0) { R.q = (R.q || []).concat(M.cpu).slice(-10); R.calm = middle(R.q); }
+          if (full) R.rushed = true;
+          // Servers started again with the database still up: the next crash is the one that counts.
+          if (!down && R.crashAt != null && R.from == null) { R.crashAt = null; R.crashErr = 0; R.crashWorst = null; R.plan = null; }
+          if (near && !down && R.from == null) {
+            // The last reading before a server was added: the rush has had the longest to settle.
+            if (three) R.hot = M.cpu;
+            if (M.usable >= 2 && M.usable === x.c.app.n) {
+              if (!R.plan || R.plan.n !== M.usable) R.plan = { n: M.usable, busy: [] };
+              R.plan.busy = R.plan.busy.concat(M.cpu).slice(-25);
+            }
+          }
+          if (full && down && R.crashAt == null && R.from == null) R.crashAt = t;
+          if (R.crashAt != null && t <= R.crashAt + 8 && R.from == null) {
+            R.crashErr = (R.crashErr || 0) + (M.readErr + M.writeErr) * dt;
+            if (M.p99 != null) R.crashWorst = Math.max(R.crashWorst || 0, M.p99);
+          }
+          // The database started again before the watchdog switched: that outage does not count.
+          if (R.from != null && R.until == null && M.dbDownFor === 0 && x.D.primary === 'db') { R.from = null; R.lost = 0; R.clicks = 0; R.gap = null; }
+          if (M.dbDownFor > 0 && R.from == null) R.from = t;
+          if (R.from == null) return;
+          if (x.D.primary === 'replica' && R.until == null) R.until = t + 6;
+          if (R.until == null || t <= R.until) {
+            R.lost = (R.lost || 0) + M.writeErr * dt;
+            R.clicks = (R.clicks || 0) + M.readErr * dt;
+          }
+          const f = M.failover;
+          if (f && f.died && f.promoted > R.from - 10) R.gap = f.promoted - f.died;
+        },
+        done: {
+          title: 'You built a link shortener!',
+          learned: [
+            `This time you planned before anything broke. You looked at how busy the servers were at the busiest moment, and added servers until the ones left could carry everyone with one down. That is <b>capacity planning</b>: you size a system for its peak plus a failure, not for an ordinary day. The room you leave is called <b>headroom</b>.`,
+            `Then two things failed at the worst time, and visitors hardly noticed. That was not luck. Every part of your design now has an answer to "what if this breaks?". A server crashes: the load balancer sends its visitors to the others, and there is a spare. The cache stops: the servers ask the database. The click counter stops: the clicks wait in the queue. The database dies: the watchdog puts the copy in charge.`,
+            `Look at the board. You did not start with this drawing, and nobody should. Each block is there because you asked a question, measured the answer, and paid a price you can name: the cache can be out of date, the clicks are counted a moment late, the copy runs a little behind. A design interview goes the same way. Start with the smallest thing that works, find where it breaks, fix that, and say what the fix costs.`,
+            `One honest limit. This rush was sized to your computer, which has to play the visitors and every block at once. Real rushes are far bigger, and real systems add servers by themselves when traffic climbs. That takes minutes, though, so the spare has to be running before the rush, as yours was.`,
+          ],
+          words: [['Peak load', 'The most traffic a system has to handle, as opposed to its average.'], ['Capacity planning', 'Working out how much of everything you need at the peak, with room for a failure.'], ['Headroom', 'The room a part has left before it is full.']],
+          say: `I'd size for peak traffic with one server down, not for the average day. At peak this design holds through an app server crash and a database failover, because every tier has a spare and the switch needs no person.`,
+          yours: (K, R) => {
+            const top = num(rate.rush(K));
+            const alone = R.hot == null ? null : 1.5 * R.hot;
+            const morning = (R.calm == null ? '' : `On the quiet morning your three servers were ${pct(R.calm)} busy each. `)
+              + (alone == null ? `You took the visitors to ${top} a second. `
+                : `At ${top} visitors a second ${R.calm == null ? 'your three servers' : 'they'} were ${pct(R.hot)} busy, so with one down the other two would each have had to be ${pct(alone)} busy${Math.round(alone) >= 100 ? ', which no server can be' : ''}. `);
+            const plan = R.plan && R.crashAt != null ? `You ran ${R.plan.n} servers at ${pct(middle(R.plan.busy))} each. ` : '';
+            const failed = R.crashErr || 0;
+            const crash = R.crashAt == null ? ''
+              : `When one crashed, ${failed < 1 ? 'no visitor got an error' : `${num(failed)} request${Math.round(failed) === 1 ? '' : 's'} failed`}${R.crashWorst == null ? '' : `, and the slowest replies ${R.crashWorst < 100 ? `stayed at ${ms(R.crashWorst)} or less` : `went up to ${ms(R.crashWorst)} for a moment`}`}. `;
+            const lost = `about ${num(R.lost || 0)} new link${Math.round(R.lost || 0) === 1 ? '' : 's'} failed and ${!(R.clicks >= 1) ? 'no click got an error' : `about ${num(R.clicks)} click${Math.round(R.clicks) === 1 ? '' : 's'} got an error`}`;
+            const db = R.gap == null ? `When the database crashed in the rush, the watchdog put the copy in charge.`
+              : `When the database crashed in the rush, nobody was in charge for ${secs(R.gap)}. The watchdog switched by itself: ${lost}.`;
+            return morning + plan + crash + db;
+          },
+        },
+        start: (K) => mk(COPIED.concat('watcher'), { client: visitors(rate.quiet(K)), app: { n: 3, fallback: true, limiter: true } }),
+      },
     ],
 
     free: {
-      intro: 'Every block and choice that runs for real so far is here. Build what you like and see how it holds up.',
+      intro: 'Every block and choice from the missions is here. Build what you like and see how it holds up.',
       promises: [
         { text: 'Replies are fast', test: (x) => (!x.M.on ? 'idle' : x.M.p99 != null && x.M.p99 < 100 ? 'ok' : 'bad') },
         { text: 'Nobody gets an error', test: (x) => (!x.M.on ? 'idle' : x.M.readErr + x.M.writeErr < 0.5 ? 'ok' : 'bad') },
@@ -699,6 +816,7 @@
         ['Lose the database with no cache', 'Take the cache off the board, add the database copy, and crash the database. Who answers the clicks now? Then try it with no copy either.'],
         ['A watchdog with nothing to switch to', 'Add the watchdog, take the database copy off the board, and crash the database. What can the watchdog do now?'],
         ['A shard and no cache', 'Take the cache off the board, choose 3 shards on the Database, and switch one shard off. How many clicks fail now? Compare it with the cache on the board.'],
+        ['A rush with no spare', 'Raise the visitors until "How busy each server is" is near 80%, then crash a server. What do the visitors see? Then add servers until a crash goes unnoticed.'],
         ['Lose the cache at a busy time', 'Add the cache, choose "Ask the database instead" on the app servers, and raise the visitors. Then switch the cache off. Can the database carry it alone?'],
       ],
       presets: [
@@ -709,6 +827,7 @@
         ['A database and its copy', () => mk(COPIED, { client: visitors(rate.normal(Lab.K)), app: { n: 3, fallback: true, limiter: true } })],
         ['A copy, and a watchdog to switch to it', () => mk(COPIED.concat('watcher'), { client: visitors(rate.normal(Lab.K)), app: { n: 3, fallback: true, limiter: true } })],
         ['The links on three shards', () => mk(COUNTED, { client: visitors(rate.normal(Lab.K)), app: { n: 3, fallback: true, limiter: true }, db: { shards: 3 } })],
+        ['The big day, on five servers', () => mk(COPIED.concat('watcher'), { client: visitors(rate.rush(Lab.K)), app: { n: 5, fallback: true, limiter: true } })],
         ['A spammer, held back by a limit', () => mk(COUNTED, { client: { reads: rate.normal(Lab.K), flood: 1 }, app: { n: 3, fallback: true, limiter: true } })],
       ],
     },

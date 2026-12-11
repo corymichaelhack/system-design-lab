@@ -41,7 +41,7 @@ terminal (we haven't tried Windows yet).
 
 | Problem | Missions | What runs on your computer |
 | --- | --- | --- |
-| Link shortener | 11 ready, 1 coming | Ruby app servers, nginx load balancer, Postgres and a standby copy of it, a watchdog that switches to the copy, three Postgres shards, a Redis cache, a Redis click queue, a click counter, k6 visitors, a k6 spammer |
+| Link shortener | 12 | Ruby app servers, nginx load balancer, Postgres and a standby copy of it, a watchdog that switches to the copy, three Postgres shards, a Redis cache, a Redis click queue, a click counter, k6 visitors, a k6 spammer |
 
 The first four missions are Level 1, "Make it work": what happens on a click, how
 far one server goes, adding servers behind a load balancer, and crashing a server on
@@ -57,7 +57,9 @@ In mission 10 a watchdog puts the copy in charge by itself when the database die
 and you time how long nobody could save a link.
 In mission 11 you split the links over three smaller databases (shards), and switch
 one off to see how much breaks.
-The page lists the one mission still to come (the big day). **Free build** lets you try any design with the parts that are ready.
+Mission 12 is the big day. The visitors triple, and you add servers until the design
+could lose one. Then you crash a server and the database in the middle of the rush.
+**Free build** lets you try any design with every part from the course.
 
 ## How it works
 
@@ -109,5 +111,6 @@ See [problems/url-shortener](problems/url-shortener/README.md). It runs on its o
 with `docker compose` from that folder, and also needs k6 and Python 3. The git tag
 `v1` marks the repo as it was before this rewrite.
 
-Mission 12 will bring the rest of those parts into the course.
-The plan is in [docs/specs](docs/specs/2026-12-10-missions-5-12-design.md).
+Missions 5 to 12 brought most of those parts into the course. The edge cache, Grafana
+and the walkthrough are only in the deeper lab.
+How the missions were planned is in [docs/specs](docs/specs/2026-12-10-missions-5-12-design.md).

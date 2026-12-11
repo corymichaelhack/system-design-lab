@@ -36,6 +36,7 @@ const PLAYS = {
   'cache-down': { 1: { value: true } },   // "If the cache stops answering": Ask the database instead
   spam: { 0: { value: 1 }, 1: { value: true } },   // start one spammer; switch the limit on
   shards: { 0: { value: 3, timeout: 240 } },       // "Store the links in": 3 smaller ones
+  peak: { 0: { step: 1800, dwell: 8 } },           // the rush in two big steps, not twelve small ones
 };
 
 // --- Load the page's own files ------------------------------------------------------------

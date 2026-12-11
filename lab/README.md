@@ -215,6 +215,28 @@ are worked out from these two, so the missions fit your computer. The conductor
 measures again when the app image or your number of cores changes. To force it,
 delete `runtime/machine.json` and run `./start` again.
 
+Mission 12 sends the most visitors: three times a quiet morning, which is 1.8 times
+what one server handles. With one server at 3,000 visitors a second, that is 5,400.
+It is sized for one computer that plays everything at once. On a 12-core laptop the
+full board carried about 6,000 visitors a second and no more, however many servers
+it had, because the visitors (k6), the two doors, the databases and the servers all
+share the same cores. The slider goes higher than that. Past your computer's limit,
+replies get slow and visitors go unanswered. That is a true result too: it is your
+computer that is full, not your design.
+
+The front door and the load balancer have room for such a rush. When the system
+behind them is slow, thousands of visitors wait at once, and each one holds two
+connections in nginx. So each nginx may hold 32,768 connections per worker, keeps up
+to 1,024 open to the next block, and its container has extra port numbers
+(`sysctls` in the compose file). With less room, nginx ran out and turned visitors
+away itself, and the page showed errors that came from the lab and not from the
+design.
+
+All of these numbers need a quiet computer. If another program is using most of
+your memory or CPU, the servers look busy with few visitors, and a mission can stall
+on a step that worked the day before. Close the other program, or wait for it, and
+play the mission again.
+
 ## How a problem plugs in
 
 A problem lives in `problems/<name>/` and gives the lab three files:
@@ -274,5 +296,7 @@ repo you trust.
 - After you update the lab, `./start` replaces any container that kept running from
   the old version.
 - `docker logs lab-conductor` shows the conductor's own log.
+- Servers "maxed out" with few visitors, or replies that take seconds? Another
+  program is probably using your computer. The lab can only use what is left.
 - `./stop` and then `./start` puts everything back the way it was. `./stop --forget`
   also deletes the database.

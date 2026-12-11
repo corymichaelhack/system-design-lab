@@ -738,7 +738,7 @@
     card.append(dl, el('h3', null, 'In an interview, you could say'), el('p', 'say', `“${d.say}”`));
     if (i < MS.length - 1) card.append(button('btn primary', 'Next mission →', () => enter(MS[i + 1].id)));
     else {
-      if (SC.soon && SC.soon.length) card.append(el('p', 'note', `That's every mission that runs for real so far. ${SC.soon.length === 1 ? `The last one, "${SC.soon[0].title}", is` : `The next ${SC.soon.length}, starting with "${SC.soon[0].title}", are`} being rebuilt on the real system. Until then, try your own designs in Free build.`));
+      card.append(el('p', 'note', 'That was the last mission. Free build has every block and choice from the course: build a design of your own, and try to break it.'));
       card.append(button('btn primary', 'Open Free build', goFree));
     }
     return card;
@@ -940,7 +940,6 @@
       const seg = el('i', (P.done[m.id] ? 'is-done' : '') + (guided() && j === i ? ' is-at' : '') + (j && m.level !== MS[j - 1].level ? ' gap' : ''));
       bar.append(seg);
     });
-    (SC.soon || []).forEach((m, j, all) => bar.append(el('i', 'is-soon' + ((j ? all[j - 1].level : MS[MS.length - 1].level) !== m.level ? ' gap' : ''))));
     const n = MS.filter((m) => P.done[m.id]).length;
     $('progress-text').textContent = guided() ? `Mission ${i + 1} of ${MS.length}` : `${n} of ${MS.length} done`;
     $('mode-guided').setAttribute('aria-pressed', String(guided()));
@@ -966,13 +965,6 @@
       if (m.level !== level) { level = m.level; box.append(el('h3', null, `Level ${level + 1}: ${SC.levels[level]}`)); }
       const b = button((P.done[m.id] ? 'is-done ' : '') + (guided() && m.id === P.at ? 'is-at' : ''), null, () => { $('map').close(); enter(m.id); });
       b.append(el('span', 'mark', P.done[m.id] ? '✓' : String(j + 1)), el('b', null, m.short), el('small', null, m.title));
-      box.append(b);
-    });
-    (SC.soon || []).forEach((m, j) => {
-      if (m.level !== level) { level = m.level; box.append(el('h3', null, `Level ${level + 1}: ${SC.levels[level]}`)); }
-      const b = button('is-soon');
-      b.disabled = true;
-      b.append(el('span', 'mark', String(MS.length + j + 1)), el('b', null, m.short), el('small', null, `${m.title} Coming soon to the real lab.`));
       box.append(b);
     });
     const d = $('map');

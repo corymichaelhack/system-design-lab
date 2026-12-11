@@ -47,7 +47,7 @@ choices: `fallback`, `limiter`, `flood`, `shards`. The conductor checks each one
 | 9 | Keep a copy | `lab-db-copy` (Postgres standby) | Crashes the database and starts it again, adds the copy, then crashes and starts it once more | Clicks failing and new links failing, each a second |
 | 10 | Switch by itself | `lab-watchdog` | Adds the watchdog, crashes the database, fixes nothing, then starts the old database and sees it come back as the copy | Time with no database in charge |
 | 11 | Split the data | `lab-shard-0` to `lab-shard-2` | Picks 3 shards, switches one off and on | Work on the busiest shard, and new links failing a second |
-| 12 | The big day | none | Triples the visitors, adds servers, crashes a server, crashes the database | All of the above |
+| 12 | The big day | none | Triples the visitors from a quiet morning, adds servers until one could crash unnoticed, crashes a server, crashes the database | How busy the servers would be with one down |
 
 ## Changes that are more than wiring
 
@@ -120,6 +120,13 @@ ended with, so the order can't change. One commit per slice, when Cory says so.
 8. **Mission 12**: the big day. Measure again what this computer can send with
    every block running.
 
+   As built: measured by hand, not by the conductor. With every block running, a
+   12-core laptop carried about 6,000 visitors a second, far under `K.max`
+   (13,500). So the rush is 1.8 times `K.one` (5,400 here), and it is three times
+   the mission's own quiet morning, not three times an ordinary day. The first
+   measurement also found that nginx in the front door and the load balancer ran out
+   of connections and port numbers when replies were slow. Both got more room.
+
 After each slice: update the README table, `lab/README.md`, the free build blocks
 (`Lab.REAL`), and remove the mission from the `soon` list.
 
@@ -127,7 +134,8 @@ After each slice: update the README table, `lab/README.md`, the free build block
 
 - **Mission 12 sizing.** `K.max` was measured with app servers, a load balancer and
   a database only. With eight more containers the real limit is lower. Slice 8 may
-  add a second measurement.
+  add a second measurement. (It did not: see slice 8. `K.max` is still the old
+  estimate, and it is only the top of the slider.)
 - **Re-measure after an app change.** The lab measures one server again when the
   app image changes. The app changes once, in slice 2. Build it early.
 - **Measuring costs CPU.** Each new measurement is a `docker exec` a second. Watch

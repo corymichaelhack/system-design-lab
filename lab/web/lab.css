@@ -81,7 +81,6 @@ code { font: 13px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
 .bar i.is-done { background: var(--good); border-color: var(--good); }
 .bar i.is-at { background: var(--hi); border-color: var(--hi-edge); }
 .bar i.gap { margin-left: 5px; }
-.bar i.is-soon { background: transparent; border-style: dashed; }
 .modes { display: flex; padding: 3px; border-radius: 999px; background: var(--soft); border: 1px solid var(--line); }
 .modes button { border: 0; background: transparent; padding: 5px 14px; border-radius: 999px; font-size: 14px; font-weight: 600; color: var(--ink-2); cursor: pointer; }
 .modes button[aria-pressed="true"] { background: var(--surface); color: var(--ink); box-shadow: var(--shadow); }
@@ -326,9 +325,6 @@ dialog::backdrop { background: rgba(19, 21, 28, .5); }
 #map-list .is-done .mark { background: var(--good); border-color: var(--good); color: #fff; }
 #map-list b { font-weight: 600; }
 #map-list small { color: var(--ink-2); font-size: 14px; }
-#map-list button.is-soon { cursor: default; opacity: .6; }
-#map-list button.is-soon:hover { background: transparent; }
-#map-list .is-soon .mark { border-style: dashed; }
 
 /* On a wide screen the lesson stays beside the board and scrolls on its own; the tasks stay in sight. */
 @media (min-width: 1121px) {
