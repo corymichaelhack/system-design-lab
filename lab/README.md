@@ -47,6 +47,20 @@ the queue while the click counter is off.
 A block can need another one. The click counter reads from the click queue, so its
 container only runs while the queue is on the board too.
 
+The **Database copy** is a second Postgres, in the container `lab-db-copy`. It is a
+**standby**: it starts by copying everything the database has, and then it follows
+every change the database makes. That is called replication. With the copy on the
+board, the app servers ask it first when they look a link up
+(`READ_REPLICA_ENABLED`), so adding it also means a rolling restart. When the copy
+leaves the board, the lab deletes its files, and the next copy starts from nothing. A
+copy that was away for a while may have missed more changes than the database still
+keeps for it, and it could never catch up.
+
+You can crash the database and start it again. A crash is `docker kill lab-db`: the
+program dies with no warning, and its files stay on your disk. It stays down until
+you start it, or until a fresh start. A conductor that restarts leaves it down too. A copy added while the database is down waits
+for it: there is nothing to copy from.
+
 The conductor writes the board down in `runtime/board.json`: the design, the servers
 you crashed and the blocks you switched off. If only the conductor restarts (after an
 update, for example) while the lab's containers keep running, it reads the board back
@@ -69,6 +83,19 @@ the `X-Forwarded-For` header. The spammer comes in at a second entrance, port 81
 and keeps its one real address. The door's log says which entrance each request
 used, so the spammer's requests are never counted as visitors.
 
+## A closed network
+
+The lab's containers share one Docker network, and it is closed (`internal: true` in
+`lab.compose.yaml`). Nothing on it can reach the internet, and nothing outside can
+reach it. Your browser talks to the conductor, which sits outside and drives Docker.
+
+Closed also keeps a crash honest. When the database is gone, each app server asks
+Docker where `db` is. On a closed network Docker says "nowhere" in under a
+millisecond. On an open one it passes every such question on to your computer's own
+name server. On the test computer that answered about 600 a second, the app servers
+queued up behind it, and a crashed database looked far worse than it is: about 670
+clicks a second were answered, where the closed network measures about 3,700.
+
 ## Keeping your disk safe
 
 Visitors create new links all the time, and a spammer creates them by the thousand.
@@ -90,6 +117,8 @@ Two rules stop them from filling your disk:
 | Clicks waiting to be counted | The click queue's own length. The queue is a Redis stream, and the counter removes a note once it is counted. |
 | Clicks counted | The sum of every link's clicks in Postgres, asked once a second while the queue runs. |
 | Fake links saved, fake links turned away | The front door's log, for requests that came in at the spammer's entrance. Saved is the answer 201, turned away is 429. |
+| Clicks failing, new links failing | The front door's log again: clicks (GET) and new links (POST) that got an error. |
+| The database copy: following, lookups | Asked of the copy's own Postgres. It lists its connection to the database as "streaming" while it follows, and it counts its own transactions. "Database lookups a second" is the database and the copy together. |
 
 One number is less exact than its name. With the limit switched on, the app servers
 ask the cache's Redis about the limit too, and Redis counts those questions with the
@@ -121,7 +150,8 @@ A problem lives in `problems/<name>/` and gives the lab three files:
 
 - **`lab.compose.yaml`**: every container the problem could ever need, with fixed
   names (`lab-app-1` ... `lab-app-6`, `lab-db`, `lab-lb`, `lab-door`,
-  `lab-visitors`, `lab-spammer`, `lab-cache`, `lab-queue`, `lab-worker`). The
+  `lab-visitors`, `lab-spammer`, `lab-cache`, `lab-queue`, `lab-worker`,
+  `lab-db-copy`). The
   conductor only starts and stops them. It never writes a compose file.
 - **`lab.blocks.py`**: the problem's own blocks. For each one: its container, the
   app setting it switches on, and how it is measured. It also lists the board's
@@ -148,7 +178,7 @@ other `Host` header are refused.
 | --- | --- |
 | `GET /api/state` | Setup steps, containers, each block's numbers, and the log of what the lab did |
 | `POST /api/design` | The design you want: blocks, servers, visitors a second, on or paused, and `cfg` (the choices that are app settings, such as `fallback` and `limiter`, and `flood`: how many fake links a second a spammer creates, or 0) |
-| `POST /api/action` | Something you do to a block: `app` `kill` (crash a server) or `app` `start`; `stop` (switch it off) or `start` for `cache` and `worker` |
+| `POST /api/action` | Something you do to a block: `kill` (crash it) or `start` for `app` and `db`; `stop` (switch it off) or `start` for `cache` and `worker` |
 | `POST /api/retry` | Try the setup again after it failed |
 
 POST requests need the header `X-Lab: 1` and a JSON body, so another web page can't

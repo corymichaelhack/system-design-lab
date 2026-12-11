@@ -19,16 +19,24 @@ from collections import deque
 #   image:    what Docker downloads the first time. None: it runs the app server's own
 #             image, which the lab builds.
 #   needs:    a block it can't work without. It only runs while that one is on the board.
+#   fresh:    a volume in lab.compose.yaml that the block must find empty each time it
+#             starts. The conductor deletes it before the block starts and after it stops.
 BLOCKS = {
     "cache": {"services": ["cache"], "env": {"CACHE_ENABLED": "true"}, "name": "the cache", "image": "redis:8"},
     # Each click leaves a note in the queue, and the counter adds the notes up in the database.
     "queue": {"services": ["queue"], "env": {"CLICKS_ENABLED": "true"}, "name": "the click queue", "image": "redis:8"},
     "worker": {"services": ["worker"], "env": {}, "name": "the click counter", "image": None, "needs": "queue"},
+    # A second Postgres that follows the first (db/node/start.sh). While it is on the
+    # board the app servers ask it first when they look a link up. It starts by copying
+    # everything, from an empty folder: a copy that was away for a while may have missed
+    # more changes than the database still keeps for it, and could never catch up.
+    "replica": {"services": ["db-copy"], "env": {"READ_REPLICA_ENABLED": "true"}, "name": "the database copy",
+                "image": "postgres:17", "fresh": "links-copy"},
 }
 
 # Every switch the app servers have, and its value when nothing on the board changes it.
 APP_ENV = {"CACHE_ENABLED": "false", "CACHE_FALLBACK": "false", "CLICKS_ENABLED": "false",
-           "RATE_LIMIT_ENABLED": "false"}
+           "RATE_LIMIT_ENABLED": "false", "READ_REPLICA_ENABLED": "false"}
 
 # A choice on the board that is one of the app's switches.
 #   env:    the switch, and its value for each choice.
@@ -243,6 +251,40 @@ class ClicksCounted(Sampled):
         return {"total": n1, "counted": round(max(0, n1 - n0) / (t1 - t0), 1) if t1 > t0 else None}
 
 
+class Standby(Sampled):
+    """The database copy's own numbers, asked of the copy itself: whether it is following
+    the database right now, and how many lookups a second it answers.
+
+    A standby holds one connection to its primary, and the changes arrive over it. While
+    that connection is up, Postgres lists it in pg_stat_wal_receiver as "streaming". The
+    lookups are its counter of finished transactions, like the database's own. Asked
+    through the "postgres" database, so that asking adds nothing to the count."""
+
+    def __init__(self, container):
+        super().__init__()
+        self.container = container
+
+    def read(self, run, containers):
+        if not containers.running(self.container):
+            return None
+        ok, out = run("docker", "exec", "-i", self.container, "psql", "-U", "app", "-d", "postgres", "-At", "-q",
+                      "-c", "SELECT coalesce((SELECT status FROM pg_stat_wal_receiver), 'alone'), "
+                            "xact_commit + xact_rollback FROM pg_stat_database WHERE datname = 'shortener'",
+                      timeout=5)
+        status, _, done = out.strip().partition("|")
+        return (status == "streaming", int(done)) if ok and done.isdigit() else None
+
+    def now(self):
+        w = self.window()
+        if not w:
+            return {"following": None, "perSecond": None}
+        (t0, _, n0), (t1, following, n1) = w
+        # Less one a second: the health check (pg_isready in lab.compose.yaml), as for the database.
+        return {"following": following,
+                "perSecond": round(max(0.0, (n1 - n0) / (t1 - t0) - 1), 1) if t1 > t0 else None}
+
+
 def probes():
     """One measurement per block that has its own numbers."""
-    return {"cache": RedisCounters("lab-cache"), "queue": ClickQueue("lab-queue"), "worker": ClicksCounted()}
+    return {"cache": RedisCounters("lab-cache"), "queue": ClickQueue("lab-queue"), "worker": ClicksCounted(),
+            "replica": Standby("lab-db-copy")}

@@ -8,7 +8,7 @@
   const Lab = (window.Lab = window.Lab || {});
 
   // What runs for real so far. Other blocks and choices appear as missions reach them.
-  Lab.REAL = ['client', 'lb', 'app', 'cache', 'db', 'queue', 'worker'];
+  Lab.REAL = ['client', 'lb', 'app', 'cache', 'db', 'replica', 'queue', 'worker'];
   Lab.REAL_SETTINGS = ['client.reads', 'client.flood', 'app.n', 'app.fallback', 'app.limiter'];
   Lab.CAL = { codes: 100000 };
   // This computer's numbers, measured by the conductor the first time the lab starts.
@@ -93,6 +93,7 @@
       counter: 'db', primary: 'db', standby: null, primaryOk: true, repl: false, inSync: false, syncHang: false,
       sharded: false, k: 1, moving: false, watching: false, redirects: 0, queued: 0, counted: 0, commits: 0,
       dropped: 0, backlog: 0, counting: false, queueState: 'none', workerState: 'none', workerDownFor: 0,
+      dbDownFor: 0, copyState: 'none', copyBooting: false, following: false,
       notes: [], flows: {}, live: true,
     };
   }
@@ -106,9 +107,7 @@
     D.appBusy = st.servers.map((s) => s.busy);
     D.appUp = st.servers.map((s) => s.state !== 'crashed');
     D.lbState = st.lb.state;
-    D.dbState = st.db.state;
     D.up.lb = st.lb.state !== 'down';
-    D.up.db = st.db.state !== 'down';
 
     const up = (i) => D.appState[i] === 'up';
     const viaLb = has('lb') && st.lb.state === 'up' && st.door === 'lb:80';
@@ -139,8 +138,8 @@
     // the lab confirms it. The lab may be busy first (a rolling restart, say). If it has
     // nothing left to do and the block still is not as asked, the step failed, and the
     // board shows the truth again.
-    const block = (name) => {
-      const b = Object.assign({}, (st.blocks || {})[name]);
+    const block = (name, from) => {
+      const b = Object.assign({}, from || (st.blocks || {})[name]);
       const really = b.state, asked = live.asked[name];
       if (asked) {
         const waited = Date.now() - asked.at;
@@ -153,6 +152,22 @@
       b.downFor = downAt[name] ? st.t - downAt[name] : 0;
       return b;
     };
+    // The database, which you can crash, and its copy. The copy is in use once every app
+    // server has restarted to ask it first. It follows the database while the two are
+    // connected: Postgres on the copy says so itself.
+    const db = block('db', st.db), copy = block('replica');
+    D.dbState = db.state;
+    D.up.db = db.state !== 'down';
+    D.readyAt.db = db.state === 'starting' ? st.t + 5 : 0;
+    D.up.replica = true;
+    D.primary = 'db';
+    M.dbDownFor = db.downFor;
+    M.repl = has('replica');
+    M.copyState = !has('replica') ? 'none' : copy.state === 'up' && copy.inUse ? 'up' : 'starting';
+    M.copyBooting = has('replica') && copy.state !== 'up';   // the copy itself is starting, not the servers
+    M.following = has('replica') && copy.state === 'up' && copy.following === true;
+    M.tx.replica = has('replica') && copy.state === 'up' ? copy.perSecond || 0 : 0;
+
     const cache = block('cache');
     D.up.cache = cache.state !== 'down';
     // Whether every app server has the "ask the database instead" choice yet.
@@ -205,7 +220,8 @@
       if (has('lb')) M.flows['lb>app'] = { r: atApp ? tr.reads || 0 : M.readOk, w: (atApp ? tr.writes || 0 : M.writeOk) + M.floodAtApp, x: 0, bad: errs > 0.5 && !reached.length };
       // Only the fake links that were saved go on to the database. The ones turned away stop at the app servers.
       const saves = M.writeOk + M.floodStored;
-      M.flows['app>db'] = { r: Math.max(0, M.tx.db - saves), w: saves, x: 0, bad: st.db.state !== 'up' };
+      M.flows['app>db'] = { r: Math.max(0, M.tx.db - saves), w: saves, x: 0, bad: db.state !== 'up' };
+      if (has('replica') && copy.state === 'up') M.flows['app>replica'] = { r: M.tx.replica, w: 0, x: 0, bad: false };
       if (has('cache') && cache.state === 'up') M.flows['app>cache'] = { r: cache.lookups || 0, w: 0, x: 0, bad: false };
       // Switched off with no other plan: the lookups that fail are the ones that went looking for it.
       else if (M.cacheState === 'down' && M.readErr > 0.5) M.flows['app>cache'] = { r: M.readErr, w: 0, x: 0, bad: true };
@@ -217,6 +233,9 @@
       M.flows['queue>worker'] = { r: 0, w: 0, x: M.counted, bad: false };
       M.flows['worker>db'] = { r: 0, w: 0, x: M.counted, bad: false };
     }
+
+    // Every change the database makes goes on to its copy, new links among them.
+    if (M.following && db.state === 'up') M.flows['db>replica'] = { r: 0, w: M.writeOk + M.floodStored, x: 0, bad: false };
 
     // Plain words about what is going on, when something is worth a note.
     if (st.rolling) M.notes.push(`App server ${st.rolling} is restarting to pick up your change. ${viaLb && reached.length ? 'The load balancer sends its visitors to the other servers meanwhile.' : 'Until it is back, nobody else can answer its visitors.'}`);
@@ -231,6 +250,14 @@
       else if (live === true && M.cacheDownFor > 5 && errs <= 0.05 * M.reads) M.notes.push('The cache is off. The app servers ask the database for every link instead.');
       else if (live === false && !S.cfg.app.fallback) M.notes.push('The cache is off, and the app servers have no other plan. Visitors get an error, though every link is still safe in the database.');
     }
+    // Only once the lab has reported the database down for a few seconds, like the cache.
+    if (M.on && M.dbDownFor > 3) {
+      if (M.copyState === 'up') M.notes.push('The database has crashed. Its copy answers the lookups the cache can\'t. But nobody can save a new link: the copy only copies, and nothing has put it in charge.');
+      else if (has('cache') && M.readOk > 0.5 * M.reads) M.notes.push('The database has crashed. The cache still answers the links it remembers. Every other click gets an error, and nobody can save a new link.');
+      else M.notes.push('The database has crashed. Nobody can save a new link, and clicks get an error.');
+    }
+    if (M.copyBooting) M.notes.push(D.up.db ? 'The database copy starts by copying everything the database has.' : 'The database copy starts by copying the database, and the database is down. It waits.');
+    else if (M.copyState === 'starting') M.notes.push('The copy has everything. The app servers are restarting one at a time to ask it first.');
     // The limit keeps its counts in the cache. With no cache to keep them in, the app servers let everyone through.
     if (S.cfg.app.limiter && !has('cache')) M.notes.push('The limit on new links keeps its counts in the cache, and there is no cache on the board. So nothing is limited.');
     else if (M.limiterLive && M.cacheDownFor > 0 && M.flood > 0) M.notes.push('The limit on new links keeps its counts in the cache, and the cache is off. The app servers let everyone through instead of turning everyone away.');
@@ -254,6 +281,7 @@
     if (SWITCHES.includes(type)) {
       return D.up[type] ? [{ id: 'stop', label: 'Switch it off', tone: 'break' }] : [{ id: 'start', label: 'Switch it back on', tone: 'fix' }];
     }
+    if (type === 'db') return D.up.db ? [{ id: 'kill', label: 'Crash it', tone: 'break' }] : [{ id: 'start', label: 'Start it again', tone: 'fix' }];
     if (type !== 'app') return [];
     const n = S.cfg.app.n, states = D.appState.slice(0, n);
     const out = [{ id: 'kill', label: 'Crash one server', tone: 'break', off: !states.some((s) => s === 'up') }];
@@ -265,6 +293,13 @@
       post('/api/action', { block: type, action: id });
       live.asked[type] = { state: id === 'stop' ? 'down' : 'starting', at: Date.now() };
       D.up[type] = id !== 'stop';
+      return true;
+    }
+    if (type === 'db' && ['kill', 'start'].includes(id)) {
+      post('/api/action', { block: 'db', action: id });
+      live.asked.db = { state: id === 'kill' ? 'down' : 'starting', at: Date.now() };
+      D.up.db = id !== 'kill';
+      D.dbState = live.asked.db.state;
       return true;
     }
     if (type !== 'app' || !['kill', 'start'].includes(id)) return false;
@@ -288,6 +323,7 @@
       case 'client': return S.cfg.client.flood ? 'k6, in the container lab-visitors. The spammer is a second k6, in lab-spammer' : 'k6, in the container lab-visitors';
       case 'lb': return 'nginx, in the container lab-lb';
       case 'db': return 'Postgres 17, in the container lab-db';
+      case 'replica': return 'Postgres 17, in the container lab-db-copy';
       case 'cache': return 'Redis 8, in the container lab-cache';
       case 'queue': return 'Redis 8, in the container lab-queue';
       case 'worker': return 'Ruby, in the container lab-worker';

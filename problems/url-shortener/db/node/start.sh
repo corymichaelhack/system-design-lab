@@ -45,10 +45,14 @@ wait_for_primary() {
 }
 
 # A full copy of the primary. -X stream also copies the WAL written during the
-# copy, so it is consistent.
+# copy, so it is consistent. The copy starts at a checkpoint (the moment the
+# primary has all its changes in its data files). --checkpoint=fast makes the
+# primary do one now; without it pg_basebackup waits for the next one, which on a
+# busy primary is spread over minutes.
 copy() {
   log "copying $primary with pg_basebackup"
-  PGPASSWORD="$REPLICATION_PASSWORD" pg_basebackup -h "$primary" -U replicator -D "$PGDATA" -X stream
+  PGPASSWORD="$REPLICATION_PASSWORD" pg_basebackup -h "$primary" -U replicator -D "$PGDATA" -X stream \
+    --checkpoint=fast
   chmod 700 "$PGDATA" # Postgres refuses to start if others can read its data
 }
 

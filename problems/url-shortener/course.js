@@ -78,8 +78,8 @@
         verdict: (v) => (v < 0.5 ? ['good', 'none'] : ['bad', 'visitors see error pages']),
       },
       dbwork: {
-        label: 'Database lookups a second', value: (x) => x.M.tx.db, show: num,
-        help: 'How many questions the database answered every second, counted by Postgres itself.',
+        label: 'Database lookups a second', value: (x) => x.M.tx.db + x.M.tx.replica, show: num,
+        help: 'How many questions the database answered every second, counted by Postgres itself. With a database copy on the board, it is the two of them together.',
         verdict: () => ['', ''],
       },
       memory: {
@@ -99,6 +99,16 @@
         help: 'Clicks the click counter has added up in the database since this mission started. The database gives the total itself.',
         verdict: (v, x) => (x.M.workerState === 'none' ? ['', 'no counter yet'] : x.M.workerState === 'down' ? ['', 'the counter is off']
           : x.M.counted > 0 ? ['good', `${num(x.M.counted)} a second`] : ['', x.M.workerState === 'starting' ? 'the counter is starting' : 'nothing to count']),
+      },
+      clickfail: {
+        label: 'Clicks failing a second', value: (x) => (x.M.on ? x.M.readErr : null), show: num,
+        help: 'Visitors who clicked a short link and got an error page instead of the page they wanted. Counted at the front door, every second.',
+        verdict: (v, x) => (!x.M.on ? ['', 'paused'] : v < 0.5 ? ['good', 'none'] : x.M.dbDownFor > 0 && x.has('cache') ? ['bad', 'links not in the cache'] : ['bad', 'visitors see error pages']),
+      },
+      newfail: {
+        label: 'New links failing a second', value: (x) => (x.M.on ? x.M.writeErr : null), show: num,
+        help: 'Visitors who tried to create a short link and got an error instead. Counted at the front door, every second.',
+        verdict: (v, x) => (!x.M.on ? ['', 'paused'] : v < 0.5 ? ['good', 'none'] : x.M.writeOk < 1 ? ['bad', 'every one fails'] : ['warn', 'some fail']),
       },
       junk: {
         label: 'Fake links saved', value: (x) => x.D.tot.junk, show: num,
@@ -122,6 +132,8 @@
       'cache:start': ['Switch it back on', 'The cache starts again with nothing in it. Watch it fill up.'],
       'worker:stop': ['Switch it off', 'Watch the clicks waiting. Visitors should notice nothing.'],
       'worker:start': ['Switch it back on', 'It works through everything that waited, many clicks at a time.'],
+      'db:kill': ['Crash it', 'Watch the numbers under the board. Which visitors still get what they came for?'],
+      'db:start': ['Start it again', 'The database checks its files and starts again. That takes a second or two, and the app servers find it by themselves.'],
     },
 
     missions: [
@@ -452,11 +464,82 @@
         },
         start: (K) => mk(COUNTED, { client: visitors(rate.normal(K)), app: { n: 3, fallback: true } }),
       },
+      {
+        id: 'copy', level: 2, short: 'Keep a copy',
+        title: 'What if the database dies?',
+        intro: [
+          `You have spare app servers, and a plan for the day the cache stops. Now look at the board again. Every link anyone ever made lives in <b>one</b> database, and there is no spare.`,
+          `A part that everything else stops without is called a <b>single point of failure</b>. Let's see what your visitors get when this one dies. You can't lose anything for real: the lab kills the database's program, and its files stay safe on your disk.`,
+        ],
+        tasks: [
+          { text: `Click the <b>Database</b> and press <b>Crash it</b>. Watch the numbers under the board`, target: 'db', ctl: 'act.kill', hold: 4,
+            hint: `Click the Database block on the board. The button is in the panel under the board. The numbers show what visitors get, so visitors have to be arriving: press Send visitors if they are paused.`,
+            // Five seconds in, the front door's numbers are about the outage and nothing before it.
+            test: (x) => x.M.on && x.M.dbDownFor > 5 && x.M.writeOk < 1 },
+          { text: `The cache still answers the links it remembers. Everything else fails. Press <b>Start it again</b>`, target: 'db', ctl: 'act.start', hold: 2,
+            hint: `Click the Database and press "Start it again". Visitors have to be arriving for the lab to see that new links work again.`,
+            test: (x) => x.M.on && x.D.dbState === 'up' && x.M.dbDownFor === 0 && x.M.writeOk > 0.9 * x.M.writes && x.M.readErr < 1 },
+          { text: `Add the <b>Database copy</b> to the board`, target: 'tray:replica', hold: 2,
+            hint: `Drag it from "Add to your design" onto the board, or just click it. The lab starts a second database, and it begins by copying everything the first one has. Then your app servers restart one at a time, so that they ask the copy first when they look a link up.`,
+            test: (x) => x.M.copyState === 'up' && x.M.following },
+          { text: `Crash the <b>Database</b> again, and watch the clicks this time`, target: 'db', ctl: 'act.kill', hold: 6,
+            hint: `Click the Database and press "Crash it". The copy is a block of its own, and it keeps running.`,
+            test: (x) => x.M.on && x.M.dbDownFor > 5 && x.M.copyState === 'up' && x.M.readErr < 1 && x.M.readOk > 0.97 * x.M.reads && x.M.writeOk < 1 },
+          { text: `Every click works, but nobody can create a link. Start the <b>Database</b> again and watch the counter catch up`, target: 'db', ctl: 'act.start', hold: 3,
+            hint: `Click the Database and press "Start it again". The clicks made while it was down are waiting in the click queue.`,
+            test: (x) => x.M.on && x.D.dbState === 'up' && x.M.dbDownFor === 0 && x.M.following && x.M.writeOk > 0.9 * x.M.writes && x.M.workerState === 'up' && caughtUp(x) },
+        ],
+        adds: ['replica'], unlock: ['db:kill'],
+        gauges: ['clickfail', 'newfail', 'waiting'],
+        // The two outages side by side: how many clicks got an error, what share of all clicks
+        // that was, and how many new links failed. Then the clicks that waited, and how long
+        // the counter took to get through them. Each rate is the middle of its readings.
+        remember: (R, x) => {
+          const keep = (name, v) => { if (v != null) R[name] = (R[name] || []).concat(v).slice(-600); return middle(R[name]); };
+          const down = x.M.dbDownFor > 5;   // by now the front door's numbers are about the outage alone
+          if (x.M.on && down && x.M.copyState === 'none') {
+            R.aloneErr = keep('e0', x.M.readErr);
+            R.aloneShare = keep('s0', 100 * share(x.M.readErr, x.M.readOk + x.M.readErr));   // of the clicks that got any reply
+          } else if (x.M.on && down && x.M.copyState === 'up') {
+            R.copyErr = Math.max(R.copyErr || 0, x.M.readErr);
+            R.copyReads = keep('c1', x.M.tx.replica);
+            R.newErr = keep('w1', x.M.writeErr);
+          }
+          // The clicks that waited, with the copy on the board, and the catching up after.
+          if (x.M.copyState === 'up' && x.M.dbDownFor > 0) {
+            R.waited = Math.max(R.waited || 0, x.M.backlog);
+            R.backAt = null; R.caughtIn = null;
+          } else if (R.waited && R.caughtIn == null && x.M.copyState === 'up') {
+            if (R.backAt == null) R.backAt = x.D.t;
+            if (x.D.dbState === 'up' && x.M.workerState === 'up' && caughtUp(x)) R.caughtIn = x.D.t - R.backAt;
+          }
+        },
+        done: {
+          learned: [
+            `Without the copy, the cache saved most of your clicks: it answered every link it remembered. The rest got an error, and so did every new link. But a cache forgets. Here it keeps a link for an hour, so the longer the database stays down, the more clicks fail.`,
+            `The copy follows the database: every change is sent on to it, a moment after it happens. That is <b>replication</b>. So when the database died, the copy had the links too, your app servers asked it instead, and clicks kept working. "A moment after" has a price: a link saved in the very last instant before a crash may not have reached the copy. And a real team keeps the copy on another computer, so that one dead disk does not lose the links. Here both are on your one disk.`,
+            `But the copy only copies. It answers lookups and saves nothing new of its own, so that the two can never disagree about what was saved. While the database was down, nobody could create a link. Someone has to put the copy in charge and tell the app servers. Doing that by hand at 3 a.m. is no fun, and it is the next mission.`,
+            `The click counts were never in danger. They waited in the queue you built two missions ago, and the counter caught up when the database was back.`,
+          ],
+          words: [['Replication', 'Sending every change from one database on to another, so the second has a copy, a moment behind.'], ['Primary and standby', 'The primary is the database in charge: it takes every change. A standby follows it, and can answer lookups.'], ['Single point of failure', 'One part that everything else stops without.']],
+          say: `The database is a single point of failure, so I'd add a standby that replicates from the primary. Reads survive losing the primary. Writes need a failover to the standby, and I'd want that automated.`,
+          yours: (K, R) => {
+            const alone = R.aloneErr != null
+              ? `With no copy, about ${num(R.aloneErr)} clicks a second got an error, ${R.aloneShare < 1 ? 'under 1%' : pct(R.aloneShare)} of all clicks: the links the cache did not remember. No new link could be saved. `
+              : '';
+            if (R.copyErr == null) return `${alone}Then you added a copy of the database.`;
+            const clicks = R.copyErr < 1 ? `no click got an error` : `up to ${num(R.copyErr)} clicks a second still got an error`;
+            const reads = R.copyReads >= 1 ? `: the copy answered ${num(R.copyReads)} lookups a second on its own` : '';
+            const back = R.caughtIn == null ? '' : ` About ${R.caughtIn < 1.5 ? 'a second' : `${num(R.caughtIn)} seconds`} after the database was back, the queue was down to its usual length.`;
+            return `${alone}With the copy, ${clicks}${reads}. New links still failed, ${num(R.newErr)} a second, because nothing put the copy in charge. ${num(x100(R.waited || 0))} clicks waited in the queue.${back}`;
+          },
+        },
+        start: (K) => mk(COUNTED, { client: visitors(rate.normal(K)), app: { n: 3, fallback: true, limiter: true } }),
+      },
     ],
 
     // Missions still being rebuilt on the real system. They show in the list, not yet playable.
     soon: [
-      { level: 2, short: 'Keep a copy', title: 'What if the database dies?' },
       { level: 2, short: 'Switch by itself', title: 'It is 3 a.m. Who switches to the copy?' },
       { level: 2, short: 'Split the data', title: "What if one database isn't big enough?" },
       { level: 2, short: 'The big day', title: 'Can it survive the big day?' },
@@ -478,6 +561,7 @@
         ['Clicks at full speed', 'Add the click queue and the click counter, then raise the visitors as far as they go. Does the counter keep up? Watch the clicks waiting.'],
         ['A flood and more servers', 'Start a spammer on the Visitors block, with no limit. Then add app servers. How many does it take before your visitors stop noticing the spam? And what is still wrong then?'],
         ['Lose the cache during a flood', 'Add the cache, switch on the limit on the app servers, and start a spammer. Then switch the cache off. The limit keeps its counts there. What happens to the spam?'],
+        ['Lose the database with no cache', 'Take the cache off the board, add the database copy, and crash the database. Who answers the clicks now? Then try it with no copy either.'],
         ['Lose the cache at a busy time', 'Add the cache, choose "Ask the database instead" on the app servers, and raise the visitors. Then switch the cache off. Can the database carry it alone?'],
       ],
       presets: [
@@ -485,6 +569,7 @@
         ['A load balancer and three servers', () => mk(SCALED, { client: visitors(rate.scale(Lab.K)), app: { n: 3 } })],
         ['Three servers and a cache', () => mk(CACHED, { client: visitors(rate.normal(Lab.K)), app: { n: 3 } })],
         ['A cache and click counting', () => mk(COUNTED, { client: visitors(rate.normal(Lab.K)), app: { n: 3, fallback: true } })],
+        ['A database and its copy', () => mk(COUNTED.concat('replica'), { client: visitors(rate.normal(Lab.K)), app: { n: 3, fallback: true, limiter: true } })],
         ['A spammer, held back by a limit', () => mk(COUNTED, { client: { reads: rate.normal(Lab.K), flood: 1 }, app: { n: 3, fallback: true, limiter: true } })],
       ],
     },

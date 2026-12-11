@@ -13,7 +13,10 @@ x-app: &app
   image: lab-url-shortener/app
   environment:
     DATABASE_URL: postgres://app:app@db:5432/shortener
-    READ_REPLICA_ENABLED: "false"
+    # Where lookups go while the Database copy is on your board: the copy first, and
+    # the database itself when the copy has no answer or can't be reached.
+    READ_REPLICA_ENABLED: ${READ_REPLICA_ENABLED:-false}
+    DATABASE_REPLICA_URL: postgres://app:app@db-copy:5432,db:5432/shortener?target_session_attrs=prefer-standby
     DB_SHARDS: "0"
     PUMA_THREADS: "5"
     DB_POOL: "5"
@@ -67,23 +70,43 @@ x-app: &app
     retries: 3
   restart: "no"
 
+# One Postgres. There are two below: db, and db-copy, which the Database copy block
+# starts. Both start through db/node/start.sh. It reads the leader record
+# (lab/runtime/db/primary, "db" when there is none) to see which of the two is in
+# charge. That one starts as the primary, which takes the writes. The other starts as
+# a standby: it first copies everything the primary has, and then follows every change
+# the primary makes, a moment later.
+x-database: &database
+  image: postgres:17
+  user: postgres               # start.sh copies the primary's files, and Postgres must own them
+  entrypoint: ["/node/start.sh"]
+  environment: &database-env
+    POSTGRES_USER: app
+    POSTGRES_PASSWORD: app
+    POSTGRES_DB: shortener
+    REPLICATION_PASSWORD: replicator   # what the copy logs in with, to follow the primary
+  # Ready = it answers. A new copy is not ready until it has copied everything.
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U app -d shortener"]
+    start_period: 120s
+    start_interval: 1s
+    interval: 1s
+    timeout: 3s
+    retries: 5
+  restart: "no"
+
+# What both databases see of your disk, besides their own files.
+x-database-files:
+  - &tables ./db/init:/docker-entrypoint-initdb.d:ro   # the tables, made on the first start
+  - &node ./db/node:/node:ro                           # start.sh
+  - &leader ../../lab/runtime/db:/runtime:ro           # the leader record
+
 services:
-  db:
-    image: postgres:17
-    container_name: lab-db
-    environment:
-      POSTGRES_USER: app
-      POSTGRES_PASSWORD: app
-      POSTGRES_DB: shortener
-      REPLICATION_PASSWORD: replicator   # used once a database copy joins
-    volumes:
-      - links:/var/lib/postgresql/data
-      - ./db/init:/docker-entrypoint-initdb.d:ro   # the tables, made on the first start
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U app -d shortener"]
-      interval: 1s
-      timeout: 3s
-      retries: 60
+  # The database, and its copy once the Database copy is on your board.
+  db: { <<: *database, container_name: lab-db, environment: { <<: *database-env, NODE_NAME: db },
+        volumes: [*tables, *node, *leader, "links:/var/lib/postgresql/data"] }
+  db-copy: { <<: *database, container_name: lab-db-copy, environment: { <<: *database-env, NODE_NAME: db-copy },
+             volumes: [*tables, *node, *leader, "links-copy:/var/lib/postgresql/data"] }
 
   # The cache: a Redis that keeps answers in memory. Set up as a cache, not a
   # database: a memory cap, the least recently used answers dropped when it is full,
@@ -208,6 +231,18 @@ services:
       - ../../blocks/spammer:/blocks/spammer:ro
     restart: "no"
 
+# The lab's own network. It is closed: nothing on it can reach the internet, and the
+# internet can't reach it. Your browser talks to the conductor, which is outside it.
+# Closed also means a part that is gone fails fast. When you crash the database, the
+# app servers ask Docker where "db" is. On an open network Docker would pass each of
+# those questions on to your computer's own name server, a few hundred a second at
+# most, and the app servers would queue up behind it.
+networks:
+  default:
+    name: lab-url-shortener-inside
+    internal: true
+
 volumes:
   links:   # the database's files: your links survive a restart of the lab
+  links-copy:   # the copy's files. The lab deletes them when the copy leaves your board.
   clicks:  # the click queue's file: clicks that wait survive a restart too

@@ -318,11 +318,15 @@
         const pair = M.repl, role = pair ? (isPrimary ? 'in charge' : 'the copy') : null;
         if (!D.up[t]) return v('down', 'crashed', isPrimary ? 'Nobody can save a new link' : 'Not copying right now', { scribble: ['bad', 'crashed!'] });
         if (D.t < D.readyAt[t]) return v('warn', 'starting', 'Waking up…', { role });
+        if (t === 'replica' && M.copyState === 'starting') return v('warn', 'starting', M.copyBooting ? (D.up.db ? 'Copying all the links' : 'Waiting for the database') : 'The servers are restarting to use it', { role });
+        // The database is down: the copy has nothing to follow, and still answers lookups.
+        // (Short lines: the block sits just above the Database, and must not grow into it.)
+        if (t === 'replica' && !D.up.db) return v('up', 'working', `Answering ${fmt(M.tx.replica)} lookups a second`, { role, scribble: ['', 'on its own now'] });
         if (isPrimary && D.t < D.noPrimaryUntil) return v('warn', 'taking over', 'Getting ready to be in charge', { role });
         if (isPrimary) return v(M.syncHang ? 'warn' : 'up', M.syncHang ? 'waiting' : 'working', M.syncHang ? 'Saves are waiting for a copy that is gone' : `${fmt(M.tx[t])} lookups and saves a second`,
           { role, scribble: t === 'replica' ? ['', 'in charge now!'] : null });
         if (!pair) return v('off', 'not connected', 'Has nothing to copy');
-        return v(D.lag ? 'warn' : 'up', D.lag ? 'behind' : 'working', D.lag ? '5 seconds behind the main database' : M.tx[t] > 1 ? `Copying, and answering ${fmt(M.tx[t])} lookups a second` : 'Copying every change', { role });
+        return v(D.lag ? 'warn' : 'up', D.lag ? 'behind' : 'working', D.lag ? '5 seconds behind the main database' : M.tx[t] > 1 ? `Answering ${fmt(M.tx[t])} lookups a second` : 'Copying every change', { role });
       }
       case 'queue':
         if (!D.up.queue) return v('down', 'crashed', 'Clicks made now are not counted', { scribble: ['bad', 'crashed!'] });
@@ -674,8 +678,10 @@
       for (const s of extra) more.append(control(t, s, false));
       box.append(more);
     }
+    // Something this mission opens at another step, or nothing until a later mission.
+    const here = guided() ? new Set((mission().unlock || []).concat(...mission().tasks.map((k) => k.unlock || []))) : null;
     if (!main.length && !actions.length && !extra.length) box.append(el('p', 'note', !guided() ? 'Nothing to change on this one. It is in the design, or it is not.'
-      : every.length ? 'Nothing to do here at this step. "Your turn" says what comes next.' : 'Nothing to change here yet. Later missions add choices.'));
+      : every.some((a) => here.has(a.w.key)) ? 'Nothing to do here at this step. "Your turn" says what comes next.' : 'Nothing to change here yet. Later missions add choices.'));
     if (!guided() && !b.fixed) box.append(button('link', `Take the ${b.name.toLowerCase()} off the board`, () => removeBlock(t)));
     if (keep) { const f = box.querySelector(`[data-fk="${keep}"]`); if (f && !f.disabled) f.focus(); }
   }
@@ -1017,7 +1023,7 @@
     const st = Lab.live.state, box = $('hood-body');
     if (!st || !$('hood').open || Date.now() - hoodAt < 1500) return;
     hoodAt = Date.now();
-    const what = { 'lab-visitors': 'Visitors (k6)', 'lab-spammer': 'The spammer (k6)', 'lab-door': 'Front door: where the lab measures what visitors see', 'lab-lb': 'Load balancer (nginx)', 'lab-db': 'Database (Postgres)', 'lab-cache': 'Cache (Redis)',
+    const what = { 'lab-visitors': 'Visitors (k6)', 'lab-spammer': 'The spammer (k6)', 'lab-door': 'Front door: where the lab measures what visitors see', 'lab-lb': 'Load balancer (nginx)', 'lab-db': 'Database (Postgres)', 'lab-db-copy': 'Database copy (Postgres)', 'lab-cache': 'Cache (Redis)',
       'lab-queue': 'Click queue (Redis)', 'lab-worker': 'Click counter (Ruby)' };
     const table = el('table', 'hood');
     const head = table.createTHead().insertRow();
@@ -1086,7 +1092,7 @@
     wasReady = ready;
     updateSetup();
     M = Lab.step(S, D, DT);
-    const sig = D.appState.join() + '|' + M.cacheState + '|' + M.workerState;   // what a panel's buttons depend on
+    const sig = D.appState.join() + '|' + M.cacheState + '|' + M.workerState + '|' + D.up.db;   // what a panel's buttons depend on
     // The lab stopped the spammer by itself and cleared out its fake links. Show the choice as it now is.
     if (M.floodStopped && S.cfg.client.flood) {
       setCfg('client', 'flood', 0, true);

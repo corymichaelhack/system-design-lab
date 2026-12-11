@@ -389,6 +389,7 @@ class Lab:
         # A request stays open until the DELETE has really run.
         self.fresh_asked = 0
         self.fresh_done = 0
+        self.counted = False        # count_saved has asked the database (it may be down when the conductor starts)
         self.target = None          # where the front door sends visitors
         self.busy = None            # what the lab is doing right now, in words
         self.events = deque(maxlen=40)
@@ -428,8 +429,12 @@ class Lab:
         and the blocks you switched off. After ./stop, or after your computer restarts,
         nothing is running, and the lab starts small with no visitors, as on a first start."""
         try:
-            status, db = DOCKER.get("/containers/lab-db/json", timeout=5)
-            if status != 200 or not db["State"]["Running"]:
+            # The database or the front door: you may have crashed the database yourself.
+            for name in ("lab-db", "lab-door"):
+                status, info = DOCKER.get(f"/containers/{name}/json", timeout=5)
+                if status == 200 and info["State"]["Running"]:
+                    break
+            else:
                 return
             saved = json.loads(BOARD_FILE.read_text())
             want = saved["want"]
@@ -440,7 +445,7 @@ class Lab:
                 raise ValueError("not a board this lab can run")
             cfg = EXTRA.read_cfg(want.get("cfg"))
             crashed = {i for i in saved["crashed"] if type(i) is int and 1 <= i <= servers}
-            off = {b for b in saved["off"] if b in EXTRA.BLOCKS and b in blocks}
+            off = {b for b in saved["off"] if b == "db" or (b in EXTRA.BLOCKS and b in blocks)}
             running = None
             status, v = DOCKER.get("/containers/lab-visitors/json", timeout=5)
             if status == 200 and v["State"]["Running"]:
@@ -468,6 +473,7 @@ class Lab:
     def count_saved(self):
         """Asks the database what each sender had already saved, once, as the conductor
         starts: its own count begins at zero, and the links of an earlier run are still there."""
+        ok = True
         for key, s in EXTRA.SENDERS.items():
             if not s.get("saved"):
                 continue
@@ -475,6 +481,9 @@ class Lab:
             out = psql(s["saved"], timeout=120)
             if out and out.strip().isdigit():
                 self.kept[key], self.saved_base[key] = int(out.strip()), base
+            else:
+                ok = False
+        self.counted = ok
 
     def compose(self, *args, timeout=600, rate=None, more=None):
         env = {**self.env, "SERVER_CPU_QUOTA": str(self.machine.get("quota", 10000)),
@@ -508,25 +517,38 @@ class Lab:
                     raise RuntimeError("The app server would not build.\n\n" + out[-800:])
             self.step("parts", "done")
 
+            # A database you crashed before the conductor restarted stays down: starting it
+            # here would quietly undo what you did. That works when nothing below needs it:
+            # the links were read on an earlier start, and so was this computer's measurement.
+            # Otherwise the lab can't get ready without it, and it starts.
+            self.containers.refresh()
+            crashed = "db" in self.off and not self.containers.running("lab-db") \
+                and (RUNTIME / "codes.json").exists() and self.measured() is not None
+            if "db" in self.off and not crashed:
+                with self.lock:
+                    self.off.discard("db")
+                    self.keep()
             self.step("database", "doing")
-            ok, out = self.compose("up", "-d", "--wait", "db", timeout=180)
-            if not ok:
-                raise RuntimeError("The database would not start.\n\n" + out[-600:])
+            if not crashed:
+                ok, out = self.compose("up", "-d", "--wait", "db", timeout=180)
+                if not ok:
+                    raise RuntimeError("The database would not start.\n\n" + out[-600:])
             self.refresh_parts()
-            self.step("database", "done")
+            self.step("database", "done", "You crashed it. It stays down until you start it again." if crashed else "")
 
             self.step("links", "doing")
-            have = int((psql("SELECT count(*) FROM urls") or "0").strip() or 0)
-            if have < LINKS:
-                ok, out = self.compose("run", "--rm", "--no-deps", "-T", "app-1", "bundle", "exec", "ruby",
-                                       "bin/seed.rb", str(LINKS - have), timeout=600)
-                if not ok:
-                    raise RuntimeError("Could not add the links.\n\n" + out[-600:])
-            codes = psql(f"SELECT json_agg(code) FROM (SELECT code FROM urls ORDER BY id LIMIT {LINKS}) s")
-            if not codes or not codes.startswith("["):
-                raise RuntimeError("Could not read the links back from the database.")
-            (RUNTIME / "codes.json").write_text(codes)
-            self.count_saved()
+            if not crashed:
+                have = int((psql("SELECT count(*) FROM urls") or "0").strip() or 0)
+                if have < LINKS:
+                    ok, out = self.compose("run", "--rm", "--no-deps", "-T", "app-1", "bundle", "exec", "ruby",
+                                           "bin/seed.rb", str(LINKS - have), timeout=600)
+                    if not ok:
+                        raise RuntimeError("Could not add the links.\n\n" + out[-600:])
+                codes = psql(f"SELECT json_agg(code) FROM (SELECT code FROM urls ORDER BY id LIMIT {LINKS}) s")
+                if not codes or not codes.startswith("["):
+                    raise RuntimeError("Could not read the links back from the database.")
+                (RUNTIME / "codes.json").write_text(codes)
+                self.count_saved()   # with the database down, apply asks once it is back
             self.step("links", "done")
 
             self.step("measure", "doing")
@@ -575,17 +597,26 @@ class Lab:
         share = max(0.25, min(1.0, math.floor(cpus * 0.17 * 4) / 4))
         self.machine.update(serverCpus=share, quota=int(share * 10000))
 
-    def measure(self):
-        """Finds how many visitors one server can take on this computer, and how many visitors
-        this computer can send in all: the visitors, the doors and the database use CPU too."""
+    def measured(self):
+        """The measurement an earlier start wrote down, if it is of this computer and this
+        app server. None when there is none: then the lab measures again."""
         image = (DOCKER.get(f"/images/{IMAGES['app-1']}/json")[1] or {}).get("Id")
         try:
             saved = json.loads(MACHINE_FILE.read_text())
             if saved.get("cpus") == self.machine["cpus"] and saved.get("image") == image and saved.get("one"):
-                self.machine.update(saved)
-                return
+                return saved
         except (OSError, ValueError):
             pass
+        return None
+
+    def measure(self):
+        """Finds how many visitors one server can take on this computer, and how many visitors
+        this computer can send in all: the visitors, the doors and the database use CPU too."""
+        image = (DOCKER.get(f"/images/{IMAGES['app-1']}/json")[1] or {}).get("Id")
+        saved = self.measured()
+        if saved:
+            self.machine.update(saved)
+            return
         for svc in ("app-1", "door"):
             ok, out = self.compose("up", "-d", "--no-deps", "--wait", svc, timeout=180)
             if not ok:
@@ -732,8 +763,18 @@ class Lab:
                 self.compose("rm", "-sf", s["service"], timeout=60)
                 self.sending.pop(key, None)
                 self.event(f"Stopped {s['name']}", f"docker compose rm -sf {s['service']}")
+        # The database runs unless you crashed it. A fresh start puts it back.
+        if "db" not in self.off and not self.containers.running("lab-db"):
+            self.busy = "Starting the database"
+            ok, out = self.compose("up", "-d", "--no-deps", "--wait", "db", timeout=180)
+            self.event("Started the database" if ok else f"Could not start the database: {out[-200:]}",
+                       "docker compose up -d db")
+            self.containers.refresh()
+            done = ok
+        if not self.counted and self.containers.running("lab-db"):
+            self.count_saved()   # the database was down when the conductor started
         if fresh and self.containers.running("lab-db"):
-            done = self.tidy_links(asked)   # while the database is down the request stays open
+            done = self.tidy_links(asked) and done   # while the database is down the request stays open
         with self.lock:   # a fresh start may arrive at any moment and clears both
             before = (set(self.crashed), set(self.off))
             self.crashed = {i for i in self.crashed if i <= n}
@@ -745,15 +786,38 @@ class Lab:
         extra = {svc: b["name"] for name, b in EXTRA.BLOCKS.items() for svc in b["services"]}
         wanted = {svc for name in blocks & set(EXTRA.BLOCKS) for svc in EXTRA.BLOCKS[name]["services"]}
         missing = set()   # blocks whose container would not start: the app servers aren't told about them
+        def ready(svc):
+            info = self.containers.get(f"lab-{svc}")
+            return info["state"] == "running" and info["health"] in ("healthy", None)
+
         for name in sorted(blocks & set(EXTRA.BLOCKS) - self.off):
-            for svc in EXTRA.BLOCKS[name]["services"]:
-                if self.containers.running(f"lab-{svc}"):
+            b = EXTRA.BLOCKS[name]
+            # A block that starts from nothing, with no container running: empty its volume
+            # first. One that runs and is not ready yet is still copying. It is left to
+            # finish, however long that takes: emptying it would start the copy all over.
+            if b.get("fresh") and not any(self.containers.running(f"lab-{svc}") for svc in b["services"]):
+                if not self.containers.running("lab-db"):
+                    # It starts by copying the database, and there is nothing to copy from.
+                    self.event(f"{b['name'].capitalize()} waits for the database: it starts by copying it")
+                    missing.add(name)
+                    done = False
                     continue
+                self.empty(name)
+            for svc in b["services"]:
+                if ready(svc):
+                    continue
+                # Not running, or running and not ready yet: `up --wait` starts it if needed,
+                # and waits until its health check passes either way.
+                was = self.containers.running(f"lab-{svc}")
                 self.busy = f"Starting {extra[svc]}"
                 ok, out = self.compose("up", "-d", "--no-deps", "--wait", svc, timeout=120)
-                self.event(f"Started {extra[svc]}" if ok else f"Could not start {extra[svc]}: {out[-200:]}",
-                           f"docker compose up -d {svc}")
-                if not ok:
+                if ok:
+                    self.event(f"{extra[svc].capitalize()} is ready" if was else f"Started {extra[svc]}",
+                               f"docker compose up -d {svc}")
+                else:
+                    # The app servers are not told about a block until it is ready.
+                    self.event(f"{extra[svc].capitalize()} is not ready yet" if was
+                               else f"Could not start {extra[svc]}: {out[-200:]}", f"docker compose up -d {svc}")
                     missing.add(name)
                     done = False
         # A block you switched off is not missing: the app servers still expect it,
@@ -774,6 +838,11 @@ class Lab:
                 if self.containers.running(f"lab-{svc}"):
                     self.compose("stop", "-t", "2", svc, timeout=60)
                     self.event(f"Stopped {extra[svc]}", f"docker compose stop {svc}")
+            for name, b in EXTRA.BLOCKS.items():
+                # Its files go too: the next time it starts, it starts from nothing.
+                if b.get("fresh") and name not in blocks and \
+                        any(self.containers.get(f"lab-{svc}")["state"] != "missing" for svc in b["services"]):
+                    self.empty(name)
         else:
             done = False   # a server still uses a block that is leaving the board: keep the block for now
         if "lb" in blocks and not self.containers.running("lab-lb"):
@@ -829,6 +898,14 @@ class Lab:
                            f"{s['env']}={rate} docker compose up -d {svc}")
                 done = done and ok
         return done
+
+    def empty(self, name):
+        """Removes a block's containers and the volume it must find empty when it starts
+        (fresh, in lab.blocks.py). Both names come from that file, never from a request."""
+        b = EXTRA.BLOCKS[name]
+        self.compose("rm", "-sf", *b["services"], timeout=60)
+        run("docker", "volume", "rm", "-f", f"{PROJECT}_{b['fresh']}", timeout=60)
+        self.containers.refresh()
 
     def tidy_links(self, asked):
         """A fresh start also clears out every link made before it, except the lab's own:
@@ -932,6 +1009,27 @@ class Lab:
                 self.busy = "Starting " + words(names)
                 self.compose("up", "-d", "--no-deps", *names, timeout=180)
                 self.event(f"Started {words(names)} again", "docker compose up -d " + " ".join(names))
+        elif block == "db" and action == "kill":
+            if not self.containers.running("lab-db"):
+                return
+            ok, out = run("docker", "kill", "lab-db", timeout=30)
+            if ok:
+                # Kept down until you start it: the lab would otherwise put it straight back.
+                record(lambda: self.off.add("db"))
+            self.event("Crashed the database" if ok else f"Could not crash the database: {out[-200:]}",
+                       "docker kill lab-db")
+        elif block == "db" and action == "start":
+            with self.lock:
+                self.off.discard("db")
+                self.keep()
+            if not self.containers.running("lab-db"):
+                self.busy = "Starting the database"
+                ok, out = self.compose("up", "-d", "--no-deps", "--wait", "db", timeout=180)
+                self.event("Started the database again" if ok else f"Could not start the database: {out[-200:]}",
+                           "docker compose up -d db")
+            # Go over the design again: a block that waited for the database can start now.
+            with self.lock:
+                self.want.pop("_applied", None)
         elif (block, action) in EXTRA.ACTIONS and block in blocks:
             b = EXTRA.BLOCKS[block]
             services = b["services"]
@@ -992,7 +1090,7 @@ class Lab:
             self.changed.notify_all()
 
     def add_action(self, block, action):
-        if (block, action) not in {("app", "kill"), ("app", "start")} | EXTRA.ACTIONS:
+        if (block, action) not in {("app", "kill"), ("app", "start"), ("db", "kill"), ("db", "start")} | EXTRA.ACTIONS:
             raise ValueError("unknown action")
         with self.lock:
             self.actions.append((block, action))
@@ -1087,6 +1185,7 @@ class Lab:
 
     def start(self):
         RUNTIME.mkdir(parents=True, exist_ok=True)
+        (RUNTIME / "db").mkdir(exist_ok=True)   # where the leader record goes (lab.compose.yaml)
         if not DOOR_TARGET.exists():
             DOOR_TARGET.write_text("server app-1:8000 resolve;\n")
         self.target = DOOR_TARGET.read_text().strip()

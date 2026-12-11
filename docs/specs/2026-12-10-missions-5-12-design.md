@@ -44,7 +44,7 @@ choices: `fallback`, `limiter`, `flood`, `shards`. The conductor checks each one
 | 6 | Lose the cache | none | Switches the cache off, sees errors, picks "Ask the database instead" | Errors at the front door |
 | 7 | Count every click | `lab-queue` (Redis), `lab-worker` | Adds both, switches the counter off and on | Clicks waiting (the stream), clicks counted (Postgres) |
 | 8 | Stop the spam | `lab-spammer` (k6) | Starts a spammer, switches on the limit | Fake links saved and turned away, at the front door |
-| 9 | Keep a copy | `lab-db-copy` (Postgres standby) | Adds the copy, crashes the database, starts it again | New links failing, clicks still working |
+| 9 | Keep a copy | `lab-db-copy` (Postgres standby) | Crashes the database and starts it again, adds the copy, then crashes and starts it once more | Clicks failing and new links failing, each a second |
 | 10 | Switch by itself | `lab-watchdog` | Adds the watchdog, crashes the database, fixes nothing | Seconds with no database in charge |
 | 11 | Split the data | `lab-shard-0` to `lab-shard-2` | Picks 3 shards, switches one off and on | Share of new links failing |
 | 12 | The big day | none | Triples the visitors, adds servers, crashes a server, crashes the database | All of the above |
@@ -67,6 +67,11 @@ choices: `fallback`, `limiter`, `flood`, `shards`. The conductor checks each one
 - **The database start script (missions 9 and 10).** `lab-db` switches to
   `db/node/start.sh`, which decides which database is in charge from a leader
   record. Existing links stay.
+- **A closed network (mission 9).** The lab's Docker network is `internal`. When a
+  container is gone, the others must learn it fast and the same way on every
+  computer. On an open network Docker passes each failed name lookup on to the
+  computer's own name server, and a crashed database then looks far worse than it
+  is. Found while measuring mission 9.
 - **The watchdog (mission 10).** A container with `psql` and the Docker
   command-line tool. It reuses the logic in `scripts/watcher.sh`: three missed
   checks, kill the old database (fencing), then promote the copy. It mounts the
