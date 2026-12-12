@@ -281,6 +281,13 @@ share one cache:
   answer normally; never return a 500 because of the cache. After 3 failures in a row,
   skip Redis for 5 seconds (circuit breaker), then try again. Log when that starts and
   stops, not on every request.
+- **`CACHE_FALLBACK=false` turns that fallback off** (Ruby only, for a course
+  mission). If Redis can't be reached, is too slow, or the circuit breaker is open,
+  the request fails with **503**, `Retry-After: 1` and `{"error":"cache unavailable"}`.
+  A `POST /shorten` saves the link first, so the link exists even though the
+  answer says the request failed. A Redis that answers with an error (for
+  example, it is full) still behaves as normal. The default, `true`, is the
+  behaviour above.
 - **A slow call is a failed call.** Every Redis call (connect, read, write) gives up after
   `REDIS_TIMEOUT` (default 0.05 s; Redis normally answers in under 1 ms). The breaker
   counts only failures, so with a long timeout a slow Redis never trips it, and every

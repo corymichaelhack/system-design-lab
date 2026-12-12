@@ -42,8 +42,9 @@
       defaults: { reads: 1000, hot: false, flood: 0 },
       settings: [
         { key: 'reads', label: 'Visitors a second', type: 'range', min: 500, max: 14000, step: 500, env: 'RATE', hidden: true },
-        { key: 'flood', label: 'A spammer creating fake links', type: 'choice', env: 'ABUSE_RATE',
-          options: [[0, 'None'], [3000, '3,000 a second'], [6000, '6,000 a second', true]] },
+        // How many it creates a second is sized to your computer by the course (flood in course.js).
+        { key: 'flood', label: 'A spammer creating fake links', type: 'choice',
+          options: [[0, 'None'], [1, 'Start one']] },
         { key: 'hot', label: 'Which links people click', type: 'choice', env: 'HOT_SHARE', adv: true,
           options: [[false, 'All links equally'], [true, 'Mostly a few popular ones']] },
       ],
@@ -67,7 +68,7 @@
       what: 'The program that does the work. It takes a short link, looks up where it leads, and sends the visitor there. One server can only do so much at once.',
       defaults: { n: 1, hardware: 'shared', fallback: false, redisTimeout: 500, limiter: false, pool: 5, codes: 'sequence' },
       settings: [
-        { key: 'n', label: 'How many servers', type: 'stepper', min: 1, max: 10, env: 'RUBY_REPLICAS' },
+        { key: 'n', label: 'How many servers', type: 'stepper', min: 1, max: 6, env: 'RUBY_REPLICAS' },   // the lab has six: app-1 to app-6 in lab.compose.yaml
         { key: 'fallback', label: 'If the cache stops answering', type: 'choice',
           options: [[false, 'Show an error'], [true, 'Ask the database instead']] },
         { key: 'limiter', label: 'Limit how fast one person can create links', type: 'choice', env: 'RATE_LIMIT_ENABLED',
@@ -98,7 +99,7 @@
       defaults: { shards: 1, router: 'ring' },
       settings: [
         { key: 'shards', label: 'Store the links in', type: 'choice', env: 'DB_SHARDS',
-          options: [[1, 'One database'], [3, '3 smaller ones (shards)'], [4, '4 shards', true]] },
+          options: [[1, 'One database'], [3, '3 smaller ones (shards)']] },
         { key: 'router', label: 'How a link picks its shard', type: 'choice', adv: true,
           options: [['ring', 'A hash ring'], ['modulo', 'A remainder (modulo)']] },
       ],
@@ -140,20 +141,20 @@
 
   // What changes after a choice, in a sentence. Keyed by block.setting, then by the new value.
   Lab.SETTING_NOTES = {
-    'client.flood': { 3000: 'One spammer is now creating 3,000 fake links every second.', 6000: 'One spammer is now creating 6,000 fake links every second.', 0: 'The spam has stopped.' },
+    'client.flood': { 1: 'One spammer is now creating fake links, far faster than any person could.', 0: 'The spam has stopped. The fake links that were saved are still in the database.' },
     'client.hot': { true: 'Most clicks now go to a few popular links, as on the real internet.', false: 'Every link is equally popular again. That is the hardest case for a cache.' },
     'edge.cache': { true: 'Popular links are now answered at the edge. Those clicks never reach your servers, so nobody counts them.' },
     'edge.limit': { false: 'The edge lets spam through to your servers now.' },
     'app.hardware': { own: 'Each server now has a machine to itself, so each one can do more. The lab only measured this for one server.', shared: 'The servers share one laptop again, as in the lab.' },
     'app.fallback': { true: 'If the cache stops answering, the app now asks the database, and gives the cache a rest for a while.', false: 'If the cache stops answering, visitors now get an error.' },
     'app.redisTimeout': { 50: 'The app now gives up on a slow cache after a twentieth of a second.', 500: 'The app now waits up to half a second for the cache.' },
-    'app.limiter': { true: 'Each person can now create 30 links in a burst, then 30 a minute. Anything more is turned away.', false: 'Anyone can create as many links as they like again.' },
+    'app.limiter': { true: 'Each person may now create 30 links at once, then one more every two seconds. Anything more is turned away.', false: 'Anyone can create as many links as they like again.' },
     'app.pool': { 2: 'Each server now has 2 connections to the database, so some requests wait their turn.', 1: 'Each server now has a single connection to the database. Past about 1,500 lookups a second, a line forms.' },
     'app.codes': { sequence: 'Codes now count up one by one, so anyone can guess the next link.', ranges: 'Each server takes 1,000 numbers at a time. Codes still count up.',
       snowflake: 'Codes are now built from the clock and the server. No shared counter, but the codes are longer.', random: 'Codes are now 7 random letters. Nobody can guess the next link.' },
     'cache.on': { false: 'The app skips the cache now. Every lookup goes to the database.' },
     'cache.size': { small: 'The cache can now remember about 1 link in 12. It forgets the ones nobody asked for lately.', big: 'The cache can remember every link again.' },
-    'db.shards': { 3: 'The links are now spread over 3 smaller databases. Each link lives on exactly one of them.', 4: 'The links are now spread over 4 smaller databases.', 1: 'All the links are in one database again.' },
+    'db.shards': { 3: 'The lab starts 3 smaller databases and copies each link to exactly one of them. That takes about twenty seconds.', 1: 'The app servers go back to the one database. What was saved on the shards since is dropped.' },
     'db.router': { modulo: 'A link\'s shard is now a remainder. Change the number of shards and most links have to move.', ring: 'A hash ring: a new shard takes only its own share of the links.' },
     'replica.mode': { sync: 'A new link now counts as saved only when the copy has it too. Nothing can be lost, but saving waits for the copy.', async: 'A new link counts as saved at once. If the main database dies, the last moment of links may be missing from the copy.' },
     'replica.reads': { false: 'The copy only copies now. Lookups go to the main database.' },

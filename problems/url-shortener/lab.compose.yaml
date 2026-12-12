@@ -12,15 +12,38 @@ x-app: &app
   build: ./apps/ruby
   image: lab-url-shortener/app
   environment:
-    DATABASE_URL: postgres://app:app@db:5432/shortener
-    READ_REPLICA_ENABLED: "false"
-    DB_SHARDS: "0"
+    # Where new links are saved: whichever of the two databases is in charge. The app
+    # tries db first, then db-copy, and takes the one that accepts writes. So when a
+    # watchdog puts the copy in charge, the app servers find it by themselves.
+    DATABASE_URL: &in-charge postgres://app:app@db:5432,db-copy:5432/shortener?target_session_attrs=read-write
+    # Where lookups go while the Database copy is on your board: the one that follows
+    # first, and the one in charge when the other has no answer or can't be reached.
+    READ_REPLICA_ENABLED: ${READ_REPLICA_ENABLED:-false}
+    DATABASE_REPLICA_URL: postgres://app:app@db-copy:5432,db:5432/shortener?target_session_attrs=prefer-standby
+    # "Store the links in", on the Database block. 0: one database. 3: three smaller
+    # ones, shard-0 to shard-2 below. Each link lives on exactly one of them, and the
+    # app works out which from the link's code. New codes are random then, because
+    # counting up would need one counter that every shard shares.
+    DB_SHARDS: ${DB_SHARDS:-0}
+    DATABASE_SHARD_URLS: &shard-urls "postgres://app:app@shard-0:5432/shortener,postgres://app:app@shard-1:5432/shortener,postgres://app:app@shard-2:5432/shortener"
     PUMA_THREADS: "5"
     DB_POOL: "5"
-    # Blocks you haven't added yet: no cache, no click queue, no spam limit.
-    CACHE_ENABLED: "false"
-    CLICKS_ENABLED: "false"
-    RATE_LIMIT_ENABLED: "false"
+    # Blocks you haven't added yet are switched off. When you add one, the conductor
+    # sets its switch and restarts the app servers one at a time (lab.blocks.py).
+    CACHE_ENABLED: ${CACHE_ENABLED:-false}
+    REDIS_URL: redis://cache:6379
+    # What a server does when the cache stops answering: false shows the visitor an
+    # error, true asks the database instead. It is a choice on the App servers block.
+    CACHE_FALLBACK: ${CACHE_FALLBACK:-false}
+    REDIS_TIMEOUT: "0.5"   # how long a server waits for the cache, in seconds
+    # Leave a note in the click queue for every click. On while the queue is on the board.
+    CLICKS_ENABLED: ${CLICKS_ENABLED:-false}
+    CLICKS_REDIS_URL: redis://queue:6379
+    # Limit how fast one person can create links. A choice on the App servers block.
+    # Each person may create 30 links at once, and then one more every two seconds.
+    RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-false}
+    RATE_LIMIT_BURST: "30"
+    RATE_LIMIT_PER_MINUTE: "30"
     BASE_URL: http://localhost
     PORT: "8000"
   # The size of one server: a share of one of your computer's cores, so that each
@@ -55,23 +78,178 @@ x-app: &app
     retries: 3
   restart: "no"
 
+# One Postgres. There are two below: db, and db-copy, which the Database copy block
+# starts. Both start through db/node/start.sh. It reads the leader record
+# (lab/runtime/db/primary, "db" when there is none) to see which of the two is in
+# charge. That one starts as the primary, which takes the writes. The other starts as
+# a standby: it first copies everything the primary has, and then follows every change
+# the primary makes, a moment later.
+x-database: &database
+  image: postgres:17
+  user: postgres               # start.sh copies the primary's files, and Postgres must own them
+  entrypoint: ["/node/start.sh"]
+  environment: &database-env
+    POSTGRES_USER: app
+    POSTGRES_PASSWORD: app
+    POSTGRES_DB: shortener
+    REPLICATION_PASSWORD: replicator   # what the copy logs in with, to follow the primary
+  # Ready = it answers. A new copy is not ready until it has copied everything.
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U app -d shortener"]
+    start_period: 120s
+    start_interval: 1s
+    interval: 1s
+    timeout: 3s
+    retries: 5
+  restart: "no"
+
+# What both databases see of your disk, besides their own files.
+x-database-files:
+  - &tables ./db/init:/docker-entrypoint-initdb.d:ro   # the tables, made on the first start
+  - &node ./db/node:/node:ro                           # start.sh
+  - &leader ../../lab/runtime/db:/runtime:ro           # the leader record
+
+# One shard: a small Postgres of its own, holding a share of the links. Its tables
+# are in db/shards. They have no counter: the link's code is the key.
+x-shard: &shard
+  image: postgres:17
+  environment:
+    POSTGRES_USER: app
+    POSTGRES_PASSWORD: app
+    POSTGRES_DB: shortener
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U app -d shortener"]
+    start_period: 60s
+    start_interval: 1s
+    interval: 1s
+    timeout: 3s
+    retries: 5
+  restart: "no"
+
 services:
-  db:
-    image: postgres:17
-    container_name: lab-db
+  # The database, and its copy once the Database copy is on your board.
+  db: { <<: *database, container_name: lab-db, environment: { <<: *database-env, NODE_NAME: db },
+        volumes: [*tables, *node, *leader, "links:/var/lib/postgresql/data"] }
+  db-copy: { <<: *database, container_name: lab-db-copy, environment: { <<: *database-env, NODE_NAME: db-copy },
+             volumes: [*tables, *node, *leader, "links-copy:/var/lib/postgresql/data"] }
+
+  # The shards, while the Database block says "3 smaller ones". They start empty each
+  # time, and the lab fills them from the database (shard-fill below).
+  shard-0: { <<: *shard, container_name: lab-shard-0, volumes: ["./db/shards:/docker-entrypoint-initdb.d:ro", "shard-0:/var/lib/postgresql/data"] }
+  shard-1: { <<: *shard, container_name: lab-shard-1, volumes: ["./db/shards:/docker-entrypoint-initdb.d:ro", "shard-1:/var/lib/postgresql/data"] }
+  shard-2: { <<: *shard, container_name: lab-shard-2, volumes: ["./db/shards:/docker-entrypoint-initdb.d:ro", "shard-2:/var/lib/postgresql/data"] }
+
+  # Not a block: a job the lab runs once the shards are up. It reads every link and
+  # click count from the database, and copies each to the shard its code belongs on
+  # (scripts/shard_backfill.rb). It runs in the app server's image, so it picks the
+  # shard exactly as the app servers will.
+  shard-fill:
+    image: lab-url-shortener/app
+    pull_policy: never   # the lab builds this image for the app servers
+    command: ["ruby", "/shard_backfill.rb"]
+    environment:
+      DATABASE_URL: *in-charge
+      DB_SHARDS: "3"
+      DATABASE_SHARD_URLS: *shard-urls
+    volumes:
+      - ./scripts/shard_backfill.rb:/shard_backfill.rb:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: "no"
+
+  # The cache: a Redis that keeps answers in memory. Set up as a cache, not a
+  # database: a memory cap, the least recently used answers dropped when it is full,
+  # and nothing saved to disk. A cache that restarts comes back empty and fills up
+  # again from the database. 64 MB holds every link several times over.
+  cache:
+    image: redis:8
+    container_name: lab-cache
+    command: ["redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru",
+              "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  # The click queue: a second Redis, set up the opposite way to the cache. A cache may
+  # forget; a queue may not. So when it is full it refuses new notes instead of dropping
+  # old ones, and it writes every note to disk once a second, which a restart reads back.
+  queue:
+    image: redis:8
+    container_name: lab-queue
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction",
+              "--appendonly", "yes", "--appendfsync", "everysec", "--save", ""]
+    volumes:
+      - clicks:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+
+  # The click counter: the app's own code, run as a background worker instead of a web
+  # server (apps/ruby/bin/click_worker). It takes up to 1,000 notes from the queue at a
+  # time and adds them to the database in one go.
+  worker:
+    image: lab-url-shortener/app
+    pull_policy: never   # the lab builds this image for the app servers
+    container_name: lab-worker
+    command: ["bundle", "exec", "ruby", "bin/click_worker"]
+    environment:
+      DATABASE_URL: *in-charge   # counts are writes: they go to the database in charge
+      CLICKS_REDIS_URL: redis://queue:6379
+      CLICK_WORKER_NAME: counter-1   # the same after a restart, so it finds where it stopped
+      # With shards, a link's count is kept on the shard that holds the link.
+      DB_SHARDS: ${DB_SHARDS:-0}
+      DATABASE_SHARD_URLS: *shard-urls
+    cpus: 1
+    mem_limit: 256m
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Ready = its small status page answers, which it opens as it starts.
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9394"]
+      start_period: 30s
+      start_interval: 1s
+      interval: 10s
+      timeout: 2s
+      retries: 3
+    restart: "no"
+
+  # The watchdog: asks the database in charge one question a second. When three in a
+  # row get no answer, it makes sure that database is off, and puts the other one in
+  # charge (blocks/watchdog/watchdog.sh). It only runs while the Database copy is on
+  # your board: without a copy there is nothing to switch to.
+  watchdog:
+    build: ../../blocks/watchdog
+    image: lab-url-shortener/watchdog
+    container_name: lab-watchdog
     environment:
       POSTGRES_USER: app
       POSTGRES_PASSWORD: app
-      POSTGRES_DB: shortener
-      REPLICATION_PASSWORD: replicator   # used once a database copy joins
+      MISSES: "3"
     volumes:
-      - links:/var/lib/postgresql/data
-      - ./db/init:/docker-entrypoint-initdb.d:ro   # the tables, made on the first start
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U app -d shortener"]
-      interval: 1s
-      timeout: 3s
-      retries: 60
+      - ../../blocks/watchdog:/watchdog:ro
+      - ../../lab/runtime/db:/runtime                # the leader record, which it writes
+      # To kill a database that stopped answering, it needs Docker, like the conductor.
+      # With this it could do anything Docker can on your computer. It runs one script,
+      # takes no requests, and sits on the closed network below.
+      - /var/run/docker.sock:/var/run/docker.sock
+    cpus: 0.5
+    mem_limit: 128m
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 3s
+    restart: "no"
 
   app-1: { <<: *app, container_name: lab-app-1 }
   app-2: { <<: *app, container_name: lab-app-2 }
@@ -83,8 +261,18 @@ services:
   lb:
     image: nginx:1.30-alpine
     container_name: lab-lb
+    # The folder, not the file: editors and git save a file by replacing it, and a
+    # mount of one file stays attached to the old, deleted copy. nginx then can't
+    # read its config again.
     volumes:
-      - ../../blocks/load-balancer/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ../../blocks/load-balancer:/etc/nginx/lab:ro
+    command: ["nginx", "-c", "/etc/nginx/lab/nginx.conf", "-g", "daemon off;"]
+    # Every connection to the next block needs a port number of its own, and a closed
+    # one keeps its number for a minute. In a rush that can use them all up. These give
+    # the container more numbers, and let it take a closed connection's number again.
+    sysctls: &many-connections
+      net.ipv4.ip_local_port_range: "10000 65535"
+      net.ipv4.tcp_tw_reuse: "1"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1/lb-health"]
       interval: 1s
@@ -96,8 +284,10 @@ services:
     image: nginx:1.30-alpine
     container_name: lab-door
     volumes:
-      - ../../blocks/front-door/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ../../blocks/front-door:/etc/nginx/lab:ro   # the folder, for the same reason as lb
       - ../../lab/runtime:/lab/runtime
+    command: ["nginx", "-c", "/etc/nginx/lab/nginx.conf", "-g", "daemon off;"]
+    sysctls: *many-connections
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1/door-health"]
       interval: 1s
@@ -116,5 +306,35 @@ services:
       - ../../lab/runtime:/lab/runtime:ro
     restart: "no"
 
+  # Not a block: a program that creates fake links as fast as the board tells it to.
+  # It is a choice on the Visitors block. It comes in at the front door's second
+  # entrance, where it keeps its one real address (blocks/front-door/nginx.conf).
+  spammer:
+    image: grafana/k6:1.4.2
+    container_name: lab-spammer
+    command: ["run", "--quiet", "--no-summary", "--no-usage-report", "/blocks/spammer/spammer.js"]
+    environment:
+      RATE: ${SPAM_RATE:-100}
+      TARGET: http://door:81
+    volumes:
+      - ../../blocks/spammer:/blocks/spammer:ro
+    restart: "no"
+
+# The lab's own network. It is closed: nothing on it can reach the internet, and the
+# internet can't reach it. Your browser talks to the conductor, which is outside it.
+# Closed also means a part that is gone fails fast. When you crash the database, the
+# app servers ask Docker where "db" is. On an open network Docker would pass each of
+# those questions on to your computer's own name server, a few hundred a second at
+# most, and the app servers would queue up behind it.
+networks:
+  default:
+    name: lab-url-shortener-inside
+    internal: true
+
 volumes:
   links:   # the database's files: your links survive a restart of the lab
+  links-copy:   # the copy's files. The lab deletes them when the copy leaves your board.
+  shard-0:      # the shards' files. The lab deletes them when you go back to one database.
+  shard-1:
+  shard-2:
+  clicks:  # the click queue's file: clicks that wait survive a restart too

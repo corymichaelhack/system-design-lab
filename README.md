@@ -41,13 +41,25 @@ terminal (we haven't tried Windows yet).
 
 | Problem | Missions | What runs on your computer |
 | --- | --- | --- |
-| Link shortener | 4 ready, 8 coming | Ruby app servers, nginx load balancer, Postgres, k6 visitors |
+| Link shortener | 12 | Ruby app servers, nginx load balancer, Postgres and a standby copy of it, a watchdog that switches to the copy, three Postgres shards, a Redis cache, a Redis click queue, a click counter, k6 visitors, a k6 spammer |
 
-The four ready missions are Level 1, "Make it work": what happens on a click, how
+The first four missions are Level 1, "Make it work": what happens on a click, how
 far one server goes, adding servers behind a load balancer, and crashing a server on
-purpose. The page lists the eight missions still to come (a cache, counting clicks,
-rate limits, database copies, failover, shards). **Free build** lets you try any
-design with the parts that are ready.
+purpose. Level 2, "Make it fast", starts with mission 5: a cache that answers
+popular links from memory, so the database is asked far less often. In mission 6
+you switch that cache off and find out what your visitors get. In mission 7 you
+count every click in the background, with a queue and a click counter, and switch
+the counter off to watch the clicks wait. In mission 8 a spammer floods you with
+fake links, and you stop it with a limit on how fast one person can create links.
+Level 3, "Make it survive", starts with mission 9: you crash the database, give it a
+copy that follows every change, and crash it again to see what the copy saves.
+In mission 10 a watchdog puts the copy in charge by itself when the database dies,
+and you time how long nobody could save a link.
+In mission 11 you split the links over three smaller databases (shards), and switch
+one off to see how much breaks.
+Mission 12 is the big day. The visitors triple, and you add servers until the design
+could lose one. Then you crash a server and the database in the middle of the rush.
+**Free build** lets you try any design with every part from the course.
 
 ## How it works
 
@@ -86,6 +98,7 @@ blocks/
   visitors/            k6, sending clicks and new links at the rate you pick
 problems/
   url-shortener/       the link shortener: app, database, missions, and the deeper lab
+docs/specs/            the design for the missions still being built
 ```
 
 ## The deeper lab
@@ -98,4 +111,6 @@ See [problems/url-shortener](problems/url-shortener/README.md). It runs on its o
 with `docker compose` from that folder, and also needs k6 and Python 3. The git tag
 `v1` marks the repo as it was before this rewrite.
 
-Missions 5 to 12 will bring those parts into the course, one at a time.
+Missions 5 to 12 brought most of those parts into the course. The edge cache, Grafana
+and the walkthrough are only in the deeper lab.
+How the missions were planned is in [docs/specs](docs/specs/2026-12-10-missions-5-12-design.md).

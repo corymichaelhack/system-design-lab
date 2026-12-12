@@ -14,6 +14,12 @@
 #
 # Falling back is only safe while Postgres can take the full read load on its own.
 # Measured: 3 instances at 5,000 req/s put Postgres at 77% CPU without the cache.
+#
+# fallback: false (CACHE_FALLBACK=false) brings that alternative back on purpose,
+# for a course mission: with Redis unavailable, every request raises Unavailable
+# and the app answers 503. The circuit breaker still works, so the errors come
+# fast instead of after a timeout each. A Redis that answers with an error (full)
+# is not unavailable, so it behaves the same in both modes.
 require "redis-client"
 require_relative "circuit_breaker"
 require_relative "link"
@@ -27,6 +33,9 @@ class CachedUrlStore
   UNAVAILABLE = Failure.new(:unavailable) # circuit open, or Redis unreachable or too slow
   REFUSED = Failure.new(:refused) # Redis answered with an error, e.g. out of memory
 
+  # Raised only with fallback: false, when Redis was UNAVAILABLE.
+  class Unavailable < StandardError; end
+
   # redis:     anything with `call(command, *args)`, e.g. a RedisClient pool
   # ttl:       seconds to keep a found link (with ±10% jitter)
   # breaker:   decides when to skip Redis (see CircuitBreaker)
@@ -35,7 +44,8 @@ class CachedUrlStore
   #            the answer get into the cache? A full Redis still answers GETs, so
   #            without this its refusals look like ordinary misses.
   # log:       called with a line when the circuit opens or closes
-  def initialize(store, redis:, ttl:, negative_ttl:,
+  # fallback:  false raises Unavailable instead of using Postgres alone (see above)
+  def initialize(store, redis:, ttl:, negative_ttl:, fallback: true,
                  breaker: CircuitBreaker.new(threshold: 3, cooldown: 5),
                  on_lookup: ->(_) {}, on_write: ->(_) {}, log: ->(message) { warn(message) },
                  clock: -> { Time.now }, random: Random.new)
@@ -43,6 +53,7 @@ class CachedUrlStore
     @redis = redis
     @ttl = ttl
     @negative_ttl = negative_ttl
+    @fallback = fallback
     @breaker = breaker
     @on_lookup = on_lookup
     @on_write = on_write
@@ -60,7 +71,9 @@ class CachedUrlStore
     code = @store.create(long_url)
     # If this fails, a cached "not found" for the code can hide the new link for
     # up to negative_ttl seconds. Better than a 500 for a link that was saved.
-    redis_call("DEL", key(code))
+    # Without the fallback the request fails here anyway, after the link is saved:
+    # the old behaviour, where the user is told it failed and may create it twice.
+    give_up_if_unavailable(redis_call("DEL", key(code)))
     code
   end
 
@@ -81,6 +94,7 @@ class CachedUrlStore
                      : redis_call("GET", key(code))
     if reply.is_a?(Failure)
       @on_lookup.call(:unavailable)
+      give_up_if_unavailable(reply)
       return Link.from(@store.lookup(code), now: @clock.call)
     end
 
@@ -107,6 +121,12 @@ class CachedUrlStore
   def fill(code, value, ttl)
     result = redis_call("SET", key(code), value, "EX", ttl)
     @on_write.call(result.is_a?(Failure) ? result.reason : :stored)
+    give_up_if_unavailable(result)
+  end
+
+  # With fallback: false, an unreachable Redis fails the request: no plan B.
+  def give_up_if_unavailable(result)
+    raise Unavailable, "Redis unavailable and CACHE_FALLBACK is off" if result == UNAVAILABLE && !@fallback
   end
 
   # Runs one Redis command. Returns its result, or a Failure: UNAVAILABLE if the

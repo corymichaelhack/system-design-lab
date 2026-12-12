@@ -83,13 +83,14 @@ class CachedUrlStoreTest < Minitest::Test
     @now = 0.0 # the circuit breaker's monotonic clock, in seconds
   end
 
-  def cached(store, ttl: 3600, negative_ttl: 30)
+  # Leaves `fallback` out unless a test sets it, so most tests check the default.
+  def cached(store, ttl: 3600, negative_ttl: 30, **options)
     breaker = CircuitBreaker.new(threshold: 3, cooldown: 5, clock: -> { @now })
     CachedUrlStore.new(store, redis: @redis, ttl: ttl, negative_ttl: negative_ttl,
                        breaker: breaker, log: ->(message) { @logs << message },
                        clock: -> { NOW }, random: Random.new(1),
                        on_lookup: ->(result) { @results << result },
-                       on_write: ->(result) { @writes << result })
+                       on_write: ->(result) { @writes << result }, **options)
   end
 
   def known_link_store
@@ -284,5 +285,95 @@ class CachedUrlStoreTest < Minitest::Test
     cache.find("abc123") # skipped: the circuit opened again
 
     assert_equal 4, @redis.calls
+  end
+
+  # --- fallback: false, the "no plan B" setting ---------------------------------
+  # For a course mission: first see every request fail when the cache goes away,
+  # then turn the fallback on and see the errors stop.
+
+  def test_fallback_true_is_the_same_as_the_default
+    @redis.down = true
+    store = known_link_store
+    cache = cached(store, fallback: true)
+
+    assert_equal "https://a.example", cache.find("abc123")
+    assert_equal "https://a.example", cache.resolve("abc123").long_url
+    assert_equal "100000", cache.create("https://new.example")
+    assert_equal "https://a.example", cache.find("abc123"), "the circuit is open now; still Postgres"
+  end
+
+  def test_without_fallback_find_fails_when_redis_is_down
+    @redis.down = true
+    store = known_link_store
+    cache = cached(store, fallback: false)
+
+    assert_raises(CachedUrlStore::Unavailable) { cache.find("abc123") }
+    assert_equal 0, store.lookups, "no plan B: Postgres is never asked"
+    assert_equal %i[unavailable], @results, "the lookup metric still counts it"
+  end
+
+  def test_without_fallback_resolve_fails_when_redis_is_down
+    @redis.down = true
+    store = known_link_store
+    cache = cached(store, fallback: false)
+
+    assert_raises(CachedUrlStore::Unavailable) { cache.resolve("abc123") }
+    assert_equal 0, store.lookups
+    assert_equal %i[unavailable], @results
+  end
+
+  def test_without_fallback_create_saves_the_link_then_fails
+    @redis.down = true
+    store = FakeStore.new
+    cache = cached(store, fallback: false)
+
+    assert_raises(CachedUrlStore::Unavailable) { cache.create("https://new.example") }
+    @redis.down = false
+    assert_equal "https://new.example", cache.find("100000"),
+                 "the link was saved in Postgres even though the request reported failure"
+  end
+
+  def test_without_fallback_an_open_circuit_fails_fast
+    @redis.down = true
+    cache = cached(known_link_store, fallback: false)
+
+    5.times { assert_raises(CachedUrlStore::Unavailable) { cache.find("abc123") } }
+
+    assert_equal 3, @redis.calls, "calls 4 and 5 fail at once, without waiting on Redis"
+    assert_equal 1, @logs.size, "log once when the circuit opens, not once per request"
+    assert_equal %i[unavailable] * 5, @results
+  end
+
+  def test_without_fallback_the_circuit_still_closes_after_the_cooldown
+    @redis.down = true
+    cache = cached(known_link_store, fallback: false)
+    3.times { assert_raises(CachedUrlStore::Unavailable) { cache.find("abc123") } }
+
+    @redis.down = false
+    @now += 5
+
+    assert_equal "https://a.example", cache.find("abc123")
+    assert_equal "https://a.example", cache.find("abc123")
+    assert_equal %i[unavailable unavailable unavailable miss hit], @results
+  end
+
+  def test_without_fallback_a_cache_write_that_times_out_fails_too
+    @redis.define_singleton_method(:call) do |command, *args|
+      raise RedisClient::ReadTimeoutError, "Waited 1.0 seconds" if command == "SET"
+
+      super(command, *args)
+    end
+
+    assert_raises(CachedUrlStore::Unavailable) { cached(known_link_store, fallback: false).find("abc123") }
+    assert_equal %i[unavailable], @writes, "the write metric still counts it"
+  end
+
+  def test_without_fallback_a_full_redis_still_answers
+    @redis.full = true
+    cache = cached(known_link_store, fallback: false)
+
+    assert_equal "https://a.example", cache.find("abc123"),
+                 "Redis answered (it refused the write), so it is not unavailable"
+    assert_equal %i[refused], @writes
   end
 end

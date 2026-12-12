@@ -70,6 +70,8 @@
     const out = { v: 1, nodes: {}, cfg: {}, run: s.run !== false };
     for (const t of Lab.ORDER) {
       out.cfg[t] = Object.assign({}, BL[t].defaults, s.cfg[t]);
+      // A design saved when a stepper went further (ten servers, once) comes back inside today's limits.
+      for (const k of BL[t].settings) if (k.type === 'stepper') out.cfg[t][k.key] = clamp(+out.cfg[t][k.key] || k.min, k.min, k.max);
       const n = s.nodes[t];
       if (n && isFinite(n.x) && isFinite(n.y)) out.nodes[t] = { x: +n.x, y: +n.y };
       else if (BL[t].fixed) out.nodes[t] = { x: BL[t].slot[0], y: BL[t].slot[1] };
@@ -133,9 +135,8 @@
     P.mode = 'guided';
     P.at = id;
     const m = mission();
-    unlocked = new Set();
-    for (const x of MS.slice(0, mi() + 1)) for (const k of x.unlock || []) unlocked.add(k);
     ticks = m.tasks.map(() => false);
+    unlock();
     held = [];
     R = {};
     ui = { seen: {}, hint: false, more: false };
@@ -157,6 +158,21 @@
     syncHeader();
     render();
   }
+  // What the course has opened so far: everything from earlier missions, this mission's
+  // own list, and what its tasks open, up to the task you are on. A choice that would
+  // spoil a step stays closed until that step.
+  function unlock() {
+    const at = mi(), now = ticks.indexOf(false);
+    unlocked = new Set();
+    MS.slice(0, at + 1).forEach((x, j) => {
+      for (const k of x.unlock || []) unlocked.add(k);
+      x.tasks.forEach((t, i) => { if (j < at || now < 0 || i <= now) for (const k of t.unlock || []) unlocked.add(k); });
+    });
+  }
+  // The buttons and choices the course opens at some point. A button that fixes something
+  // is always there, unless the course opens it at a step of its own.
+  const gated = new Set();
+  for (const x of MS) { for (const k of x.unlock || []) gated.add(k); for (const t of x.tasks) for (const k of t.unlock || []) gated.add(k); }
   function addBlock(type) {
     if (has(type)) return;
     const [x, y] = BL[type].slot;
@@ -258,7 +274,7 @@
       case 'client':
         if (!S.run) return v('off', 'paused', 'Nobody is visiting right now');
         if (!M.on) return v('warn', 'on the way', `${fmt(c.client.reads)} visitors a second are on their way`);
-        return v('up', 'visiting', `${fmt(M.reads)} visitors a second`, M.flood ? { scribble: ['bad', 'a spammer!'] } : null);
+        return v('up', 'visiting', M.flood ? `${fmt(M.reads)} visitors a second, and one spammer` : `${fmt(M.reads)} visitors a second`, M.flood ? { scribble: ['bad', 'a spammer!'] } : null);
       case 'edge':
         if (!D.up.edge) return v('down', 'switched off', 'Nobody can get in', { scribble: ['bad', 'off!'] });
         return v('up', 'working', c.edge.cache ? `Answers ${fmt(100 * (M.reads ? M.edgeAnswered / M.reads : 0))}% of clicks itself` : c.edge.limit ? 'Turning spammers away' : 'Letting everyone through');
@@ -274,11 +290,13 @@
         if (!up && !starting) return v('down', 'all down', 'No server is running', { meters, scribble: ['bad', 'all crashed!'] });
         if (count('crashed')) return v('warn', `${up} of ${n} running`, line, { meters, scribble: ['bad', count('crashed') === 1 ? 'one crashed!' : `${count('crashed')} crashed!`] });
         if (starting) return v('warn', 'starting', `${starting === 1 ? 'A server is' : `${starting} servers are`} starting up…`, { meters });
-        return M.cpu >= 95 ? v('warn', 'overloaded', line, { meters, scribble: ['bad', 'too busy!'] }) : v('up', 'working', line, { meters });
+        if (M.cpu >= 95) return v('warn', 'overloaded', line, { meters, scribble: ['bad', 'too busy!'] });
+        return v('up', 'working', line, { meters, scribble: M.limiterLive && M.refusedApp >= 1 ? ['', 'turning spam away'] : null });
       }
       case 'cache': {
         const fill = Math.min(1, M.keys / Lab.CAL.codes);
         if (!D.up.cache) return v('down', 'switched off', 'Remembers nothing right now', { fill: 0, scribble: ['bad', 'off!'] });
+        if (M.cacheState === 'starting') return v('warn', 'starting', M.cacheBooting ? 'Starting up, with nothing in it' : 'The app servers are restarting to use it', { fill });
         if (!c.cache.on) return v('off', 'not used', 'The app is skipping it', { fill });
         if (D.cacheSlow) return v('warn', 'slow', D.breaker ? 'The app has stopped waiting for it' : 'Every answer takes too long', { fill, scribble: ['bad', 'slow…'] });
         return v('up', 'working', M.hit == null ? 'Waiting for visitors' : `Answers ${fmt(M.hit * 100)}% from memory`, { fill, scribble: M.hit != null && M.hit < 0.9 && M.on ? ['', 'filling up…'] : null });
@@ -293,30 +311,46 @@
           const k = c.db.shards, up = D.shardUp.slice(0, k).filter(Boolean).length;
           const meters = D.shardUp.slice(0, k).map((ok, i) => ({ dead: !ok, v: ok ? M.pgFull.shards[i] || 0 : 0 }));
           if (M.moving) return v('warn', 'moving links', `${k} shards, making room for a new one`, { meters });
-          return up === k ? v('up', 'working', `${k} shards, each holding a share of the links`, { meters })
-            : v(up ? 'warn' : 'down', `${up} of ${k} running`, 'Links on a shard that is off cannot be saved', { meters, scribble: ['bad', 'one is off!'] });
+          if (M.shardState === 'starting') return v('warn', 'starting', M.shardBooting ? (D.up.db ? `Starting ${k} small databases` : 'Waiting for the database, which is down') : M.shardFilling ? 'Copying each link to its shard' : M.sharded ? 'One shard is starting again' : 'The servers are restarting to use them', { meters });
+          return up === k ? v('up', 'working', `${k} shards, ${fmt(M.tx.db)} lookups and saves a second`, { meters })
+            : v(up ? 'warn' : 'down', `${up} of ${k} running`, "One shard's links are out of reach", { meters, scribble: ['bad', 'one is off!'] });
         }
         if (t === 'replica' && sharded) return v('off', 'resting', 'Not used while the links are on shards');
         const pair = M.repl, role = pair ? (isPrimary ? 'in charge' : 'the copy') : null;
-        if (!D.up[t]) return v('down', 'crashed', isPrimary ? 'Nobody can save a new link' : 'Not copying right now', { scribble: ['bad', 'crashed!'] });
-        if (D.t < D.readyAt[t]) return v('warn', 'starting', 'Waking up…', { role });
-        if (isPrimary && D.t < D.noPrimaryUntil) return v('warn', 'taking over', 'Getting ready to be in charge', { role });
+        // (Short lines: the copy sits just above the Database, and must not grow into it.)
+        if (!D.up[t]) return v('down', 'crashed', isPrimary ? 'Nobody can save a new link' : t === 'db' ? 'Its copy has taken over' : 'Not copying right now', { scribble: ['bad', 'crashed!'] });
+        if (D.t < D.readyAt[t]) return v('warn', 'starting', isPrimary ? 'Waking up…' : 'Coming back as the copy', { role });
+        if (t === 'replica' && M.copyState === 'starting') return v('warn', 'starting', M.copyBooting ? (D.up.db ? 'Copying all the links' : 'Waiting for the database') : 'The servers are restarting to use it', { role });
+        if (t === 'replica' && M.takingOver) return v('warn', 'taking over', 'Getting ready to be in charge', { role });
+        // The database is down, and nothing has put the copy in charge: it has nothing to
+        // follow, and still answers lookups.
+        if (t === 'replica' && !isPrimary && !D.up.db) return v('up', 'working', `Answering ${fmt(M.tx.replica)} lookups a second`, { role, scribble: ['', 'on its own now'] });
         if (isPrimary) return v(M.syncHang ? 'warn' : 'up', M.syncHang ? 'waiting' : 'working', M.syncHang ? 'Saves are waiting for a copy that is gone' : `${fmt(M.tx[t])} lookups and saves a second`,
           { role, scribble: t === 'replica' ? ['', 'in charge now!'] : null });
         if (!pair) return v('off', 'not connected', 'Has nothing to copy');
-        return v(D.lag ? 'warn' : 'up', D.lag ? 'behind' : 'working', D.lag ? '5 seconds behind the main database' : M.tx[t] > 1 ? `Copying, and answering ${fmt(M.tx[t])} lookups a second` : 'Copying every change', { role });
+        return v(D.lag ? 'warn' : 'up', D.lag ? 'behind' : 'working', D.lag ? '5 seconds behind the main database' : M.tx[t] > 1 ? `Answering ${fmt(M.tx[t])} lookups a second` : 'Copying every change', { role });
       }
       case 'queue':
         if (!D.up.queue) return v('down', 'crashed', 'Clicks made now are not counted', { scribble: ['bad', 'crashed!'] });
-        return v('up', 'working', `${fmt(M.backlog)} clicks waiting`, M.backlog > 3000 ? { scribble: ['', 'piling up…'] } : null);
+        if (M.queueState === 'starting') return v('warn', 'starting', M.queueBooting ? 'Starting up' : 'The app servers are restarting to use it');
+        return v('up', 'working', `${fmt(M.backlog)} clicks waiting`, M.backlog > Math.max(3000, 3 * M.reads) ? { scribble: ['', 'piling up…'] } : null);
       case 'worker':
         if (!D.up.worker) return v('down', 'switched off', 'Nobody is counting', { scribble: ['bad', 'off!'] });
         if (!wired('queue', 'worker')) return v('off', 'not connected', 'Needs a click queue to read from');
-        return M.counting || M.backlog < 1 ? v('up', 'working', `Counting ${fmt(M.counted)} clicks a second`) : v('warn', 'waiting', 'Waiting for the database');
+        if (M.workerState === 'starting') return v('warn', 'starting', 'Starting up');
+        if (M.shardState === 'down') return v('warn', 'waiting', 'Waits for the shard that is off');
+        // Running, with a pile of notes, and the database's total does not move: it is stuck.
+        if (!(M.counted > 0) && M.backlog > Math.max(3000, 3 * M.reads)) return v('warn', 'not counting', 'Running, but no clicks reach the database');
+        return v('up', 'working', `Counting ${fmt(M.counted)} clicks a second`);
       case 'watcher':
         if (sharded) return v('off', 'resting', 'Not used while the links are on shards');
-        if (!D.up.watcher) return v('off', 'switched off', 'Nobody is watching the database');
-        return M.repl ? v('up', 'watching', 'Checks the database every second') : v('warn', 'no copy', 'Has no copy to switch to');
+        if (!M.repl) return v('warn', 'no copy', 'Has no copy to switch to');
+        if (!M.watching) return v('warn', 'starting', 'Starting up');
+        // Its own report runs up to a second behind what the databases say themselves.
+        if (M.takingOver) return v('warn', 'switching', 'Putting the copy in charge');
+        if (M.misses > 0 && D.primary === 'db') return v('warn', 'alarmed', `${M.misses} of ${M.mostMisses} checks got no answer`, { scribble: ['bad', 'no answer!'] });
+        return v('up', 'watching', D.primary === 'replica' ? 'Checks the copy, which is in charge' : 'Checks the database every second',
+          { scribble: D.primary === 'replica' ? ['', 'switched!'] : null });
     }
     return v('up', 'working', '');
   }
@@ -374,7 +408,9 @@
       n.setAttribute('aria-label', `${nameOf(t)}: ${st}. ${v.line}.`);
       const sc = n.querySelector('.scribble');
       setText(sc, v.scribble ? v.scribble[1] : '');
-      sc.className = 'scribble' + (v.scribble && v.scribble[0] ? ' is-' + v.scribble[0] : '');
+      // A note sits above its block. A block at the top of the board has no room there, so its note goes beside it.
+      const beside = S.nodes[t] && S.nodes[t].y < 26;
+      sc.className = 'scribble' + (v.scribble && v.scribble[0] ? ' is-' + v.scribble[0] : '') + (beside ? ' is-beside' : '');
       const viz = n.querySelector('.viz');
       const kind = v.meters ? 'm' + v.meters.length : v.fill != null ? 'fill' : '';
       if (viz.dataset.kind !== kind) {
@@ -628,8 +664,8 @@
     if (main.length) box.append(el('h3', null, 'Your choices'));
     for (const s of main) box.append(control(t, s, want === 'set.' + s.key));
 
-    const actions = Lab.actions(S, D, t).map((a) => Object.assign({ w: wordsFor(t, a) }, a))
-      .filter((a) => !guided() || a.tone === 'fix' || unlocked.has(a.w.key));
+    const every = Lab.actions(S, D, t).map((a) => Object.assign({ w: wordsFor(t, a) }, a));
+    const actions = every.filter((a) => !guided() || unlocked.has(a.w.key) || (a.tone === 'fix' && !gated.has(a.w.key)));
     if (actions.length) box.append(el('h3', null, guided() ? 'Try it' : 'Break it on purpose'));
     let row = null, rowWatch = null;
     for (const a of actions) {
@@ -650,7 +686,10 @@
       for (const s of extra) more.append(control(t, s, false));
       box.append(more);
     }
-    if (!main.length && !actions.length && !extra.length) box.append(el('p', 'note', guided() ? 'Nothing to change here yet. Later missions add choices.' : 'Nothing to change on this one. It is in the design, or it is not.'));
+    // Something this mission opens at another step, or nothing until a later mission.
+    const here = guided() ? new Set((mission().unlock || []).concat(...mission().tasks.map((k) => k.unlock || []))) : null;
+    if (!main.length && !actions.length && !extra.length) box.append(el('p', 'note', !guided() ? 'Nothing to change on this one. It is in the design, or it is not.'
+      : every.some((a) => here.has(a.w.key)) ? 'Nothing to do here at this step. "Your turn" says what comes next.' : 'Nothing to change here yet. Later missions add choices.'));
     if (!guided() && !b.fixed) box.append(button('link', `Take the ${b.name.toLowerCase()} off the board`, () => removeBlock(t)));
     if (keep) { const f = box.querySelector(`[data-fk="${keep}"]`); if (f && !f.disabled) f.focus(); }
   }
@@ -671,6 +710,7 @@
     held[i] = ok ? (held[i] || 0) + DT : 0;
     if (!ok || held[i] < (t.hold || 0.4)) return;
     ticks[i] = true;
+    unlock();
     ui.hint = false;
     dirty.lesson = dirty.panel = dirty.tray = true;
     if (!ticks.every(Boolean)) return;
@@ -698,7 +738,7 @@
     card.append(dl, el('h3', null, 'In an interview, you could say'), el('p', 'say', `“${d.say}”`));
     if (i < MS.length - 1) card.append(button('btn primary', 'Next mission →', () => enter(MS[i + 1].id)));
     else {
-      if (SC.soon && SC.soon.length) card.append(el('p', 'note', `That's every mission that runs for real so far. The next ${SC.soon.length}, starting with "${SC.soon[0].title}", are being rebuilt on the real system. Until then, try your own designs in Free build.`));
+      card.append(el('p', 'note', 'That was the last mission. Free build has every block and choice from the course: build a design of your own, and try to break it.'));
       card.append(button('btn primary', 'Open Free build', goFree));
     }
     return card;
@@ -900,7 +940,6 @@
       const seg = el('i', (P.done[m.id] ? 'is-done' : '') + (guided() && j === i ? ' is-at' : '') + (j && m.level !== MS[j - 1].level ? ' gap' : ''));
       bar.append(seg);
     });
-    (SC.soon || []).forEach((m, j, all) => bar.append(el('i', 'is-soon' + ((j ? all[j - 1].level : MS[MS.length - 1].level) !== m.level ? ' gap' : ''))));
     const n = MS.filter((m) => P.done[m.id]).length;
     $('progress-text').textContent = guided() ? `Mission ${i + 1} of ${MS.length}` : `${n} of ${MS.length} done`;
     $('mode-guided').setAttribute('aria-pressed', String(guided()));
@@ -926,13 +965,6 @@
       if (m.level !== level) { level = m.level; box.append(el('h3', null, `Level ${level + 1}: ${SC.levels[level]}`)); }
       const b = button((P.done[m.id] ? 'is-done ' : '') + (guided() && m.id === P.at ? 'is-at' : ''), null, () => { $('map').close(); enter(m.id); });
       b.append(el('span', 'mark', P.done[m.id] ? '✓' : String(j + 1)), el('b', null, m.short), el('small', null, m.title));
-      box.append(b);
-    });
-    (SC.soon || []).forEach((m, j) => {
-      if (m.level !== level) { level = m.level; box.append(el('h3', null, `Level ${level + 1}: ${SC.levels[level]}`)); }
-      const b = button('is-soon');
-      b.disabled = true;
-      b.append(el('span', 'mark', String(MS.length + j + 1)), el('b', null, m.short), el('small', null, `${m.title} Coming soon to the real lab.`));
       box.append(b);
     });
     const d = $('map');
@@ -991,7 +1023,8 @@
     const st = Lab.live.state, box = $('hood-body');
     if (!st || !$('hood').open || Date.now() - hoodAt < 1500) return;
     hoodAt = Date.now();
-    const what = { 'lab-visitors': 'Visitors (k6)', 'lab-door': 'Front door: where the lab measures what visitors see', 'lab-lb': 'Load balancer (nginx)', 'lab-db': 'Database (Postgres)' };
+    const what = { 'lab-visitors': 'Visitors (k6)', 'lab-spammer': 'The spammer (k6)', 'lab-door': 'Front door: where the lab measures what visitors see', 'lab-lb': 'Load balancer (nginx)', 'lab-db': 'Database (Postgres)', 'lab-db-copy': 'Database copy (Postgres)', 'lab-watchdog': 'Watchdog (a script)', 'lab-shard-0': 'Shard 0 (Postgres)', 'lab-shard-1': 'Shard 1 (Postgres)', 'lab-shard-2': 'Shard 2 (Postgres)', 'lab-cache': 'Cache (Redis)',
+      'lab-queue': 'Click queue (Redis)', 'lab-worker': 'Click counter (Ruby)' };
     const table = el('table', 'hood');
     const head = table.createTHead().insertRow();
     for (const h of ['Container', 'What it is', 'State', 'CPU']) head.appendChild(el('th', null, h));
@@ -1046,6 +1079,7 @@
     // One server's limit as you found it: the most visitors it kept fast for 3 seconds.
     R.fastFor = M.usable === 1 && M.p99 != null && M.p99 < 100 && M.waiting < 0.05 * M.reads ? (R.fastFor || 0) + DT : 0;
     if (R.fastFor >= 3) R.bestOne = Math.max(R.bestOne || 0, M.reads);
+    if (guided() && mission().remember) mission().remember(R, ctx());   // a mission's own measurements
   }
   let appSig = '';
   function tick() {
@@ -1058,9 +1092,14 @@
     wasReady = ready;
     updateSetup();
     M = Lab.step(S, D, DT);
-    const sig = D.appState.join();
+    const sig = D.appState.join() + '|' + M.cacheState + '|' + M.workerState + '|' + D.up.db;   // what a panel's buttons depend on
+    // The lab stopped the spammer by itself and cleared out its fake links. Show the choice as it now is.
+    if (M.floodStopped && S.cfg.client.flood) {
+      setCfg('client', 'flood', 0, true);
+      toast('The lab stopped the spammer.', 'It had saved a million fake links, and more would start to fill your disk. The lab is clearing them out. You can start a spammer again.', 12000);
+    }
     if (sig !== appSig) { appSig = sig; dirty.panel = true; }
-    if (ready) { remember(); runTasks(); }
+    if (ready) remember();
     updateHood();
     while (D.out.length) {
       const o = D.out.shift();
